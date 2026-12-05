@@ -59,8 +59,10 @@ def test_draw_uses_season_of_every_batch_lunch_serving(data, shared_recipe):
         if "lunch" in r.meals and r.kind == "batch":
             r.season = [10]
     data.recipes["pollo-2"].season = [10, 11] if shared_recipe else [11]
+    # Prefer other October dishes before the pair so the shared recipe passes the variety filter.
+    ratings = {rid: 2 for rid in data.recipes if rid != "pollo-2"}
 
-    plan = generate(data, start, weeks=1)
+    plan = generate(data, start, weeks=1, ratings=ratings)
 
     for d in plan.days:
         assert data.recipes[d.lunch].in_season(d.date.month), (d.date, d.lunch)
