@@ -101,7 +101,9 @@ def test_list_have_write_and_read_agree_for_same_week(data_dir, monkeypatch):
     monkeypatch.setattr(web.App, "today", lambda self: D(0))
     with TestClient(web.create_app(data.root)) as client:
         h = auth(pair(client, data.root)["token"])
-        put = client.post("/api/v1/list/have", headers=h, json={"ingredient": "pollo", "on": True})
+        put = client.post(
+            "/api/v1/list/have", headers=h, json={"ingredient": "pollo", "on": True, "d": str(D(0))}
+        )
         got = client.get(f"/api/v1/list?d={D(0)}", headers=h)
     assert put.status_code == got.status_code == 200
     assert put.json()["have"] == got.json()["have"]
@@ -188,3 +190,16 @@ def test_have_rejects_a_bad_date_before_it_saves(opening_session, monkeypatch, b
         put = client.post("/api/v1/list/have", headers=h, json={"ingredient": "merluza", "d": bad})
         assert put.status_code == 400
     assert app.state.smp.db.have() == set()
+
+
+def test_have_without_a_week_answers_the_marks_as_before(data, monkeypatch):
+    """An app that sends no `d` reads the answer it always got: what «I have it» holds today,
+    with no plan needed."""
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setattr(web.App, "today", lambda self: D(0))
+    app = web.create_app(data.root)
+    with TestClient(app) as client:
+        h = auth(pair(client, data.root)["token"])
+        put = client.post("/api/v1/list/have", headers=h, json={"ingredient": "aceite"})
+    assert put.status_code == 200
+    assert put.json() == {"ok": True, "have": ["aceite"]}

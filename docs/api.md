@@ -62,7 +62,7 @@ not expire; it ends when someone takes the phone away with `/devices` (`/disposi
 | `GET /list?d=&store=` | The week's shopping list per store, in the order the aisles come, with the ticks and what is already at home. Each section's lines come as the page shows them (see below) |
 | `GET /list/ticks?d=` | Only the week's ticks, as below: small enough to ask every few seconds while the list is open, so a tick made on another phone or on the web page shows at once |
 | `POST /list/tick` | `{"ingredient", "on", "d"}` — tick one off this week's list, or put it back. Answers the week's ticks, as below |
-| `POST /list/have` | `{"ingredient", "on", "d"}` — «I have it at home»: off every list until it goes back. A fresh food stays off only while it keeps. A list asks for it again for a day after the mark ends. Answers the `have` of the week of `d` (this week when `d` is missing), the same as `GET /list` gives it |
+| `POST /list/have` | `{"ingredient", "on", "d"}` — «I have it at home»: off every list until it goes back. A fresh food stays off only while it keeps. A list asks for it again for a day after the mark ends. With `d`, answers the `have` of that week's list, the same as `GET /list` gives it. Without `d`, answers what the marks hold today, as before |
 | `GET /pantry` | What is at home (see below): `{"day", "items": [{"ingredient", "name", "qty", "unit", "amount", "since", "expires", "frozen"}], "have": [{"ingredient", "name"}]}` |
 | `POST /rate` | `{"recipe", "vote": 1 \| -1 \| 0, "person"?}` |
 | `POST /log` | `{"kg"?, "waist_cm"?, "hunger"?, "craving"?, "nausea"?, "water"?, "binge"?, "stool"?, "pills_lunch"?, "note"?, "person"?, "day"?}` — the Log page as JSON. Numbers out of range are clamped, as the page does; an impossible weight is a `400` |
