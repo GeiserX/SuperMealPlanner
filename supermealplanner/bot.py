@@ -3902,15 +3902,15 @@ class Bot:
         t = self.t
         today = self.state.today()
         monday = today - dt.timedelta(days=today.weekday())
-        plan = plan_for(self.data, monday)
-        if not plan:
+        plans = Plans(self.data)  # every plan: an opening session may cook in a week before its own
+        if not plans.shops(monday):
             return t("no_plan_week")
-        shop = shopping_list(self.data, self.state.db, plan, monday, t, today=today)
+        shop = shopping_list(self.data, self.state.db, plans, monday, t, today=today)
         lines = [t("shopping_title", date=t.date(monday, False))]
         for store in shop.stores:
             lines.append(f"\n{store.name}")
             for line in store.lines:
-                lines.append(f"- {line.text}")
+                lines.append(f"- {line.ingredient.name}: {line.amount}")
             if store.total:
                 lines.append(t("shopping_total", total=t.money(store.total)))
         lines.append(self.link(t("link_list"), f"/list?d={monday.isoformat()}"))

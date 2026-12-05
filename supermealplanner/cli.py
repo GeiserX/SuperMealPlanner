@@ -84,13 +84,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "shopping":
         from .i18n import Translator
-        from .planner import plan_for
+        from .planner import Plans
         from .portions import shopping_list
 
         day = dt.date.fromisoformat(a.week)
         monday = day - dt.timedelta(days=day.weekday())
-        plan = plan_for(data, monday)
-        if not plan:
+        plan = Plans(data)  # every plan: an opening session may cook in a week before its own
+        if not plan.shops(monday):
             print("no plan covers that week", file=sys.stderr)
             return 1
         t = Translator(data.locale)

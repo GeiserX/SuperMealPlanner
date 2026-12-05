@@ -803,7 +803,6 @@ def unused_food(data: Data, db: DB, monday: dt.date, plans: Plans | None = None)
     weeks = [monday + dt.timedelta(days=7 * w) for w in (-1, 0, 1)]
     used: set[str] = set()
     for m in weeks:
-        if plans.plan(m):
-            used |= set(needs(data, db, plans, m))
+        used |= set(needs(data, db, plans, m))  # every plan's cooking that week
     bought = db.ticked(weeks[0]) | db.ticked(weeks[1])
     return sorted(data.ingredients[i].name for i in bought - used if i in data.ingredients)

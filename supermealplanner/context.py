@@ -702,10 +702,10 @@ def list_now(data: Data, db: DB, today: dt.date) -> list[str]:
     by store and section, and what is at home and off the list. Someone back from the shop can ask
     what was missing, and the menu can be fitted to it, without reading the list out."""
     monday = today - dt.timedelta(days=today.weekday())
-    plan = plan_for(data, monday)
-    if not plan:
+    plans = Plans(data)  # every plan: an opening session may cook in a week before its own
+    if not plans.shops(monday):
         return []
-    shop = shopping_list(data, db, plan, monday, today=today)
+    shop = shopping_list(data, db, plans, monday, today=today)
     ticked = db.ticked(monday)
     head = "\n## Shopping list this week (bought = ticked on the list; after a shop, what is still "
     out = [head + "to buy was not found or not bought yet)"]
