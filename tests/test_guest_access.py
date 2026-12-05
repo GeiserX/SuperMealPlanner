@@ -1,7 +1,9 @@
 """A guest can read the household pages after signing in."""
 
+import datetime as dt
 import hashlib
 import secrets
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -9,7 +11,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from supermealplanner import access
-from supermealplanner.planner import generate, plans_dir
+from supermealplanner.i18n import Translator
+from supermealplanner.planner import Dish, Plan, Session, generate, plans_dir
 from supermealplanner.web import create_app
 
 from .conftest import MONDAY, write_data
@@ -282,6 +285,25 @@ def test_a_guest_sees_the_swapped_ingredient_in_the_household_total(data_dir, mo
     path = f"/recipe/merienda-a?d={MONDAY}"
     total = _guest(app).get(path).text.split('class="who all"', 1)[1].split("</div>", 1)[0]
     assert "Yogur" in total and "Kéfir" in total
+
+
+@pytest.mark.parametrize("guest", [False, True], ids=["household", "guest"])
+def test_the_week_tags_a_batch_session_from_the_next_plan(app, data, guest):
+    web, plan = app
+    start = plan.end
+    cook = start - dt.timedelta(days=1)
+    assert all(s.date != cook for s in plan.sessions)
+    first = replace(plan.days[0], date=start, lunch_cook=cook)
+    session = Session(cook, dishes=[Dish(first.lunch, cook, [start])])
+    Plan(start, 1, 0, [first], [session]).save(plans_dir(data) / f"{start}.yaml")
+
+    c = _guest(web) if guest else TestClient(web)
+    r = c.get("/week", params={"d": cook})
+    assert r.status_code == 200
+    t = Translator(data.locale)
+    day_label = t.date(cook).capitalize()
+    heading = r.text.split(day_label, 1)[1].split("</h2>", 1)[0]
+    assert f'<span class="tag">{t("tag_batch")}</span>' in heading
 
 
 @pytest.mark.parametrize("value", ["²³.abc", "9" * 400 + ".abc", ".abc", "12x.abc", ""])
