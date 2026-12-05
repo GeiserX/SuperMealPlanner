@@ -654,7 +654,7 @@ def _draft(
     for w in range(weeks):
         sessions += _choose_sessions(data, start + dt.timedelta(days=7 * w), busy)
     first = Session(date=start, morning=True)
-    if previous is not None and previous.end == start and today is not None:
+    if previous is not None and previous.day(start - dt.timedelta(days=1)) and today is not None:
         for offset in range(1, FIRST_SESSION_LOOKBACK.days + 1):
             cook = start - dt.timedelta(days=offset)
             if cook <= today:
