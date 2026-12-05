@@ -3,7 +3,7 @@ import datetime as dt
 import pytest
 
 from supermealplanner.model import Ahead, DataError, load
-from supermealplanner.planner import Plan, generate, validate
+from supermealplanner.planner import Plan, ahead_session_dates, generate, repair, validate
 
 from .conftest import MONDAY
 
@@ -141,6 +141,29 @@ def test_session_prep_uses_only_recent_sessions_before_the_meal(data):
     for day in plan.days:
         if day.dinner != fallback:
             assert any(1 <= (day.date - s).days <= 3 for s in session_dates), day.date
+
+
+def test_repair_gives_session_prep_only_to_days_after_a_session(data):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = 14
+    ready = {"ensalada-0", "merluza-cena-0"}  # need nothing from a session
+    for r in data.recipes.values():
+        if "dinner" in r.meals and r.id not in ready:
+            r.ahead = [Ahead(step="Roast a pepper.", session=True)]
+    plan = generate(data, MONDAY, 2, ratings={"merluza-cena-0": -1})
+    gone = [d.date for d in plan.days if d.dinner == "ensalada-0"]
+    assert gone  # drawn on a day no session comes before
+    # the other salads keep its protein but need a session, so they may not take its place there
+
+    changed, _ = repair(data, plan, MONDAY, retired={("ensalada-0", "dinner")})
+    assert changed == len(gone)
+    sessions = {s.date for s in plan.sessions}
+    for day in plan.days:
+        assert day.dinner != "ensalada-0", day.date
+        if any(step.session for step in data.recipes[day.dinner].ahead):
+            assert sessions.intersection(ahead_session_dates(day.date)), (day.date, day.dinner)
 
 
 def test_weekly_minimums(data):

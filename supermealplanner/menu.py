@@ -477,7 +477,7 @@ def _amount(data: Data, was: str, a: dict) -> None:
         raise MenuError(f"{use.id} and {was} are in different units: give qty, per serving")
 
 
-def _regenerate(data: Data, plans, op: Op) -> set[Path]:
+def _regenerate(data: Data, plans, op: Op, paused: set[dt.date]) -> set[Path]:
     start = op.args["from"]
     path = plans_dir(data) / f"{start.isoformat()}.yaml"
     seed = plans[path].seed + 1000 if path in plans else None  # past every seed that draw tried
@@ -507,7 +507,7 @@ def _regenerate(data: Data, plans, op: Op) -> set[Path]:
 
         ratings = DB(data.state / "supermealplanner.db").ratings()
         plans[path] = generate(
-            data, start, 4, busy=busy, previous=previous, seed=seed, ratings=ratings
+            data, start, 4, busy=busy, previous=previous, seed=seed, ratings=ratings, paused=paused
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None
@@ -664,7 +664,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             elif op.kind in ("use", "restore"):
                 touched |= _use(data, plans, op, today)
             elif op.kind == "regenerate":
-                touched |= _regenerate(data, plans, op)
+                touched |= _regenerate(data, plans, op, paused)
             elif op.kind == "shift":
                 touched |= _shift(data, plans, op)
                 # the days the menu left are paused, so nothing new is drawn for them; paused

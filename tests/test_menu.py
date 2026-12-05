@@ -10,8 +10,10 @@ from fastapi.testclient import TestClient
 from supermealplanner import changes, context, menu
 from supermealplanner.db import DB
 from supermealplanner.i18n import Translator
-from supermealplanner.model import load
+from supermealplanner.model import Ahead, load
 from supermealplanner.planner import (
+    Plans,
+    ahead_session_dates,
     generate,
     load_plan,
     nibbles,
@@ -368,6 +370,28 @@ def test_a_new_draw_from_a_monday_keeps_the_days_before_it(data_dir):
     state = type("S", (), {"data": data, "today": lambda self: MONDAY})()
     assert ensure_plan(state, MONDAY) is None
     assert load_plan(plans_dir(data) / f"{D(7)}.yaml").days == again.days
+
+
+def test_a_new_draw_sees_a_pause_made_in_the_same_change(data_dir):
+    data = planned(data_dir)
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = 14
+    for r in data.recipes.values():
+        if "dinner" in r.meals and r.id != "ensalada-0":
+            r.ahead = [Ahead(step="Roast a pepper.", session=True)]
+    # the weekend before the new draw is paused, so its Saturday session never happens
+    change(
+        data, {"pause": {"from": str(D(5)), "to": str(D(6))}}, {"regenerate": {"from": str(D(7))}}
+    )
+    plans = Plans(data)
+    new = plans.plan(D(7), raw=True)
+    assert new.start == D(7)
+    for day in new.days[:3]:
+        if any(step.session for step in data.recipes[day.dinner].ahead):
+            before = [x for x in ahead_session_dates(day.date) if plans.sessions_on(x)]
+            assert before, (day.date, day.dinner)
 
 
 def test_the_last_menu_change_can_be_undone_once(data_dir):
