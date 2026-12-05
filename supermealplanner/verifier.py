@@ -537,9 +537,25 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
         + thaw_now(data, served_),
         "recipes": recipe_texts(data, dishes),
     }
+    if guests := guests_now(data, plans, monday):  # absent with no guests: the key stays the same
+        after["guests"] = guests
     text = brief(data, today, PLAN_ANSWER, problems, after, None)
     body = text.split("\n", 1)[1]
     return text, hashlib.sha256((PLAN_SYSTEM + body).encode()).hexdigest(), found
+
+
+def guests_now(data: Data, plans: Plans, monday: dt.date) -> list[str]:
+    """The guest servings at each meal of the two weeks (household.guests): the menu does not say
+    them, and a plan judged without them misses a pot too small or a dish wrong for guests."""
+    out = []
+    for i in range(14):
+        d = monday + dt.timedelta(days=i)
+        if plans.day(d) is None:  # paused, or no plan: nobody cooks
+            continue
+        for meal in ("breakfast", "lunch", "snack", "dinner"):
+            if n := data.household.guests_at(d, meal):
+                out.append(f"{d.isoformat()} {meal}: {n:g} guest servings")
+    return out
 
 
 def sessions_now(data: Data, plans: Plans, monday: dt.date) -> list[str]:
@@ -759,6 +775,8 @@ def brief(data: Data, today: dt.date, answer: str, problems: list[str], after: d
         "(Only this week and the next are shown. A session may cook for lunches after them: a "
         "dish missing from this menu is not evidence that it is on no meal.)"
     )
+    if after.get("guests"):
+        out += ["Guests (reference servings on top of the household's):", *after["guests"]]
     out += after.get("sessions", []) + after.get("reminders", []) + after.get("pantry", [])
     if after.get("standing"):
         out += ["", "## Problems already there before the answer (certain; the app's check)"]

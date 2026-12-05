@@ -366,7 +366,9 @@ def servings_on(
                 if rid:
                     k = key(d, meal, rid)
                     add(k, factors(data, db, d.date, kcal, meal))
-                    add(k, {"guests": hh.guests_at(d.date, meal)})  # never a side: no such key
+                    # the side salad goes with lunch, so lunch's guests eat it too
+                    at = "lunch" if meal == "side" else meal
+                    add(k, {"guests": hh.guests_at(d.date, at)})
     return total
 
 
@@ -653,7 +655,7 @@ def thaw_for(data: Data, db: DB, plan: Plan, day: dt.date) -> list[Thaw]:
         if r is None:
             continue
         eaters = factors(data, db, day, meal=meal)
-        if guests := data.household.guests_at(day, meal):
+        if guests := data.household.guests_at(day, "lunch" if meal == "side" else meal):
             eaters["guests"] = guests
         for iid, qty in amounts(data, r, eaters).items():
             ing = data.ingredients[iid]

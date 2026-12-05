@@ -12,7 +12,7 @@ from supermealplanner import changes
 from supermealplanner.db import DB
 from supermealplanner.model import DataError, check, load
 from supermealplanner.planner import generate
-from supermealplanner.portions import batch_sheet, needs, servings_by_eater, thaw_for
+from supermealplanner.portions import batch_sheet, needs, recipe_of, servings_by_eater, thaw_for
 
 from .conftest import MONDAY
 
@@ -52,8 +52,7 @@ def test_saturday_lunch_guests_are_on_the_weeks_shopping_list(data_dir, week):
     plan, before, db = week
     _guests(data_dir, {"sunday_lunch": 0, "saturday_lunch": 4})
     after = load(data_dir)
-    rows = servings_by_eater(after, db, plan, MONDAY)
-    assert sum(row.get("guests", 0) for row in rows.values()) == 4
+    assert _guests_in_week(after, db, plan, MONDAY) == 4
     _s, x = _saturday_lunch(plan)
     r = after.recipes[x.recipe]
     grew = {
@@ -198,7 +197,11 @@ def _lunch_dishes(plan, day):
 
 
 def _guests_in_week(data, db, plan, monday) -> float:
-    return sum(row.get("guests", 0) for row in servings_by_eater(data, db, plan, monday).values())
+    """Guest servings of the week's main dishes (lunch guests eat the side salad on top)."""
+    rows = servings_by_eater(data, db, plan, monday)
+    return sum(
+        row.get("guests", 0) for k, row in rows.items() if not recipe_of(data, k).has("side")
+    )
 
 
 def test_a_dated_lunch_is_bought_for_on_its_date_only(data_dir, week):
@@ -328,3 +331,29 @@ def test_the_planner_leans_to_guest_dishes_on_a_dated_day(data_dir):
     weekly = _saturday_guest_dinners(data_dir)
     _guests(data_dir, {f"{SATURDAY + dt.timedelta(days=7 * k)}_dinner": 4 for k in range(32)})
     assert _saturday_guest_dinners(data_dir) == weekly >= without + 5
+
+
+def test_lunch_guests_eat_the_side_salad_too(data_dir, week):
+    plan, _before, db = week
+    day = next(d for d in plan.days if d.side)
+    _guests(data_dir, {f"{day.date}_lunch": 3})
+    after = load(data_dir)
+    monday = day.date - dt.timedelta(days=day.date.weekday())
+    rows = servings_by_eater(after, db, plan, monday)
+    side = [k for k in rows if recipe_of(after, k).id == day.side]
+    assert sum(rows[k].get("guests", 0) for k in side) == 3
+
+
+def test_the_plan_check_sees_the_guests(data_dir, week):
+    from supermealplanner import verifier
+    from supermealplanner.planner import plans_dir
+
+    plan, before, db = week
+    plan.save(plans_dir(before) / f"{MONDAY}.yaml")
+    _text, key = verifier.plan_brief(before, db, MONDAY)
+    _guests(data_dir, {f"{SATURDAY}_dinner": 2})
+    text, guest_key = verifier.plan_brief(load(data_dir), db, MONDAY)
+    assert guest_key != key
+    assert f"{SATURDAY} dinner: 2" in text
+    _guests(data_dir, {"sunday_lunch": 0})  # no guests: the brief is as it was
+    assert verifier.plan_brief(load(data_dir), db, MONDAY)[1] == key
