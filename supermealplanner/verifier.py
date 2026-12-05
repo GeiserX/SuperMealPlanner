@@ -517,7 +517,8 @@ def plan_brief(data: Data, db: DB, today: dt.date) -> tuple[str, str]:
 def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
     """plan_brief, with the consistency check's problems it was built from: the problems and the
     key of one reading of the plan."""
-    found = doctor.problems(data, db, today)
+    plans = Plans(data)  # one reading: a plan saved meanwhile must not split problems from brief
+    found = doctor.problems(data, db, today, plans=plans)
     # a recipe nobody can have is about the library, not this plan, and names someone's food: the
     # findings of this check reach private chats, so it stays out of the brief. A step nobody
     # marked is asked about by the morning's day message, and its own turn reorganises the week:
@@ -525,7 +526,6 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
     problems = [p.text for p in found if p.kind not in (*SKIP, "avoided", "unconfirmed")]
     t = Translator(data.locale)
     monday = today - dt.timedelta(days=today.weekday())
-    plans = Plans(data)
     dishes: set[str] = set()
     served_ = []
     for i in range(14):
@@ -537,7 +537,7 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
         "menu": doctor_menu(data, t, today, plans),
         "sessions": sessions_now(data, plans, monday),
         # every task of the two weeks with what was said of it: the chat's reminders among them
-        "reminders": tasks.tasks_now(data, db, monday, monday + dt.timedelta(days=13))
+        "reminders": tasks.tasks_now(data, db, monday, monday + dt.timedelta(days=13), plans=plans)
         + thaw_now(data, served_),
         "recipes": recipe_texts(data, dishes),
     }

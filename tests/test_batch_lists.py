@@ -8,8 +8,9 @@ import datetime as dt
 import pytest
 from fastapi.testclient import TestClient
 
-from supermealplanner import doctor, pantry, web
+from supermealplanner import doctor, pantry, verifier, web
 from supermealplanner.db import DB
+from supermealplanner.model import Ahead
 from supermealplanner.planner import Plan, Plans, generate
 from supermealplanner.portions import needs
 
@@ -104,3 +105,42 @@ def test_list_have_write_and_read_agree_for_same_week(data_dir, monkeypatch):
         got = client.get(f"/api/v1/list?d={D(0)}", headers=h)
     assert put.status_code == got.status_code == 200
     assert put.json()["have"] == got.json()["have"]
+
+
+def test_plan_check_uses_one_snapshot_for_problems_and_menu(data, tmp_path, monkeypatch):
+    """A plan saved while the check runs must not split it: the problems and the menu of the
+    brief come from the same reading of the plans."""
+    db = DB(tmp_path / "review.db")
+    data.recipes["merienda-a"].ahead = [Ahead(step="Make dough.", session=True)]
+    old = day(D(0))
+    old.snack = "merienda-a"
+    write(data, Plan(D(0), 1, 0, [old], []))
+    real = doctor.problems
+
+    def update_after_check(*args, **kwargs):
+        result = real(*args, **kwargs)
+        write(data, Plan(D(0), 1, 0, [day(D(0))], []))  # the snack changes after the problems
+        return result
+
+    monkeypatch.setattr(doctor, "problems", update_after_check)
+    brief, _, found = verifier.plan_state(data, db, D(0))
+    late = [p for p in found if p.kind == "prep_late"]
+    assert late
+    assert "snack Merienda a [merienda-a]" in brief
+
+
+def test_plan_check_reads_its_tasks_from_the_same_snapshot(data, tmp_path, monkeypatch):
+    """The brief's task list comes from the reading the problems came from: a session the
+    problems saw is still a task in the brief after a plan without it is saved."""
+    db = DB(tmp_path / "review.db")
+    write(data, Plan(D(0), 1, 0, [day(D(1), "pollo-0", D(0))], [cooked(D(0), "pollo-0", D(1))]))
+    real = doctor.problems
+
+    def update_after_check(*args, **kwargs):
+        result = real(*args, **kwargs)
+        write(data, Plan(D(0), 1, 0, [day(D(1))], []))  # the session goes after the problems
+        return result
+
+    monkeypatch.setattr(doctor, "problems", update_after_check)
+    brief, _, _ = verifier.plan_state(data, db, D(0))
+    assert "## Tasks" in brief

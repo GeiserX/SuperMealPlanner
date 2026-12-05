@@ -119,11 +119,18 @@ def _day(d: dt.date) -> str:
     return f"{WEEKDAYS[d.weekday()]} {d.isoformat()}"
 
 
-def problems(data: Data, db: DB, today: dt.date, offered: list[dict] | tuple = ()) -> list[Problem]:
+def problems(
+    data: Data,
+    db: DB,
+    today: dt.date,
+    offered: list[dict] | tuple = (),
+    plans: Plans | None = None,
+) -> list[Problem]:
     """Everything that no longer fits, in a fixed order. offered: reminders an answer offers and
     nobody has tapped yet ({"when": "YYYY-MM-DD HH:MM", "recipe", "date"}, as llm.reminders gives
-    them), counted as set, so a proposal can be checked before it goes out."""
-    plans = Plans(data)
+    them), counted as set, so a proposal can be checked before it goes out. plans: a reading of
+    the plans already in hand (verifier.plan_state builds its brief from the same one)."""
+    plans = plans or Plans(data)
     monday = today - dt.timedelta(days=today.weekday())
     end = monday + dt.timedelta(days=13)  # the end of next week
     dates = [today + dt.timedelta(days=i) for i in range((end - today).days + 1)]
@@ -136,7 +143,9 @@ def problems(data: Data, db: DB, today: dt.date, offered: list[dict] | tuple = (
     # chain, the problem is that nobody said, not the chain
     window = [
         x
-        for x in tasks.tracked(data, db, today - dt.timedelta(days=tasks.ASK_DAYS), today)
+        for x in tasks.tracked(
+            data, db, today - dt.timedelta(days=tasks.ASK_DAYS), today, plans=plans
+        )
         if x.kind in tasks.STEPS and x.day < today
     ]
     undone = {x.key for x in window if said.get(x.key) == tasks.NOT_DONE}
@@ -498,7 +507,7 @@ def _chains(
 
     start = at(today)
     first = today - dt.timedelta(days=3)  # a soak or thaw a few days back still counts
-    found = tasks.tasks_for(data, db, first, dates[-1])
+    found = tasks.tasks_for(data, db, first, dates[-1], plans=plans)
     auto = [x for x in found if x.source == "auto" and x.key not in drop]
     gone = {f"r:{int(r['cancel'])}" for r in offered if str(r.get("cancel", "")).isdigit()}
     gone |= drop
