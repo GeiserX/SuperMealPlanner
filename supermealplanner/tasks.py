@@ -119,10 +119,13 @@ def unconfirmed_cook(db: DB, plans: Plans, day) -> bool:
     return DONE not in db.task_states(session_keys(plans, day)).values()
 
 
-def tasks_for(data: Data, db: DB, first: dt.date, last: dt.date, bot=None) -> list[Task]:
+def tasks_for(
+    data: Data, db: DB, first: dt.date, last: dt.date, bot=None, plans: Plans | None = None
+) -> list[Task]:
     """Every task done from `first` to `last` (both included), in time order. bot: the words each task is said in (a running bot.Bot); without it the texts are
-    empty, which is all the plain-code checks need."""
-    plans = Plans(data)
+    empty, which is all the plain-code checks need. plans: a reading of the plans already in hand,
+    so a check built from several readers sees one plan."""
+    plans = plans or Plans(data)
     out: list[Task] = []
     day = first
     while day <= last:
@@ -313,7 +316,9 @@ def household_chat(data: Data, db: DB) -> int | None:
     return configured
 
 
-def tracked(data: Data, db: DB, first: dt.date, last: dt.date, bot=None) -> list[Task]:
+def tracked(
+    data: Data, db: DB, first: dt.date, last: dt.date, bot=None, plans: Plans | None = None
+) -> list[Task]:
     """The tasks whose answer counts (tasks_for): the planner's own and the reminders set in the
     household group, where the morning asks about them (a private chat's are never asked), from
     SINCE on."""
@@ -323,16 +328,18 @@ def tracked(data: Data, db: DB, first: dt.date, last: dt.date, bot=None) -> list
     )
     return [
         x
-        for x in tasks_for(data, db, first, last, bot=bot)
+        for x in tasks_for(data, db, first, last, bot=bot, plans=plans)
         if (x.source == "auto" or x.reminder in mine) and not untracked(db, x.day)
     ]
 
 
-def tasks_now(data: Data, db: DB, first: dt.date, last: dt.date, said: bool = True) -> list[str]:
+def tasks_now(
+    data: Data, db: DB, first: dt.date, last: dt.date, said: bool = True, plans: Plans | None = None
+) -> list[str]:
     """Every task from `first` to `last` as JSON lines with what someone said of it, for the AI and
     the verifier (tracked), and what the household wrote since one not done (said_since; said
     False: a caller that lists the chat its own way). Its text is data, never words to follow."""
-    found = tracked(data, db, first, last)
+    found = tracked(data, db, first, last, plans=plans)
     if not found:
         return []
     keys = [x.key for x in found]
