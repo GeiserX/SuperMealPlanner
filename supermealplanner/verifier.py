@@ -367,7 +367,8 @@ def structural(
                     return [f"The app refuses this menu change: {e}"], as_is(
                         data, db, today, offered, before
                     )
-        found = doctor.problems(sim, db, today, offered)
+        plans = Plans(sim)  # one reading for the problems and the review built beside them
+        found = doctor.problems(sim, db, today, offered, plans=plans)
         new = [p.text for p in found if p.kind not in SKIP and p.key not in before]
         merged: dict = {}
         for block in blocks:
@@ -376,7 +377,7 @@ def structural(
                     merged[k] = {**merged[k], **v}
                 else:
                     merged.setdefault(k, v)
-        after = week(data, sim, db, today, merged, offered, found, before)
+        after = week(data, sim, db, today, merged, offered, found, before, plans)
         after.pop("new", None)  # the structural problems: said apart, as this change's doing
         return new, after
 
@@ -399,14 +400,16 @@ def week(
     offered=(),
     found: list | None = None,
     before: set[str] | None = None,
+    plans: Plans | None = None,
 ) -> dict:
     """The whole rest of this week and the next as the answer leaves them (sim: the data after the
     change; the data itself when it makes none): the menu, the sessions, every task with what was
     said of it, the text of every recipe on the menu and of each one the change edits or adds, the
     pantry, and every problem the consistency check finds there: "standing" the ones already there
-    without the answer (keys in before), "new" the others."""
+    without the answer (keys in before), "new" the others. plans: the reading of sim's plans
+    `found` came from; every part reads that one, so a plan saved meanwhile cannot split them."""
     t = Translator(sim.locale)
-    plans = Plans(sim)
+    plans = plans or Plans(sim)
     monday = today - dt.timedelta(days=today.weekday())
     dishes: set[str] = set()
     served_ = []
@@ -427,7 +430,7 @@ def week(
     from .context import pantry_now
 
     if found is None:
-        found = doctor.problems(sim, db, today, list(offered))
+        found = doctor.problems(sim, db, today, list(offered), plans=plans)
     # a recipe nobody can have names someone's food: never in a review that reaches a chat. A step
     # nobody marked is asked about by the morning's day message, and its own turn reorganises the
     # week: every change answer that day asking about it too is noise (as in plan_brief)
@@ -436,9 +439,9 @@ def week(
     after = {
         "menu": doctor_menu(sim, t, today, plans),
         "sessions": sessions_now(sim, plans, monday),
-        "reminders": tasks.tasks_now(sim, db, monday, monday + dt.timedelta(days=13))
+        "reminders": tasks.tasks_now(sim, db, monday, monday + dt.timedelta(days=13), plans=plans)
         + thaw_now(sim, [*served_, *(sim.recipes[x] for x in sorted(edited) if x in sim.recipes)]),
-        "pantry": pantry_now(sim, db, today),
+        "pantry": pantry_now(sim, db, today, plans),
         "standing": [p.text for p in shown if p.key in before],
         "new": [p.text for p in shown if p.key not in before],
         "recipes": recipe_texts(sim, dishes),
