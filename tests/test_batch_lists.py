@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from supermealplanner import doctor, pantry, verifier, web
 from supermealplanner.db import DB
 from supermealplanner.model import Ahead
-from supermealplanner.planner import Plan, Plans, generate
+from supermealplanner.planner import Plan, Plans, Swap, generate
 from supermealplanner.portions import needs
 
 from .test_app_api import auth, pair
@@ -225,3 +225,26 @@ def test_answer_review_reads_one_snapshot_for_problems_and_menu(data, tmp_path, 
     after = verifier.as_is(data, db, D(0), ())
     assert any("snack Merienda a [merienda-a]" in line for line in after["menu"])
     assert any("Merienda a" in line for line in after["standing"])
+
+
+@pytest.mark.parametrize("edit", ["recipe", "swap"])
+def test_plan_key_tracks_a_lunch_a_session_cooks_for_later(data, tmp_path, edit):
+    """A session of the two weeks cooks a lunch eaten after them. A change to that lunch's recipe,
+    or a swap on its day, changes what the session cooks and buys, so it changes the check."""
+    db = DB(tmp_path / "review.db")
+    later = day(D(14), "pollo-0", D(12))
+    plan = Plan(D(14), 1, 0, [later], [cooked(D(12), "pollo-0", D(14))])
+    write(data, plan)
+    text, before = verifier.plan_brief(data, db, D(0))
+    assert f"pollo-0 for {D(14)}" in text
+    qty = needs(data, db, Plans(data), D(7))["pollo"]
+    if edit == "recipe":
+        data.recipes["pollo-0"].ingredients[0].qty += 10
+    else:
+        later.swaps.append(Swap("lunch", "pollo", "merluza"))
+        write(data, plan)
+    assert needs(data, db, Plans(data), D(7)).get("pollo", 0) != qty
+    text, after = verifier.plan_brief(data, db, D(0))
+    assert after != before
+    if edit == "swap":
+        assert f"{D(14)} lunch pollo-0: Merluza [merluza] instead of Pollo [pollo]" in text
