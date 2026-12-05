@@ -101,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         day = dt.date.fromisoformat(a.week)
         monday = day - dt.timedelta(days=day.weekday())
         plan = Plans(data)  # every plan: an opening session may cook in a week before its own
-        if not plan.shops(monday):
+        if plan.plan(monday) is None and not plan.shops(monday):
             print("no plan covers that week", file=sys.stderr)
             return 1
         t = Translator(data.locale)

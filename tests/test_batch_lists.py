@@ -268,3 +268,69 @@ def test_chat_context_warns_of_an_opening_session_food_not_bought(data, tmp_path
         "needed today or tomorrow and not bought" in line and "merluza" in line
         for line in context.list_now(data, db, D(5))
     )
+
+
+def test_the_chat_list_names_the_product_and_packs_to_buy(data_dir):
+    """With a store catalogue, /list in the chat says what to take from the shelf, as the web
+    list and the command line do."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from supermealplanner.bot import Bot
+    from supermealplanner.i18n import Translator
+    from supermealplanner.model import load
+    from supermealplanner.planner import plans_dir
+    from supermealplanner.portions import shopping_list
+
+    from .conftest import MONDAY
+    from .test_settings_stores_bot import CATALOG
+    from .test_settings_stores_bot import write as write_file
+
+    write_file(data_dir, "stores/store.yaml", dict(CATALOG, store="store"))  # the default store
+    data = load(data_dir)
+    generate(data, MONDAY).save(plans_dir(data) / f"{MONDAY}.yaml")
+    db = DB(data.state / "supermealplanner.db")
+    t = Translator(data.locale)
+    shop = shopping_list(data, db, Plans(data), MONDAY, t, today=MONDAY)
+    oil = next(x for s in shop.stores for x in s.lines if x.ingredient.id == "aceite")
+    assert oil.pick is not None
+
+    bot = Bot(SimpleNamespace(data=data, db=db, today=lambda: MONDAY))
+    text = asyncio.run(bot.cmd_list(None, "", None))
+
+    assert oil.pick.text(t) in text and oil.amount in text
+
+
+def test_a_week_with_every_day_paused_has_an_empty_list_not_no_plan(data_dir, monkeypatch, capsys):
+    """A plan still covers a week the household paused whole: its list is empty."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from supermealplanner import cli, menu
+    from supermealplanner.bot import Bot
+    from supermealplanner.i18n import Translator
+    from supermealplanner.model import load
+    from supermealplanner.planner import plans_dir
+
+    from .conftest import MONDAY
+
+    data = load(data_dir)
+    generate(data, MONDAY).save(plans_dir(data) / f"{MONDAY}.yaml")
+    week = MONDAY + dt.timedelta(days=14)
+    pause = {"pause": {"from": str(week), "to": str(week + dt.timedelta(days=6))}}
+    menu.apply(data, menu.parse([pause], data), MONDAY)
+    assert not Plans(data).shops(week) and Plans(data).plan(week) is not None
+    db = DB(data.state / "supermealplanner.db")
+
+    assert cli.main(["--data", str(data.root), "shopping", "--week", str(week)]) == 0
+    assert "no plan covers" not in capsys.readouterr().err
+    reply = asyncio.run(
+        Bot(SimpleNamespace(data=data, db=db, today=lambda: week)).cmd_list(None, "", None)
+    )
+    assert reply != Translator(data.locale)("no_plan_week")
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setenv("SMP_BOT", "0")
+    with TestClient(web.create_app(data.root)) as client:
+        empty = client.get(f"/list?d={week}").text
+        missing = client.get(f"/list?d={MONDAY + dt.timedelta(days=70)}").text
+    assert empty != missing
