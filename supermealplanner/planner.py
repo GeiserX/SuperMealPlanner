@@ -1234,22 +1234,22 @@ def _daily_breaks(data: Data, days: list[Day]) -> list[str]:
                 why = swap_breaks(data, d, x)
                 if why:
                     errs.append(f"{d.date} {meal}: {why}")
-        if d.lunch not in data.recipes or d.dinner not in data.recipes:
-            continue  # reported as unknown above
-        dinner = data.recipes[d.dinner]
-        for meal in ("lunch", "dinner"):
-            if data.recipes[getattr(d, meal)].has("side"):
+        # An unknown main is reported above. The other main is still checked on its own.
+        lunch, dinner = data.recipes.get(d.lunch), data.recipes.get(d.dinner)
+        for meal, r in (("lunch", lunch), ("dinner", dinner)):
+            if r is not None and r.has("side"):
                 errs.append(f"{d.date} {meal}: a side salad is not a main dish")
         for p in hh.people:
-            bad = [t for t in p.avoid_tags_at_dinner if dinner.has(t)]
+            bad = [t for t in p.avoid_tags_at_dinner if dinner is not None and dinner.has(t)]
             if bad:
                 errs.append(f"{d.date} dinner {d.dinner}: {p.name} avoids {bad} at dinner")
-        lunch = data.recipes[d.lunch]
         gap = (d.date - d.lunch_cook).days
         if gap < 0:
             errs.append(f"{d.date} lunch cooked after it is eaten")
-        elif gap > lunch.fridge_days and not lunch.freezes:
+        elif lunch is not None and gap > lunch.fridge_days and not lunch.freezes:
             errs.append(f"{d.date} lunch {d.lunch}: {gap} days old and does not freeze")
+        if lunch is None or dinner is None:
+            continue
         if rules.salad_daily and not (lunch.has("salad") or dinner.has("salad") or d.side):
             errs.append(f"{d.date}: no salad")
 

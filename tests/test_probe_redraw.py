@@ -2,12 +2,21 @@
 
 import datetime as dt
 
+import pytest
 import yaml
 
 from supermealplanner import menu, tasks
 from supermealplanner.db import DB
 from supermealplanner.model import load
-from supermealplanner.planner import generate, load_plan, plans_dir, validate
+from supermealplanner.planner import (
+    generate,
+    has_main_salad,
+    load_plan,
+    paused_days,
+    plans_dir,
+    validate,
+    without,
+)
 
 from .conftest import HOUSEHOLD, MONDAY, recipe
 
@@ -47,14 +56,42 @@ def test_redraw_does_not_keep_an_old_break_in_a_week_it_draws_anew(data_dir):
     assert not [e for e in validate(data, after) if e.startswith("week 4")], validate(data, after)
 
 
-def _avoid_a_new_food_in(data, rid):
+def _avoid_a_new_food_in(data, rid, food="pimenton"):
     """A person starts to avoid a food that only this recipe uses."""
-    data.ingredients["pimenton"] = data.ingredients["tomate"].model_copy(
-        update={"id": "pimenton", "name": "Pimentón"}
+    data.ingredients[food] = data.ingredients["tomate"].model_copy(
+        update={"id": food, "name": food.capitalize()}
     )
     r = data.recipes[rid]
-    r.ingredients.append(r.ingredients[0].model_copy(update={"id": "pimenton", "qty": 2}))
-    data.household.people[0].avoid_ingredients.append("pimenton")
+    r.ingredients.append(r.ingredients[0].model_copy(update={"id": food, "qty": 2}))
+    data.household.people[0].avoid_ingredients.append(food)
+
+
+def _with_out_meal(data_dir):
+    out = recipe("eat-out", ["lunch", "dinner"], "quick", "mixed", ["out"])
+    (data_dir / "recipes" / "eat-out.yaml").write_text(yaml.safe_dump(out, allow_unicode=True))
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    return data, path
+
+
+def _set(data, day, meal, rid):
+    ops = [{"set": {"date": str(day), "meal": meal, "recipe": rid}}]
+    menu.apply(data, menu.parse(ops, data), MONDAY)
+
+
+def _cooked(data, plan, day):
+    """The household marks done the session that cooks this day's lunch; returns its date."""
+    session = next(s for s in plan.sessions if any(day in x.eat for x in s.dishes))
+    DB(data.state / "supermealplanner.db").mark_task(
+        tasks.session_key(session.date, session.morning), tasks.DONE, None
+    )
+    return session.date
+
+
+def _keeps_one_day_only(data, rid):
+    data.recipes[rid].fridge_days = 0
+    data.recipes[rid].freezes = False
 
 
 def test_redraw_keeps_a_cooked_pot_that_now_holds_an_avoided_food(data_dir):
@@ -86,13 +123,8 @@ def test_redraw_keeps_a_cooked_pot_that_now_holds_an_avoided_food(data_dir):
 
 
 def test_redraw_keeps_a_meal_eaten_out_that_now_holds_an_avoided_food(data_dir):
-    out = recipe("eat-out", ["lunch", "dinner"], "quick", "mixed", ["out"])
-    (data_dir / "recipes" / "eat-out.yaml").write_text(yaml.safe_dump(out, allow_unicode=True))
-    data = load(data_dir)
-    path = plans_dir(data) / f"{MONDAY}.yaml"
-    generate(data, MONDAY).save(path)
-    ops = [{"set": {"date": str(D(10)), "meal": "dinner", "recipe": "eat-out"}}]
-    menu.apply(data, menu.parse(ops, data), MONDAY)
+    data, path = _with_out_meal(data_dir)
+    _set(data, D(10), "dinner", "eat-out")
     _avoid_a_new_food_in(data, "eat-out")
 
     menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], D(3))
@@ -102,3 +134,80 @@ def test_redraw_keeps_a_meal_eaten_out_that_now_holds_an_avoided_food(data_dir):
     assert [e for e in validate(data, after, repeats=False) if "avoided ingredient" in e] == [
         f"{D(10)} dinner: eat-out uses an avoided ingredient"
     ]
+
+
+def test_redraw_keeps_a_cooked_pot_that_a_pause_and_a_shorter_fridge_limit_make_too_old(data_dir):
+    """The pause moves the pot's cook day, so its break differs from the one the old file holds."""
+    data, path = _with_out_meal(data_dir)
+    menu.apply(data, menu.parse([{"pause": {"from": str(D(25)), "to": str(D(25))}}], data), D(24))
+    shown = without(load_plan(path), paused_days(data))
+    assert shown.day(D(27)).lunch_cook == D(26)
+    assert _cooked(data, shown, D(27)) == D(26)
+    rid = shown.day(D(27)).lunch
+    _keeps_one_day_only(data, rid)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], D(27))
+
+    after = load_plan(path)
+    assert (after.day(D(27)).lunch, after.day(D(27)).lunch_cook) == (rid, D(26))
+    assert f"{D(27)} lunch {rid}: 1 days old and does not freeze" in validate(data, after)
+
+
+@pytest.mark.parametrize("kept", ["lunch", "dinner"])
+def test_a_kept_meals_break_still_counts_when_the_other_main_is_deleted(data_dir, kept):
+    data, path = _with_out_meal(data_dir)
+    if kept == "lunch":
+        old = load_plan(path)
+        cook = _cooked(data, old, D(27))
+        rid = old.day(D(27)).lunch
+        _keeps_one_day_only(data, rid)
+        expected = f"{D(27)} lunch {rid}: {(D(27) - cook).days} days old and does not freeze"
+    else:
+        _set(data, D(27), "dinner", "eat-out")
+        old = load_plan(path)
+        data.recipes["eat-out"].tags.append("spicy")
+        person = data.household.people[0]
+        person.avoid_tags_at_dinner.append("spicy")
+        expected = f"{D(27)} dinner eat-out: {person.name} avoids ['spicy'] at dinner"
+    other = old.day(D(27)).dinner if kept == "lunch" else old.day(D(27)).lunch
+    del data.recipes[other]
+    assert expected in validate(data, old, repeats=False)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], D(27))
+
+    assert expected in validate(data, load_plan(path), repeats=False)
+
+
+def test_a_redraw_keeps_a_day_with_no_salad_when_both_mains_are_kept_and_no_side_fits(data_dir):
+    data, path = _with_out_meal(data_dir)
+    old = load_plan(path)
+    assert old.day(D(27)).side is None and has_main_salad(data, old.day(D(27)))
+    data.household.rules.salad_daily = False
+    _set(data, D(27), "dinner", "eat-out")
+    data.household.rules.salad_daily = True
+    _avoid_a_new_food_in(data, "guarnicion-0")
+    _avoid_a_new_food_in(data, "guarnicion-1", food="comino")
+    old = load_plan(path)
+    _cooked(data, old, D(27))
+    assert f"{D(27)}: no salad" in validate(data, old, repeats=False)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], D(27))
+
+    after = load_plan(path)
+    assert (after.day(D(27)).lunch, after.day(D(27)).dinner) == (old.day(D(27)).lunch, "eat-out")
+
+
+def test_a_redraw_still_adds_a_salad_when_it_can_change_the_dinner(data_dir):
+    data, path = _with_out_meal(data_dir)
+    data.household.rules.salad_daily = False
+    _set(data, D(27), "dinner", "merluza-cena-0")
+    data.household.rules.salad_daily = True
+    _avoid_a_new_food_in(data, "guarnicion-0")
+    _avoid_a_new_food_in(data, "guarnicion-1", food="comino")
+    old = load_plan(path)
+    _cooked(data, old, D(27))
+    assert f"{D(27)}: no salad" in validate(data, old, repeats=False)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], D(27))
+
+    assert f"{D(27)}: no salad" not in validate(data, load_plan(path), repeats=False)
