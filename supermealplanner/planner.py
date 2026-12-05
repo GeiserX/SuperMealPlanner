@@ -306,6 +306,12 @@ class Plans:
         plan = self.plan(day)
         return plan.day(day) if plan else None
 
+    def sessions_before(self, day: dt.date) -> list[dt.date]:
+        """The batch sessions in the AHEAD_KEEPS_DAYS before `day` that happen (not paused, and
+        cooking for days their plan still covers), earliest first: what a dish's session step
+        can count on."""
+        return [x for x in ahead_session_dates(day) if x not in self.paused and self.sessions_on(x)]
+
 
 MEALS = ("breakfast", "lunch", "side", "snack", "dinner")  # in eating order
 # When each meal is the one to show: from, until (local time). The today page and the app open the
@@ -814,11 +820,7 @@ def _breaks_household(data: Data, rid: str, meal: str) -> bool:
 
 
 def repair(
-    data: Data,
-    plan: Plan,
-    today: dt.date,
-    retired: set[tuple[str, str]] | None = None,
-    paused: set[dt.date] | None = None,
+    data: Data, plan: Plan, today: dt.date, retired: set[tuple[str, str]] | None = None
 ) -> int:
     """Fix a plan in place after the data changed, touching only the slots that must change.
 
@@ -827,18 +829,21 @@ def repair(
     now breaks the household's avoided ingredients or dinner rules. A lunch cooked before today stays
     as it is (it is in the fridge); the caller is told about it. retired: (recipe, meal) pairs
     the household just took away ("no porridge at breakfast"), replaced from today on as well.
-    A substitute that needs a step done in a batch session goes first to a day one of this plan's
-    sessions comes before. paused: as in generate.
+    A substitute that needs a step done in a batch session goes first to a day a session comes
+    before, as the plans on disk have them (the consistency check's own reading, so a substitute
+    it would call late is a last resort; when it is the only one, the check reports it).
     Returns (slots changed, cooked lunches that now break a rule).
     """
     retired = retired or set()
-    paused = paused_days(data) if paused is None else paused
-    session_days = {s.date for s in without(plan, paused).sessions if s.dishes}
+    plans = Plans(data)
+    prepped: dict[dt.date, bool] = {}
 
     def ready(r: Recipe, day: dt.date | None) -> bool:
         if day is None or not any(step.session for step in r.ahead):
             return True
-        return bool(session_days.intersection(ahead_session_dates(day)))
+        if day not in prepped:
+            prepped[day] = bool(plans.sessions_before(day))
+        return prepped[day]
 
     uses: dict[str, int] = {}
     last: dict[str, dt.date] = {}
@@ -928,9 +933,8 @@ def repair(
             if not rid:
                 continue
             gone = rid not in data.recipes
-            if gone or (
-                d.date >= today and (_breaks_household(data, rid, meal) or (rid, meal) in retired)
-            ):
+            taken = (rid, "lunch" if meal == "side" else meal) in retired  # a side goes with lunch
+            if gone or (d.date >= today and (_breaks_household(data, rid, meal) or taken)):
                 new = pick(
                     "lunch" if meal == "side" else meal, kinds, d.date, rid, tag=tag, day=d.date
                 )

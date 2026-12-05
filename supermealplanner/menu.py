@@ -642,6 +642,23 @@ def retire(data: Data, pairs: set[tuple[str, str]], start: dt.date) -> int:
         return days
 
 
+def _paused_after(ops: list[Op], was: set[dt.date]) -> set[dt.date]:
+    """The paused days once the block's pauses, resumes and shifts are made, in their order."""
+    paused = set(was)
+    for op in ops:
+        if op.kind == "shift":
+            # the days the menu left are paused, so nothing new is drawn for them; paused days
+            # after `from` move with the dishes
+            first, delta = op.args["from"], dt.timedelta(weeks=op.args["weeks"])
+            gap = {first + dt.timedelta(days=i) for i in range(delta.days)}
+            paused = {d if d < first else d + delta for d in paused} | gap
+        elif op.kind in ("pause", "resume"):
+            span = (op.args["to"] - op.args["from"]).days + 1
+            days = {op.args["from"] + dt.timedelta(days=i) for i in range(span)}
+            paused = paused | days if op.kind == "pause" else paused - days
+    return paused
+
+
 def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None:
     """Make the menu changes, all or none. Raises MenuError when a day has no plan or a hard rule
     of the validator would newly break; then nothing is written. The limit on how often a dish
@@ -654,7 +671,8 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         plans = _load(data)
         known = {p: set(validate(data, plan, repeats=False)) for p, plan in plans.items()}
         was = paused_days(data)
-        paused = set(was)
+        # every pause of the block first: a new draw in it must see them, wherever they come
+        paused = _paused_after(ops, was)
         touched: set[Path] = set()
         for op in ops:
             if op.kind == "set":
@@ -667,15 +685,6 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
                 touched |= _regenerate(data, plans, op, paused)
             elif op.kind == "shift":
                 touched |= _shift(data, plans, op)
-                # the days the menu left are paused, so nothing new is drawn for them; paused
-                # days after `from` move with the dishes
-                first, delta = op.args["from"], dt.timedelta(weeks=op.args["weeks"])
-                gap = {first + dt.timedelta(days=i) for i in range(delta.days)}
-                paused = {d if d < first else d + delta for d in paused} | gap
-            else:
-                span = (op.args["to"] - op.args["from"]).days + 1
-                days = {op.args["from"] + dt.timedelta(days=i) for i in range(span)}
-                paused = paused | days if op.kind == "pause" else paused - days
         shifted = any(op.kind == "shift" for op in ops)
         before = _undated(e for errs in known.values() for e in errs)
         for p in sorted(touched & set(plans)):

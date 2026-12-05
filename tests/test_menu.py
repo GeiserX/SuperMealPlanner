@@ -372,7 +372,8 @@ def test_a_new_draw_from_a_monday_keeps_the_days_before_it(data_dir):
     assert load_plan(plans_dir(data) / f"{D(7)}.yaml").days == again.days
 
 
-def test_a_new_draw_sees_a_pause_made_in_the_same_change(data_dir):
+@pytest.mark.parametrize("pause_first", [True, False])
+def test_a_new_draw_sees_a_pause_made_in_the_same_change(data_dir, pause_first):
     data = planned(data_dir)
     data.household.batch.preferred_days = ["wednesday", "saturday"]
     rules = data.household.rules
@@ -382,9 +383,8 @@ def test_a_new_draw_sees_a_pause_made_in_the_same_change(data_dir):
         if "dinner" in r.meals and r.id != "ensalada-0":
             r.ahead = [Ahead(step="Roast a pepper.", session=True)]
     # the weekend before the new draw is paused, so its Saturday session never happens
-    change(
-        data, {"pause": {"from": str(D(5)), "to": str(D(6))}}, {"regenerate": {"from": str(D(7))}}
-    )
+    ops = [{"pause": {"from": str(D(5)), "to": str(D(6))}}, {"regenerate": {"from": str(D(7))}}]
+    change(data, *(ops if pause_first else ops[::-1]))
     plans = Plans(data)
     new = plans.plan(D(7), raw=True)
     assert new.start == D(7)

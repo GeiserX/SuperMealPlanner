@@ -2,8 +2,17 @@ import datetime as dt
 
 import pytest
 
+from supermealplanner.db import DB
+from supermealplanner.doctor import problems
 from supermealplanner.model import Ahead, DataError, load
-from supermealplanner.planner import Plan, ahead_session_dates, generate, repair, validate
+from supermealplanner.planner import (
+    Plan,
+    ahead_session_dates,
+    generate,
+    plans_dir,
+    repair,
+    validate,
+)
 
 from .conftest import MONDAY
 
@@ -143,7 +152,7 @@ def test_session_prep_uses_only_recent_sessions_before_the_meal(data):
             assert any(1 <= (day.date - s).days <= 3 for s in session_dates), day.date
 
 
-def test_repair_gives_session_prep_only_to_days_after_a_session(data):
+def test_repair_gives_session_prep_only_to_days_after_a_session(data, tmp_path):
     data.household.batch.preferred_days = ["wednesday", "saturday"]
     rules = data.household.rules
     rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
@@ -156,14 +165,53 @@ def test_repair_gives_session_prep_only_to_days_after_a_session(data):
     gone = [d.date for d in plan.days if d.dinner == "ensalada-0"]
     assert gone  # drawn on a day no session comes before
     # the other salads keep its protein but need a session, so they may not take its place there
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    plan.save(path)
 
     changed, _ = repair(data, plan, MONDAY, retired={("ensalada-0", "dinner")})
     assert changed == len(gone)
+    plan.save(path)
     sessions = {s.date for s in plan.sessions}
     for day in plan.days:
         assert day.dinner != "ensalada-0", day.date
         if any(step.session for step in data.recipes[day.dinner].ahead):
             assert sessions.intersection(ahead_session_dates(day.date)), (day.date, day.dinner)
+    # the consistency check reads the sessions the same way: nothing it calls late
+    late = [p.text for p in problems(data, DB(tmp_path / "d.db"), MONDAY) if p.kind == "prep_late"]
+    assert not late
+
+
+def test_repair_counts_only_sessions_the_check_counts(data, tmp_path):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = 14
+    for r in data.recipes.values():
+        if "dinner" in r.meals and r.id not in ("ensalada-0", "merluza-cena-0"):
+            r.ahead = [Ahead(step="Roast a pepper.", session=True)]
+    old = generate(data, MONDAY, 2)
+    saturday, sunday, monday = (MONDAY + dt.timedelta(days=i) for i in (5, 6, 7))
+    # Sunday's lunch is cooked that day, so the Saturday session cooks only for next week
+    session = next(s for s in old.sessions if s.date == saturday and not s.morning)
+    for x in session.dishes:
+        x.eat = [e for e in x.eat if e != sunday]
+    session.dishes = [x for x in session.dishes if x.eat]
+    assert session.dishes
+    old.day(sunday).lunch_cook = sunday
+    old.day(sunday).dinner = "ensalada-0"
+    old.save(plans_dir(data) / f"{MONDAY}.yaml")
+    # a newer plan takes those days over, so the Saturday session is gone
+    generate(data, monday, 2, previous=old).save(plans_dir(data) / f"{monday}.yaml")
+
+    repair(data, old, MONDAY, retired={("ensalada-0", "dinner")})
+    assert old.day(sunday).dinner == "merluza-cena-0"
+
+
+def test_a_side_salad_taken_out_of_lunch_leaves_the_planned_days(data):
+    plan = generate(data, MONDAY, 2)
+    side = next(d.side for d in plan.days if d.side)
+    repair(data, plan, MONDAY, retired={(side, "lunch")})
+    assert side not in {d.side for d in plan.days}
 
 
 def test_weekly_minimums(data):

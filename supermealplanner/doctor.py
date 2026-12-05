@@ -77,7 +77,6 @@ from .planner import (
     Day,
     Plans,
     _choose_sessions,
-    ahead_session_dates,
     served,
 )
 from .portions import needs
@@ -383,11 +382,6 @@ def _linked(data: Data, db: DB, offered) -> dict[tuple[str, str], list[float]]:
     return out
 
 
-def _sessions_before(plans: Plans, d: dt.date) -> list[dt.date]:
-    """The batch sessions in the AHEAD_KEEPS_DAYS before d, soonest first."""
-    return [x for x in ahead_session_dates(d) if x not in plans.paused and plans.sessions_on(x)]
-
-
 def _prep(data: Data, db: DB, plans: Plans, dates: list[dt.date], offered) -> list[Problem]:
     zone = ZoneInfo(data.household.timezone)
     linked = _linked(data, db, offered)
@@ -406,7 +400,7 @@ def _prep(data: Data, db: DB, plans: Plans, dates: list[dt.date], offered) -> li
             if r is None or not r.ahead or (meal == "lunch" and _cooked(plans, day)):
                 continue  # a dried pulse's soak and cook are the chain checks' (_chains)
             session = [a.step for a in r.ahead if a.session]
-            before = _sessions_before(plans, d) if session else []
+            before = plans.sessions_before(d) if session else []
             # a step `days` ahead is due by the end of that day, one on the day before the meal
             due = [
                 at(d - dt.timedelta(days=a.days - 1)) if a.days else at(d, MEAL_HOURS[meal][0])
