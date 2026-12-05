@@ -23,6 +23,7 @@ from .planner import (
     FIRST_SESSION_LOOKBACK,
     PLAN_LOCK,
     PlanError,
+    Plans,
     generate,
     load_plan,
     plans_dir,
@@ -81,8 +82,9 @@ def _ensure_plan(state, today: dt.date | None = None):
     paths = sorted(plans_dir(data).glob("*.yaml"))
     plans = [load_plan(p) for p in paths]
     # the data changed under the plans: repair the slots that must change, never redo a plan
+    view = Plans(data)
     for path, plan in zip(paths, plans, strict=True):
-        changed, cooked_bad = repair(data, plan, today)
+        changed, cooked_bad = repair(data, plan, today, plans=view)
         if changed:
             plan.save(path)
             log.warning(

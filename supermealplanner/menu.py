@@ -43,6 +43,7 @@ from .planner import (
     Dish,
     Plan,
     PlanError,
+    Plans,
     Session,
     Swap,
     _eligible,
@@ -639,9 +640,10 @@ def retire(data: Data, pairs: set[tuple[str, str]], start: dt.date) -> int:
     Returns how many days changed. The plans as they were are kept for undo."""
     with PLAN_LOCK:
         changed, days = {}, 0
+        view = Plans(data)
         for path, plan in _load(data).items():
             before = [asdict(d) for d in plan.days]
-            repair(data, plan, start, retired=pairs)
+            repair(data, plan, start, retired=pairs, plans=view)
             moved = sum(1 for old, d in zip(before, plan.days, strict=True) if old != asdict(d))
             if moved:
                 changed[path] = plan
@@ -671,6 +673,15 @@ def _paused_after(ops: list[Op], was: set[dt.date]) -> set[dt.date]:
     return paused
 
 
+def _unshifted(paused: set[dt.date], later: list[Op]) -> set[dt.date]:
+    """The paused days as a draw made before the `later` ops sees them: a later shift moves the
+    drawn days on by whole weeks, so its days are taken back (the gap it opens holds none)."""
+    for op in reversed([o for o in later if o.kind == "shift"]):
+        first, delta = op.args["from"], dt.timedelta(weeks=op.args["weeks"])
+        paused = {d if d < first else d - delta for d in paused if not first <= d < first + delta}
+    return paused
+
+
 def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None:
     """Make the menu changes, all or none. Raises MenuError when a day has no plan or a hard rule
     of the validator would newly break; then nothing is written. The limit on how often a dish
@@ -686,7 +697,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         # every pause of the block first: a new draw in it must see them, wherever they come
         paused = _paused_after(ops, was)
         touched: set[Path] = set()
-        for op in ops:
+        for i, op in enumerate(ops):
             if op.kind == "set":
                 touched |= _set(data, plans, op, today)
             elif op.kind == "swap":
@@ -694,7 +705,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             elif op.kind in ("use", "restore"):
                 touched |= _use(data, plans, op, today)
             elif op.kind == "regenerate":
-                touched |= _regenerate(data, plans, op, paused, today)
+                touched |= _regenerate(data, plans, op, _unshifted(paused, ops[i + 1 :]), today)
             elif op.kind == "shift":
                 touched |= _shift(data, plans, op)
         shifted = any(op.kind == "shift" for op in ops)

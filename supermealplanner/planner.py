@@ -867,7 +867,11 @@ def _breaks_household(data: Data, rid: str, meal: str) -> bool:
 
 
 def repair(
-    data: Data, plan: Plan, today: dt.date, retired: set[tuple[str, str]] | None = None
+    data: Data,
+    plan: Plan,
+    today: dt.date,
+    retired: set[tuple[str, str]] | None = None,
+    plans: Plans | None = None,
 ) -> int:
     """Fix a plan in place after the data changed, touching only the slots that must change.
 
@@ -878,18 +882,22 @@ def repair(
     the household just took away ("no porridge at breakfast"), replaced from today on as well.
     A substitute that needs a step done in a batch session goes first to a day a session comes
     before, as the plans on disk have them (the consistency check's own reading, so a substitute
-    it would call late is a last resort; when it is the only one, the check reports it).
+    it would call late is a last resort; when it is the only one, the check reports it). A side
+    salad with no substitute goes: it is optional. plans: the plans on disk, read once by a caller
+    that repairs several (repairs change dishes, never when sessions are); read here when needed.
     Returns (slots changed, cooked lunches that now break a rule).
     """
     retired = retired or set()
-    plans = Plans(data)
+    view = [plans] if plans else []
     prepped: dict[dt.date, bool] = {}
 
     def ready(r: Recipe, day: dt.date | None) -> bool:
         if day is None or not any(step.session for step in r.ahead):
             return True
         if day not in prepped:
-            prepped[day] = bool(plans.sessions_before(day))
+            if not view:
+                view.append(Plans(data))
+            prepped[day] = bool(view[0].sessions_before(day))
         return prepped[day]
 
     uses: dict[str, int] = {}
@@ -987,6 +995,9 @@ def repair(
                 )
                 if new:
                     setattr(d, meal, new)
+                    changed += 1
+                elif meal == "side":
+                    d.side = None
                     changed += 1
     return changed, cooked_bad
 

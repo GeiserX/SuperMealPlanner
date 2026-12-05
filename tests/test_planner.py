@@ -214,6 +214,18 @@ def test_a_side_salad_taken_out_of_lunch_leaves_the_planned_days(data):
     assert side not in {d.side for d in plan.days}
 
 
+def test_a_side_salad_with_no_substitute_goes(data):
+    plan = generate(data, MONDAY, 2)
+    side = next(d.side for d in plan.days if d.side)
+    for r in data.recipes.values():
+        if r.has("side") and r.id != side:
+            r.season = [1]  # no other side salad in October
+    had = [d.date for d in plan.days if d.side == side]
+    changed, _ = repair(data, plan, MONDAY, retired={(side, "lunch")})
+    assert changed == len(had)
+    assert all(plan.day(x).side is None for x in had)
+
+
 def test_weekly_minimums(data):
     plan = generate(data, MONDAY, 4)
     for w in range(4):
