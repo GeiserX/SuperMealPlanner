@@ -177,13 +177,6 @@ def plate(data: Data, r: Recipe, factor: float, swaps: dict[str, str] | None = N
     )
 
 
-def meal_guests(data: Data, day: dt.date, meal: str | None) -> float:
-    """Guest servings for a planned dish. The side salad goes with lunch."""
-    if meal is None:
-        return 0
-    return data.household.guests_at(day, "lunch" if meal == "side" else meal)
-
-
 def together(data: Data, r: Recipe, servings: dict[str, float], *, guests: float = 0) -> Plate:
     """The cook's total: each person's servings with their swaps, plus the guests' servings."""
     if guests:
@@ -338,9 +331,12 @@ def recipe_of(data: Data, key: str) -> Recipe | None:
     return getattr(key, "recipe", None) or data.recipes.get(key)
 
 
-def guests_at(data: Data, day, date: dt.date, meal: str, rid: str) -> float:
-    """Guest servings for one planned meal. A recipe tagged `out` adds none; a side salad follows
-    lunch's guests and lunch's `out` check."""
+def guests_at(data: Data, day, date: dt.date, meal: str | None, rid: str) -> float:
+    """Guest servings for one planned meal: what the list buys and the web and app totals show. A
+    recipe tagged `out` adds none; a side salad follows lunch's guests and lunch's `out` check; a
+    dish that is not planned that day (meal None) has none."""
+    if meal is None:
+        return 0
     at = "lunch" if meal == "side" else meal
     main = (day.lunch if day else None) if meal == "side" else rid
     r = data.recipes.get(main or "")

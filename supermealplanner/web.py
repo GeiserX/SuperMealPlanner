@@ -36,7 +36,7 @@ from .portions import (
     batch_for_text,
     batch_split_text,
     duration_text,
-    meal_guests,
+    guests_at,
     person_days,
     plate,
     session_at,
@@ -223,7 +223,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         for meal, r in menu:
             if meal == "nibble":
                 continue
-            guests = meal_guests(state.data, day, meal)
+            guests = guests_at(state.data, pday, day, meal, r.id)
             if len(people) > 1 or guests:
                 servings = {pd.person_id: pd.plates[meal].factor for pd in people}
                 totals[meal] = together(state.data, r, servings, guests=guests)
@@ -415,7 +415,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         pday = plan.day(day) if plan else None
         r = served_as(state.data, pday, rid)  # as that day serves it
         meal = meal_of(pday, rid)  # sized for that meal; the day's factor when it is not planned
-        guests = meal_guests(state.data, day, meal)
+        guests = guests_at(state.data, pday, day, meal, rid)
         plates = []
         for p in state.data.household.people:
             f = day_factor(state.data.household, p, current_kcal(state.db, p), day, meal)

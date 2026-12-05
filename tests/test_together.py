@@ -9,6 +9,7 @@
 import datetime as dt
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from supermealplanner.db import DB
@@ -177,3 +178,40 @@ def test_the_api_total_includes_guests_but_the_plates_do_not(
     factor += dinner_guests if meal == "dinner" else lunch_guests
     assert dish["total"]["factor"] == pytest.approx(factor, abs=0.001)
     assert dish["total"]["lines"] == plate(data, data.recipes[rid], factor).lines
+
+
+@pytest.fixture
+def out_client(guest_client, data_dir):
+    """The guest fixture, with Saturday's lunch and dinner eaten out (tag `out`)."""
+    c, _, plan = guest_client
+    for rid in ("pollo-0", "salmon-cena-0"):
+        path = data_dir / "recipes" / f"{rid}.yaml"
+        raw = yaml.safe_load(path.read_text())
+        raw["tags"] = [*raw.get("tags", []), "out"]
+        path.write_text(yaml.safe_dump(raw, allow_unicode=True))
+    c.app.state.smp.reload()
+    return c, c.app.state.smp.data, plan
+
+
+@pytest.mark.parametrize("meal", ["lunch", "side", "dinner"])
+@pytest.mark.parametrize("view", ["today", "recipe", "api-day", "api-recipe"])
+def test_a_meal_eaten_out_adds_no_guests_to_the_total(out_client, data_dir, occasion, meal, view):
+    c, data, plan = out_client
+    day, _, _ = occasion
+    rid = getattr(plan.day(day), meal)
+    people = person_days(data, c.app.state.smp.db, plan, day)
+    factor = sum(p.plates[meal].factor for p in people)  # the household only: guests eat out too
+
+    if view.startswith("api"):
+        h = auth(pair(c, data_dir)["token"])
+        path = "/day" if view == "api-day" else f"/recipe/{rid}"
+        dish = c.get(f"/api/v1{path}", headers=h, params={"d": day}).json()
+        if view == "api-day":
+            dish = next(m["dishes"][0] for m in dish["meals"] if m["meal"] == meal)
+        assert dish["total"]["factor"] == pytest.approx(factor, abs=0.001)
+        return
+    page = c.get("/" if view == "today" else f"/recipe/{rid}", params={"d": day}).text
+    if view == "today":
+        page = page.split(f'data-meal="{meal}"', 1)[1]
+    total = page.split('<div class="who all">', 1)[1].split("</div>", 1)[0]
+    assert f"×{factor:.2f}" in total
