@@ -2,6 +2,7 @@ import datetime as dt
 
 import pytest
 
+from supermealplanner import menu
 from supermealplanner.db import DB
 from supermealplanner.doctor import problems
 from supermealplanner.model import Ahead, DataError, load
@@ -9,6 +10,7 @@ from supermealplanner.planner import (
     Plan,
     ahead_session_dates,
     generate,
+    load_plan,
     plans_dir,
     repair,
     validate,
@@ -264,6 +266,27 @@ def test_a_side_salad_with_no_substitute_goes(data):
     changed, _ = repair(data, plan, MONDAY, retired={(side, "lunch")})
     assert changed == len(had)
     assert all(plan.day(x).side is None for x in had)
+
+
+@pytest.mark.parametrize("manual_side", [False, True])
+def test_repair_drops_the_side_when_the_new_dinner_is_a_salad(data, manual_side):
+    plan = generate(data, MONDAY)
+    date = next(d.date for d in plan.days if d.side and d.dinner == "merluza-cena-0")
+    side = plan.day(date).side
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    plan.save(path)
+    if manual_side:
+        menu.apply(data, [menu.Op("set", {"date": date, "meal": "side", "recipe": side})], MONDAY)
+    plan = load_plan(path)
+
+    for r in data.recipes.values():
+        if "dinner" in r.meals and not r.has("salad"):
+            r.season = [1]
+    repair(data, plan, MONDAY, retired={("merluza-cena-0", "dinner")})
+
+    day = plan.day(date)
+    assert data.recipes[day.dinner].has("salad")
+    assert day.side == (side if manual_side else None)
 
 
 def test_weekly_minimums(data):

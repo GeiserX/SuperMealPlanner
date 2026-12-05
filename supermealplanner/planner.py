@@ -72,6 +72,7 @@ class Day:
     side: str | None = None
     busy: list[str] = field(default_factory=list)
     swaps: list[Swap] = field(default_factory=list)  # ingredient swaps of this day's meals
+    auto_side: str | None = None  # recipe added to meet the daily salad rule
 
     def storage(self, data: Data) -> str:
         gap = (self.date - self.lunch_cook).days
@@ -116,9 +117,9 @@ class Plan:
                 "weeks": self.weeks,
                 "seed": self.seed,
                 "sessions": [asdict(s) for s in self.sessions],
-                # a day without ingredient swaps is written as it always was
                 "days": [
-                    {k: v for k, v in asdict(d).items() if k != "swaps" or v} for d in self.days
+                    {k: v for k, v in asdict(d).items() if k not in ("swaps", "auto_side") or v}
+                    for d in self.days
                 ],
             }
         )
@@ -149,6 +150,7 @@ class Plan:
                 side=d.get("side"),
                 busy=d.get("busy", []),
                 swaps=[Swap(**x) for x in d.get("swaps") or []],
+                auto_side=d.get("auto_side"),
             )
             for d in raw["days"]
         ]
@@ -857,9 +859,8 @@ def _draft(
             busy=busy.get(d, []),
             swaps=lunch_swaps.get(d, []),
         )
-        has_salad = data.recipes[day.lunch].has("salad") or data.recipes[day.dinner].has("salad")
-        if rules.salad_daily and not has_salad:
-            day.side = pick_rotation(sides, "side salad", d, i) or None
+        if rules.salad_daily and not has_main_salad(data, day):
+            day.side = day.auto_side = pick_rotation(sides, "side salad", d, i) or None
         days.append(day)
 
     for s in sessions:
@@ -876,6 +877,13 @@ def _draft(
 
 
 # ---------------------------------------------------------------- repair
+
+
+def has_main_salad(data: Data, day: Day) -> bool:
+    return any(
+        (recipe := data.recipes.get(rid)) is not None and recipe.has("salad")
+        for rid in (day.lunch, day.dinner)
+    )
 
 
 def unknown_recipes(data: Data, plan: Plan) -> set[str]:
@@ -973,6 +981,11 @@ def repair(
         return best
 
     changed, cooked_bad = 0, 0
+    automatic_sides = {
+        d.date
+        for d in plan.days
+        if d.side and d.side == d.auto_side and not has_main_salad(data, d)
+    }
     # an ingredient swap that now brings in an avoided food or breaks a swap rule goes, from today
     # on, so the meal eats its recipe again (whose own check follows); a lunch already cooked keeps
     # what is in its pot, so only a swap of a food served at the meal (frozen) goes there
@@ -1024,17 +1037,21 @@ def repair(
             rid = getattr(d, meal)
             if not rid:
                 continue
+            if meal == "side" and d.date in automatic_sides and has_main_salad(data, d):
+                d.side = d.auto_side = None
+                d.swaps = [x for x in d.swaps if x.meal != "side"]
+                changed += 1
+                continue
             gone = rid not in data.recipes
             taken = (rid, "lunch" if meal == "side" else meal) in retired  # a side goes with lunch
             if gone or (d.date >= today and (_breaks_household(data, rid, meal) or taken)):
                 new = pick(
                     "lunch" if meal == "side" else meal, kinds, d.date, rid, tag=tag, day=d.date
                 )
-                if new:
+                if new or meal == "side":
                     setattr(d, meal, new)
-                    changed += 1
-                elif meal == "side":
-                    d.side = None
+                    if meal == "side":
+                        d.auto_side = new if d.auto_side == rid else None
                     changed += 1
     return changed, cooked_bad
 
