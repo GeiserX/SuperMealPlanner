@@ -4,10 +4,12 @@ newer one covers, and each dish keeps its own plan's swaps. A fresh Â«I have itÂ
 off a week's list only while it still holds on the last day that week uses it."""
 
 import datetime as dt
+import math
 
 import pytest
 import yaml
 
+from supermealplanner import pantry
 from supermealplanner.db import DB
 from supermealplanner.model import load
 from supermealplanner.pantry import Walk
@@ -18,6 +20,7 @@ from supermealplanner.planner import (
     Plans,
     Session,
     Swap,
+    generate,
     plan_for,
     plans_dir,
     save_paused,
@@ -77,6 +80,54 @@ def test_a_session_before_its_plan_is_bought_in_the_week_it_is_cooked(data, db):
     save_paused(data, {D(7)})
     assert "merluza" not in needs(data, db, plan_for(data, MONDAY), MONDAY)
     assert "merluza" not in Walk(data, db).uses(D(5))
+
+
+def test_a_generated_opening_batch_is_bought_once_in_the_previous_plans_last_week(data, db):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    data.household.shopping_day = "monday"
+    previous = generate(data, MONDAY - dt.timedelta(weeks=3))
+    following = generate(data, D(7), previous=previous, today=MONDAY)
+    assert following.sessions[0].date == D(5)
+
+    marker = "opening-beans"
+    data.ingredients[marker] = data.ingredients["lenteja"].model_copy(
+        update={"id": marker, "name": "Opening beans"}
+    )
+    for d in following.days[:3]:
+        item = next(
+            x for x in data.recipes[d.lunch].ingredients if data.ingredients[x.id].unit == "g"
+        )
+        d.swaps.append(Swap("lunch", item.id, marker, 30))
+    write(data, previous, following)
+    qty = 30 * sum(lunch(data, db, d.date) for d in following.days[:3])
+
+    earlier_list = shopping_list(data, db, previous, MONDAY)
+    [line] = [
+        line
+        for store in earlier_list.stores
+        for line in store.lines
+        if line.ingredient.id == marker
+    ]
+    assert line.qty == pytest.approx(qty)
+    assert needs(data, db, previous, MONDAY)[marker] == pytest.approx(qty)
+    assert marker not in on_list(shopping_list(data, db, following, D(7)))
+    assert marker not in needs(data, db, following, D(7))
+    assert pantry.bought(data, db, MONDAY, marker) == math.ceil(qty / 10) * 10
+    assert pantry.bought(data, db, D(7), marker) is None
+    assert [i.id for i, _ in pantry.unbought(data, db, previous, D(5))].count(marker) == 1
+    assert marker not in {i.id for i, _ in pantry.unbought(data, db, following, D(9))}
+
+    [(_, sheet)] = session_sheets(data, db, Plans(data), D(5))
+    assert sum(dish.need.get(marker, 0) for dish in sheet) == pytest.approx(qty)
+    pantry.tick(data, db, MONDAY, marker, True, at=dt.datetime.combine(MONDAY, dt.time(), dt.UTC))
+    walk = Walk(data, db)
+    assert walk.uses(D(5))[marker] == pytest.approx(qty)
+    assert all(marker not in walk.uses(day.date) for day in following.days[:7])
+    stock, _ = walk.run(D(6))
+    assert sum(lot.qty for lot in stock.get(marker, [])) == pytest.approx(
+        math.ceil(qty / 10) * 10 - qty
+    )
+    assert marker not in {i.id for i, _ in pantry.unbought(data, db, previous, D(5))}
 
 
 def test_an_older_plans_dish_for_a_day_a_newer_plan_covers_is_not_bought(data, db):
