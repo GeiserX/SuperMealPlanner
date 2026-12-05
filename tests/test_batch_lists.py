@@ -144,3 +144,33 @@ def test_plan_check_reads_its_tasks_from_the_same_snapshot(data, tmp_path, monke
     monkeypatch.setattr(doctor, "problems", update_after_check)
     brief, _, _ = verifier.plan_state(data, db, D(0))
     assert "## Tasks" in brief
+
+
+def test_guests_change_the_check_when_this_weeks_session_cooks_for_next(data, tmp_path):
+    """A session in the two weeks can cook a lunch eaten after them. Guests at that lunch change
+    the pot the session makes, so they change the plan check too."""
+    db = DB(tmp_path / "review.db")
+    write(
+        data, Plan(D(14), 1, 0, [day(D(14), "pollo-0", D(12))], [cooked(D(12), "pollo-0", D(14))])
+    )
+    text, before = verifier.plan_brief(data, db, D(0))
+    assert f"pollo-0 for {D(14)}" in text
+    qty = needs(data, db, Plans(data), D(7))["pollo"]
+    data.household.guests = {f"{D(14)}_lunch": 3}
+    assert needs(data, db, Plans(data), D(7))["pollo"] == pytest.approx(qty + 450)
+    text, after = verifier.plan_brief(data, db, D(0))
+    assert after != before
+    assert f"{D(14)} lunch: 3 guest servings" in text
+
+
+def test_guests_at_a_lunch_eaten_out_stay_off_the_check(data, tmp_path):
+    """A lunch eaten out (tag `out`) cooks nothing for guests, as on the list: a session's lunch
+    after the two weeks counts none either."""
+    db = DB(tmp_path / "review.db")
+    data.recipes["pollo-0"].tags.append("out")
+    write(
+        data, Plan(D(14), 1, 0, [day(D(14), "pollo-0", D(12))], [cooked(D(12), "pollo-0", D(14))])
+    )
+    data.household.guests = {f"{D(14)}_lunch": 3}
+    text, _ = verifier.plan_brief(data, db, D(0))
+    assert f"{D(14)} lunch" not in text
