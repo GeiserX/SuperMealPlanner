@@ -6,7 +6,7 @@ The planner is plain code: the same data and the same start date always give the
 
 1. It picks two batch afternoons a week from `batch.preferred_days`, skipping afternoons with a calendar event between `calendar.busy_afternoon` times, and never on a day in `batch.avoid_days`, even when every other afternoon is busy.
 2. Each batch dish covers up to two lunches. A lunch eaten more than `fridge_days` after cooking comes from the freezer, so only dishes that freeze can go there. The batch sheet says which container goes where and when to move it to the fridge.
-3. Dinners are quick or need no cooking. They are scored toward the week's missing legumes and fish, toward light dishes after a GLP-1 injection, and toward guest dishes on Sunday.
+3. Dinners are quick or need no cooking. They are scored toward the week's missing legumes and fish, toward light dishes after a GLP-1 injection, and toward guest dishes on Sundays and at any meal the household has `guests` for.
 4. Breakfasts and snacks rotate through fixed staples. A `treat` snack lands on Saturday. A staple that uses an avoided ingredient is left out of the rotation, and the plan logs a warning naming the staple and the ingredient instead of failing.
 5. A side salad is added whenever neither lunch nor dinner is a salad.
 6. The validator checks every hard rule. A failing draft is redrawn with the next seed, up to 400 times.
@@ -39,7 +39,7 @@ The menu can be changed from the chat (see the bot below). Plans are generated f
 
 ## Portions
 
-A recipe is written for one reference serving, what a person eating 2,000 kcal a day eats. A person's factor for a day is their current calorie target divided by 2,000, times the GLP-1 factor for that day of the week if they have one. On a day in the person's `training_days` their calorie target first grows by `training_extra_kcal`. A person's `swaps` put another ingredient on their own plate, in the same quantity; everyone else's plate stays as the recipe says. A batch recipe is one pot cooked for everyone, so swaps never apply to it. Plates show grams and kitchen units ("2 thighs", "½ onion"). When a day falls short of a person's protein target, the app suggests quick extras from `settings.toppers`.
+A recipe is written for one reference serving, what a person eating 2,000 kcal a day eats. A person's factor for a day is their current calorie target divided by 2,000, times the GLP-1 factor for that day of the week if they have one. On a day in the person's `training_days` their calorie target first grows by `training_extra_kcal`. A person's `swaps` put another ingredient on their own plate, in the same quantity; everyone else's plate stays as the recipe says. A batch recipe is one pot cooked for everyone, so swaps never apply to it. Plates show grams and kitchen units ("2 thighs", "½ onion"). When a day falls short of a person's protein target, the app suggests quick extras from `settings.toppers`. Guests (`household.guests`, keyed by occasion such as `saturday_lunch` or `sunday_dinner`) add reference servings to that meal on the day they eat it: on the shopping list, in the pantry, in that day's container on the batch sheet and in that day's thaw task (`Household.guests_at`).
 
 ## Targets
 

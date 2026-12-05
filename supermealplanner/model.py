@@ -7,9 +7,10 @@ Code never hard-codes a person, a shop, a language or an AI provider. See docs/d
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Literal, get_args
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -35,6 +36,7 @@ CANONICAL_TAGS = (
 Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 WEEKDAYS: list[str] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 PILL_SLOTS = ("waking", "breakfast", "lunch", "dinner", "bedtime")
+GUEST_MEALS = get_args(Meal)  # household.guests keys are <weekday>_<meal>: saturday_lunch, ...
 # kcal added on a training day when the person does not say: roughly what a strength session of
 # 45-60 minutes uses above resting, kept modest so a plate grows a little, not a meal
 TRAINING_EXTRA_KCAL = 150
@@ -284,6 +286,7 @@ class Household(Loose):
     reference_kcal: float = 2000
     lunch_time: str = "14:00"
     shopping_day: Weekday = "monday"
+    # extra reference servings by occasion, <weekday>_<meal>: {sunday_lunch: 4, friday_dinner: 2}
     guests: dict[str, float] = {}
     calendar: Calendar = Calendar()
     batch: Batch = Batch()
@@ -302,6 +305,24 @@ class Household(Loose):
                     f"batch.start {day}: {at} is not before lunch_time {self.lunch_time}"
                 )
         return self
+
+    @model_validator(mode="after")
+    def _guest_occasions(self) -> Household:
+        for key, n in self.guests.items():
+            day, _, meal = key.partition("_")
+            if day not in WEEKDAYS or meal not in GUEST_MEALS:
+                raise ValueError(
+                    f"guests: {key!r} is not an occasion; use <weekday>_<meal>, such as "
+                    f"saturday_lunch or sunday_dinner (meals: {', '.join(GUEST_MEALS)})"
+                )
+            if not (math.isfinite(n) and n >= 0):
+                raise ValueError(f"guests.{key}: {n} is not a number of servings, 0 or more")
+        return self
+
+    def guests_at(self, day: dt.date, meal: str) -> float:
+        """The guests' reference servings at one meal of one day (guests.<weekday>_<meal>), 0 when
+        none. A lunch counts on the day it is eaten, not the day it is cooked."""
+        return self.guests.get(f"{WEEKDAYS[day.weekday()]}_{meal}", 0)
 
     def person(self, pid: str) -> Person:
         for p in self.people:

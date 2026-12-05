@@ -302,7 +302,8 @@ def servings_by_eater(
     starting `monday`.
 
     Lunch dishes are bought for the week they are cooked in; everything else for the day it is eaten.
-    Sunday lunch adds the household's guest servings.
+    Each meal adds the household's guest servings for it (Household.guests_at), on the day it is
+    eaten.
     """
     return servings_on(data, db, plan, {monday + dt.timedelta(days=i) for i in range(7)})
 
@@ -351,21 +352,21 @@ def servings_on(
             return rid
         return Served.of(served(data, day, meal), plain)
 
-    guests = hh.guests.get("sunday_lunch", 0)
     for s in plan.sessions:
         for x in s.dishes:
             if x.cook in days:
                 for e in x.eat:
                     k = key(plan.day(e), "lunch", x.recipe)
                     add(k, factors(data, db, e, kcal, "lunch"))
-                    if e.weekday() == 6:
-                        add(k, {"guests": guests})
+                    add(k, {"guests": hh.guests_at(e, "lunch")})
     for d in plan.days:
         if d.date in days:
             for meal in ("breakfast", "dinner", "snack", "side"):
                 rid = getattr(d, meal)
                 if rid:
-                    add(key(d, meal, rid), factors(data, db, d.date, kcal, meal))
+                    k = key(d, meal, rid)
+                    add(k, factors(data, db, d.date, kcal, meal))
+                    add(k, {"guests": hh.guests_at(d.date, meal)})  # never a side: no such key
     return total
 
 
@@ -558,8 +559,8 @@ def batch_sheet(data: Data, db: DB, plan: Plan, session_date: dt.date) -> list[B
             conts, total, eaters, need = [], 0.0, {}, {}
             for e in x.eat:
                 f = factors(data, db, e, meal="lunch")
-                if e.weekday() == 6 and data.household.guests.get("sunday_lunch"):
-                    f["guests"] = data.household.guests["sunday_lunch"]
+                if guests := data.household.guests_at(e, "lunch"):
+                    f["guests"] = guests
                 day = plan.day(e)
                 r_e = served(data, day, "lunch") if day and day.lunch == r.id else r
                 for iid, q in amounts(data, r_e, f).items():
@@ -641,7 +642,7 @@ class Thaw:
 
 def thaw_for(data: Data, db: DB, plan: Plan, day: dt.date) -> list[Thaw]:
     """What to take out of the freezer the evening before `day`: the ingredients marked `frozen`
-    in each of that day's meals, in the quantity everyone eating it needs (Sunday lunch's guests
+    in each of that day's meals, in the quantity everyone eating it needs (that meal's guests
     too)."""
     d = plan.day(day)
     if d is None:
@@ -652,8 +653,8 @@ def thaw_for(data: Data, db: DB, plan: Plan, day: dt.date) -> list[Thaw]:
         if r is None:
             continue
         eaters = factors(data, db, day, meal=meal)
-        if meal == "lunch" and day.weekday() == 6 and data.household.guests.get("sunday_lunch"):
-            eaters["guests"] = data.household.guests["sunday_lunch"]
+        if guests := data.household.guests_at(day, meal):
+            eaters["guests"] = guests
         for iid, qty in amounts(data, r, eaters).items():
             ing = data.ingredients[iid]
             if ing.frozen:
