@@ -30,6 +30,7 @@ CANONICAL_TAGS = (
     "hearty",
     "guests",
     "treat",
+    "out",
     "winter",
     "summer",
 )

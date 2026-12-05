@@ -9,7 +9,7 @@ The same data, start date and current date always give the same plan. The planne
 3. Dinners are quick or need no cooking. They are scored toward the week's missing legumes and fish, toward light dishes after a GLP-1 injection, and toward guest dishes on Sundays and at any meal the household has `guests` for.
 4. Breakfasts and snacks rotate through fixed staples. A `treat` snack lands on Saturday. A staple that uses an avoided ingredient is left out of the rotation, and the plan logs a warning naming the staple and the ingredient instead of failing.
 5. A side salad is added whenever neither lunch nor dinner is a salad.
-6. The validator checks every hard rule. A failing draft is redrawn with the next seed, up to 400 times.
+6. The validator checks every hard rule. A failing draft is redrawn with the next seed, up to 400 times. A recipe tagged `out` (a meal eaten out or brought by guests) is never drawn, stays valid when set by hand, and guests at it add no servings.
 
 When one plan follows another, its first lunches use the last free, allowed batch afternoon in the three days before Monday.
 That afternoon must still be ahead. The first lunches use a Monday morning session if no afternoon qualifies or this is the first plan.

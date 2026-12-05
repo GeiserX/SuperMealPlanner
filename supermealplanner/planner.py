@@ -491,7 +491,7 @@ def ahead_session_dates(day: dt.date) -> list[dt.date]:
 
 
 def _eligible(data: Data, r: Recipe, meal: str, month: int | None) -> bool:
-    if meal not in r.meals or (month is not None and not r.in_season(month)):
+    if meal not in r.meals or r.has("out") or (month is not None and not r.in_season(month)):
         return False
     avoided = data.household.avoided()
     if any(i.id in avoided for i in r.ingredients):
@@ -801,6 +801,7 @@ def _draft(
             for r in data.recipes.values()
             if meal in r.meals
             and r.kind == "fixed"
+            and not r.has("out")
             and not (exclude_tag and r.has(exclude_tag))
             and not _avoided_in(data, r)
         ]
@@ -823,7 +824,7 @@ def _draft(
     treats = [
         r
         for r in data.recipes.values()
-        if "snack" in r.meals and r.has("treat") and not _avoided_in(data, r)
+        if "snack" in r.meals and r.has("treat") and not r.has("out") and not _avoided_in(data, r)
     ]
     sides = [
         r
@@ -1099,13 +1100,15 @@ def validate(data: Data, plan: Plan, repeats: bool = True) -> list[str]:
                 data.recipes[d.lunch].has(tag) + data.recipes[d.dinner].has(tag) for d in week
             )
 
+        out_meals = n("out")
         for tag, minimum, label in (
             ("legume", rules.legumes_min, "legumes"),
             ("fish", rules.fish_min, "fish"),
             ("oily-fish", rules.oily_fish_min, "oily fish"),
         ):
-            if n(tag) < minimum:
-                errs.append(f"week {w + 1}: {label} {n(tag)} < {minimum}")
+            need = max(0, minimum - out_meals)
+            if n(tag) < need:
+                errs.append(f"week {w + 1}: {label} {n(tag)} < {need}")
     if not repeats:
         return errs
     fresh: dict[str, int] = {}
