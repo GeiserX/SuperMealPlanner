@@ -248,3 +248,23 @@ def test_plan_key_tracks_a_lunch_a_session_cooks_for_later(data, tmp_path, edit)
     assert after != before
     if edit == "swap":
         assert f"{D(14)} lunch pollo-0: Merluza [merluza] instead of Pollo [pollo]" in text
+
+
+def test_chat_context_warns_of_an_opening_session_food_not_bought(data, tmp_path):
+    """The chat's list says what an opening session needs and nobody bought, even on a day no
+    plan covers: the session cooks the next plan's lunch on the Saturday before it."""
+    from supermealplanner import context
+
+    db = DB(tmp_path / "review.db")
+    write(
+        data,
+        Plan(D(7), 1, 0, [day(D(7), "pescado-batch", D(5))], [cooked(D(5), "pescado-batch", D(7))]),
+    )
+    data.household.shopping_day = "monday"
+    assert [(i.id, r.id) for i, r in pantry.unbought(data, db, Plans(data), D(5))] == [
+        ("merluza", "pescado-batch")
+    ]
+    assert any(
+        "needed today or tomorrow and not bought" in line and "merluza" in line
+        for line in context.list_now(data, db, D(5))
+    )

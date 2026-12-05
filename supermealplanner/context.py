@@ -724,24 +724,23 @@ def list_now(data: Data, db: DB, today: dt.date) -> list[str]:
 
     late = [
         f"{ing.name} [{ing.id}] for {rec.name} on {d.isoformat()}"
-        for d in (today, today + dt.timedelta(days=1))
-        if (p := plan_for(data, d))
-        for ing, rec in pantry.unbought(data, db, p, d)
+        for d in (today, today + dt.timedelta(days=1))  # every plan: a session may cook either
+        for ing, rec in pantry.unbought(data, db, plans, d)
     ]
     if late:
         out.append(
             "- needed today or tomorrow and not bought on the shopping day (missing at home, "
             "say so and get it bought): " + "; ".join(late)
         )
-    out += unused_now(data, db, monday)
+    out += unused_now(data, db, monday, plans)
     return out
 
 
-def unused_now(data: Data, db: DB, monday: dt.date) -> list[str]:
+def unused_now(data: Data, db: DB, monday: dt.date, plans: Plans | None = None) -> list[str]:
     """Food ticked as bought on last week's or this week's list that no dish uses, from last Monday
     to the end of next week: a dish was moved or dropped after the shopping. It must not go to
     waste, so the AI is told to put it back in the menu or say how to keep it."""
-    left = doctor.unused_food(data, db, monday)
+    left = doctor.unused_food(data, db, monday, plans)
     if not left:
         return []
     head = (
