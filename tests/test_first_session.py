@@ -42,6 +42,33 @@ def _draw(data, previous):
     return plan
 
 
+def test_redraw_of_the_current_week_keeps_lunches_cooked_this_week(data):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    old = generate(data, MONDAY)
+    old.save(path)
+    wednesday = MONDAY + dt.timedelta(days=2)
+    thursday = MONDAY + dt.timedelta(days=3)
+    batch = next(s for s in old.sessions if s.date == wednesday)
+    future_lunches = [e for dish in batch.dishes for e in dish.eat if e >= thursday]
+    assert future_lunches
+    db = DB(data.state / "supermealplanner.db")
+    db.set_kv(tasks.SINCE, MONDAY.isoformat())
+    db.mark_task(tasks.session_key(wednesday, False), tasks.DONE, None)
+    before = session_sheets(data, db, Plans(data), wednesday)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], thursday)
+
+    new = load_plan(path)
+    assert [(new.day(e).lunch, new.day(e).lunch_cook) for e in future_lunches] == [
+        (old.day(e).lunch, wednesday) for e in future_lunches
+    ]
+    assert new.days[:3] == old.days[:3]
+    assert session_sheets(data, db, Plans(data), wednesday) == before
+    assert new.seed != old.seed
+    assert validate(data, new) == []
+
+
 def test_redraw_inside_a_plan_gets_the_saturday_opening_too(data):
     data.household.batch.preferred_days = ["wednesday", "saturday"]
     path = plans_dir(data) / f"{MONDAY}.yaml"
@@ -50,6 +77,25 @@ def test_redraw_inside_a_plan_gets_the_saturday_opening_too(data):
     assert load_plan(path).days[-1].date == SUNDAY
     first = plan_for(data, START, raw=True).sessions[0]
     assert (first.date, first.morning) == (SATURDAY, False)
+
+
+def test_redraw_replans_the_lunches_of_a_missed_batch_from_today(data):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    old = generate(data, MONDAY)
+    old.save(path)
+    wednesday = MONDAY + dt.timedelta(days=2)
+    thursday = MONDAY + dt.timedelta(days=3)
+    db = DB(data.state / "supermealplanner.db")
+    db.set_kv(tasks.SINCE, MONDAY.isoformat())
+    db.mark_task(tasks.session_key(wednesday, False), tasks.NOT_DONE, None)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], thursday)
+
+    new = load_plan(path)
+    assert new.days[:3] == old.days[:3]
+    assert all(d.lunch_cook >= thursday for d in new.days[3:])
+    assert validate(data, new) == []
 
 
 def test_opening_lunches_are_cooked_in_the_previous_weeks_batch(data, previous):

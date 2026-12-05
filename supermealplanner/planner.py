@@ -592,12 +592,13 @@ def generate(
     paused: set[dt.date] | None = None,
     today: dt.date | None = None,
     cooked: list[tuple[Session, list[Day]]] | None = None,
+    eaten: dict[dt.date, Day] | None = None,
 ) -> Plan:
     """ratings: recipe -> the household's summed 👍/👎 votes. A liked dish comes up more often; a
     disliked one only fills a slot nothing else can. paused: the paused days, when a change not
     yet saved has new ones (read from disk otherwise). With a preceding plan and a household date,
     the first session can use a batch afternoon that is still ahead of today.
-    cooked: sessions and their lunches to keep when redrawing a plan."""
+    cooked: sessions and their lunches to keep when redrawing a plan. eaten: days to keep as served."""
     if start.weekday() != 0:
         raise ValueError(f"{start} is not a Monday")
     busy = busy or {}
@@ -624,6 +625,7 @@ def generate(
             season_fallbacks,
             today,
             cooked,
+            eaten,
         )
         errs = validate(data, plan)
         if not errs:
@@ -643,13 +645,28 @@ class PlanError(Exception):
 
 
 def _draft(
-    data, start, weeks, busy, previous, seed, ratings, paused, season_fallbacks, today, cooked
+    data,
+    start,
+    weeks,
+    busy,
+    previous,
+    seed,
+    ratings,
+    paused,
+    season_fallbacks,
+    today,
+    cooked,
+    eaten,
 ) -> Plan:
     rng = random.Random(seed)
     hh = data.household
     rules = hh.rules
     end = start + dt.timedelta(days=7 * weeks)
     dates = [start + dt.timedelta(days=i) for i in range(7 * weeks)]
+    redraw_from = today if eaten is not None else None
+    eaten = eaten or {}
+    if redraw_from is not None:
+        dates = [d for d in dates if d >= redraw_from or d in eaten]
 
     # sessions and the lunches each covers
     sessions: list[Session] = []
@@ -687,9 +704,13 @@ def _draft(
             covered = [d for d in dates if s.date < d <= nxt]
         if i + 1 == len(sessions):
             covered = [d for d in dates if d > s.date]
-        if s.morning and sessions[1].date == start:
-            covered = [start]
-        covered = [d for d in covered if d not in lunch_swaps]
+        covered = [d for d in covered if d not in lunch_swaps and d not in eaten]
+        if covered and redraw_from is not None and s.date < redraw_from:
+            # A missed batch can still feed these lunches, but only from today on.
+            s = Session(
+                date=redraw_from, morning=covered[0] == redraw_from, busy=busy.get(redraw_from, [])
+            )
+            sessions[i] = s
         for j in range(0, len(covered), 2):
             slots.append(_Slot("lunch", covered[j : j + 2], s.date, s))
     # Count only sessions that cook a lunch. Pauses can move a cook to the first day back.
@@ -709,7 +730,14 @@ def _draft(
         return day in prep_days or not any(step.session for step in r.ahead)
 
     for d in dates:
-        slots.append(_Slot("dinner", [d], d))
+        if d not in eaten:
+            slots.append(_Slot("dinner", [d], d))
+            continue
+        day = eaten[d]
+        if day.lunch in data.recipes and d not in lunch_swaps:
+            slots.append(_Slot("lunch", [d], day.lunch_cook, recipe=day.lunch))
+        if day.dinner in data.recipes:
+            slots.append(_Slot("dinner", [d], d, recipe=day.dinner))
     slots.sort(key=lambda s: (s.dates[0], 0 if s.meal == "lunch" else 1))
 
     # recent use, including the end of the previous plan
@@ -719,10 +747,10 @@ def _draft(
         for d in previous.days:
             last_cooked[d.lunch] = max(last_cooked.get(d.lunch, d.date), d.lunch_cook)
             last_cooked[d.dinner] = d.date
-    for session, _ in cooked:
-        for dish in session.dishes:
-            count[dish.recipe] = count.get(dish.recipe, 0) + 1
-            last_cooked[dish.recipe] = max(last_cooked.get(dish.recipe, dish.cook), dish.cook)
+    for slot in slots:
+        if slot.recipe:
+            count[slot.recipe] = count.get(slot.recipe, 0) + 1
+            last_cooked[slot.recipe] = max(last_cooked.get(slot.recipe, slot.cook), slot.cook)
 
     def weekly_need(week: int, tag: str, minimum: int) -> float:
         have = 0
@@ -843,6 +871,9 @@ def _draft(
                 lunch_of[d] = s
     dinner_of = {s.dates[0]: s for s in slots if s.meal == "dinner"}
     for i, d in enumerate(dates):
+        if d in eaten:
+            days.append(eaten[d])
+            continue
         ls, ds = lunch_of[d], dinner_of[d]
         treat = ""
         if d.weekday() == 5 and (
