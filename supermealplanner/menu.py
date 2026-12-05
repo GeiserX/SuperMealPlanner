@@ -540,8 +540,13 @@ def _cooked_lunches(
     # The task key uses the cook date the household saw, which a saved pause can move.
     paused = paused_days(data)
     plans = {path: without(plan, paused) for path, plan in plans.items()}
+    meals = {
+        date: (path, day)
+        for date, (path, day) in _plan_days(plans, start, end).items()
+        if (recipe := data.recipes.get(day.lunch)) is None or not recipe.has("out")
+    }
     cooked = []
-    for session, days in _lunch_batches(plans, _plan_days(plans, start, end)):
+    for session, days in _lunch_batches(plans, meals):
         if session.date > today:
             continue
         answer = tasks.state(db, tasks.session_key(session.date, session.morning))
@@ -598,6 +603,7 @@ def _regenerate(
     seed = plans[path].seed + 1000 if path in plans else None  # past every seed that draw tried
     db = DB(data.state / "supermealplanner.db")
     history = _plan_days(plans, start, min(today, end))
+    out_days = {date: day for date, (_, day) in _plan_days(plans, max(start, today), end).items()}
     cooked = _join_lunch_batches(
         _lunch_batches(plans, history)
         + _cooked_lunches(data, db, plans, max(start, today), end, today)
@@ -641,6 +647,7 @@ def _regenerate(
             cooked=cooked,
             eaten=eaten,
             known_errors=known_errors,
+            out_days=out_days,
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None

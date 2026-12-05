@@ -603,13 +603,14 @@ def generate(
     cooked: list[tuple[Session, list[Day]]] | None = None,
     eaten: dict[dt.date, Day] | None = None,
     known_errors: list[RuleBreak] | None = None,
+    out_days: dict[dt.date, Day] | None = None,
 ) -> Plan:
     """ratings: recipe -> the household's summed 👍/👎 votes. A liked dish comes up more often; a
     disliked one only fills a slot nothing else can. paused: the paused days, when a change not
     yet saved has new ones (read from disk otherwise). With a preceding plan and a household date,
     the first session can use a batch afternoon that is still ahead of today.
     cooked: sessions and their lunches to keep when redrawing a plan. eaten: days to keep as served.
-    known_errors: rule breaks already present when the redraw was requested."""
+    known_errors: rule breaks the redraw may keep. out_days: old days whose out meals stay set."""
     if start.weekday() != 0:
         raise ValueError(f"{start} is not a Monday")
     busy = busy or {}
@@ -644,6 +645,7 @@ def generate(
             today,
             cooked,
             eaten,
+            out_days,
         )
         errs = new_rule_breaks(rule_breaks(data, plan), known_errors)
         if not errs:
@@ -675,6 +677,7 @@ def _draft(
     today,
     cooked,
     eaten=None,
+    out_days=None,
 ) -> Plan:
     rng = random.Random(seed)
     hh = data.household
@@ -683,6 +686,13 @@ def _draft(
     dates = [start + dt.timedelta(days=i) for i in range(7 * weeks)]
     redraw_from = today if eaten is not None else None
     eaten = eaten or {}
+    out_days = out_days or {}
+    out_meals = {
+        (date, meal): recipe.id
+        for date, day in out_days.items()
+        for meal in MEALS
+        if (recipe := data.recipes.get(getattr(day, meal))) is not None and recipe.has("out")
+    }
     if redraw_from is not None:
         dates = [d for d in dates if d >= redraw_from or d in eaten]
 
@@ -733,7 +743,11 @@ def _draft(
             covered = [d for d in dates if s.date < d <= nxt]
         if i + 1 == len(sessions):
             covered = [d for d in dates if d > s.date]
-        covered = [d for d in covered if d not in lunch_swaps and d not in eaten]
+        covered = [
+            d
+            for d in covered
+            if d not in lunch_swaps and d not in eaten and (d, "lunch") not in out_meals
+        ]
         if covered and redraw_from is not None and s.date < redraw_from:
             # A missed batch can still feed these lunches, but only from today on.
             s = Session(
@@ -770,7 +784,9 @@ def _draft(
 
     for d in dates:
         if d not in eaten:
-            slots.append(_Slot("dinner", [d], d))
+            if lunch := out_meals.get((d, "lunch")):
+                slots.append(_Slot("lunch", [d], d, recipe=lunch))
+            slots.append(_Slot("dinner", [d], d, recipe=out_meals.get((d, "dinner"))))
             continue
         day = eaten[d]
         if day.lunch in data.recipes and d not in lunch_swaps:
@@ -798,9 +814,10 @@ def _draft(
                 s.recipe
                 and _week_of(s.dates[0], start) == week
                 and (r := data.recipes.get(s.recipe))
-                and r.has(tag)
             ):
-                have += sum(1 for x in s.dates if _week_of(x, start) == week)
+                have += (r.has(tag) + r.has("out")) * sum(
+                    1 for x in s.dates if _week_of(x, start) == week
+                )
         remaining = sum(
             1 for s in slots if s.recipe is None and _week_of(s.dates[0], start) == week
         )
@@ -921,15 +938,19 @@ def _draft(
             treat = pick_rotation(treats, "treat", d, i // 7)
         day = Day(
             date=d,
-            breakfast=pick_rotation(breakfasts, "breakfast", d, i),
+            breakfast=out_meals.get((d, "breakfast"))
+            or pick_rotation(breakfasts, "breakfast", d, i),
             lunch=ls.recipe,
             lunch_cook=ls.cook,
             dinner=ds.recipe,
-            snack=treat or pick_rotation(snacks, "snack", d, i),
+            snack=out_meals.get((d, "snack")) or treat or pick_rotation(snacks, "snack", d, i),
+            side=out_meals.get((d, "side")),
             busy=busy.get(d, []),
             swaps=lunch_swaps.get(d, []),
         )
-        if rules.salad_daily and not has_main_salad(data, day):
+        if d in out_days:
+            day.swaps = day.swaps + [x for x in out_days[d].swaps if (d, x.meal) in out_meals]
+        if rules.salad_daily and not day.side and not has_main_salad(data, day):
             day.side = day.auto_side = pick_rotation(sides, "side salad", d, i) or None
         days.append(day)
 
