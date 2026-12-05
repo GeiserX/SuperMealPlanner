@@ -10,6 +10,7 @@ from supermealplanner.planner import (
     Plans,
     Swap,
     generate,
+    load_plan,
     plan_for,
     plans_dir,
     save_paused,
@@ -39,6 +40,16 @@ def _draw(data, previous):
     plan = generate(data, START, previous=previous, today=MONDAY)
     plan.save(plans_dir(data) / f"{START}.yaml")
     return plan
+
+
+def test_redraw_inside_a_plan_gets_the_saturday_opening_too(data):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    menu.apply(data, [menu.Op("regenerate", {"from": START})], MONDAY)
+    assert load_plan(path).days[-1].date == SUNDAY
+    first = plan_for(data, START, raw=True).sessions[0]
+    assert (first.date, first.morning) == (SATURDAY, False)
 
 
 def test_opening_lunches_are_cooked_in_the_previous_weeks_batch(data, previous):
