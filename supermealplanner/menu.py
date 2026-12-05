@@ -770,6 +770,40 @@ def _unshifted(paused: set[dt.date], later: list[Op]) -> set[dt.date]:
     return paused
 
 
+def _forgiven_by_out(
+    data: Data, before_slots: dict[tuple[dt.date, str], str], plan: Plan
+) -> set[str]:
+    """Weekly-minimum errors forgiven because this change put an `out` meal over slots that
+    held that tag before."""
+    rules = data.household.rules
+    forgiven: set[str] = set()
+    for w in range(plan.weeks):
+        week = [d for d in plan.days if (d.date - plan.start).days // 7 == w]
+        if len(week) < 7:
+            continue
+        if any(d.lunch not in data.recipes or d.dinner not in data.recipes for d in week):
+            continue
+        for tag, minimum, label in (
+            ("legume", rules.legumes_min, "legumes"),
+            ("fish", rules.fish_min, "fish"),
+            ("oily-fish", rules.oily_fish_min, "oily fish"),
+        ):
+            before_c = after_c = displaced = 0
+            for d in week:
+                for meal in ("lunch", "dinner"):
+                    old_r = data.recipes.get(before_slots.get((d.date, meal), ""))
+                    new_r = data.recipes[getattr(d, meal)]
+                    had = old_r is not None and old_r.has(tag)
+                    before_c += had
+                    after_c += new_r.has(tag)
+                    if had and not old_r.has("out") and new_r.has("out"):
+                        displaced += 1
+            added = max(0, minimum - after_c) - max(0, minimum - before_c)
+            if after_c < minimum and added <= displaced:
+                forgiven.add(f"week {w + 1}: {label} {after_c} < {minimum}")
+    return forgiven
+
+
 def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None:
     """Make the menu changes, all or none. Raises MenuError when a day has no plan or a hard rule
     of the validator would newly break; then nothing is written. The limit on how often a dish
@@ -780,6 +814,10 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             _undo(data, by)
             return
         plans = _load(data)
+        before_meals = {
+            p: {(d.date, m): getattr(d, m) for d in plan.days for m in ("lunch", "dinner")}
+            for p, plan in plans.items()
+        }
         known = {p: set(validate(data, plan, repeats=False)) for p, plan in plans.items()}
         was = paused_days(data)
         # every pause of the block first: a new draw in it must see them, wherever they come
@@ -800,10 +838,11 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         before = _undated(e for errs in known.values() for e in errs)
         for p in sorted(touched & set(plans)):
             errs = validate(data, plans[p], repeats=False)
+            forgiven = _forgiven_by_out(data, before_meals.get(p, {}), plans[p])
             if shifted:
-                new = [e for e in errs if _undated([e]) - before]
+                new = [e for e in errs if e not in forgiven and _undated([e]) - before]
             else:
-                new = [e for e in errs if e not in known.get(p, ())]
+                new = [e for e in errs if e not in known.get(p, ()) and e not in forgiven]
             if new:
                 raise MenuError("; ".join(new[:3]))
         if not touched and paused == was:

@@ -585,7 +585,8 @@ def facts(
         f"\n## Weekly rules\nlegumes >= {r.legumes_min}, fish >= {r.fish_min} (oily >= {r.oily_fish_min}), "
         f"salad every day: {r.salad_daily}. Batch sessions on {', '.join(hh.batch.preferred_days)}"
         + (f", never on {', '.join(hh.batch.avoid_days)}" if hh.batch.avoid_days else "")
-        + "."
+        + ". A meal marked (eaten out or brought by guests) forgives the weekly minimum of the "
+        "dish it replaced."
     )
 
     out += equipment_now(data)
