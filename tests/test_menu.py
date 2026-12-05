@@ -394,6 +394,29 @@ def test_a_new_draw_sees_a_pause_made_in_the_same_change(data_dir, pause_first):
             assert before, (day.date, day.dinner)
 
 
+def test_a_new_draw_sees_a_pause_a_later_shift_moves_onto_it(data_dir):
+    data = planned(data_dir)
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = 14
+    for r in data.recipes.values():
+        if "dinner" in r.meals and r.id != "ensalada-0":
+            r.ahead = [Ahead(step="Roast a pepper.", session=True)]
+    # the new draw moves a week on, onto the paused days: they hide its first days and sessions
+    change(
+        data,
+        {"regenerate": {"from": str(D(7))}},
+        {"shift": {"from": str(D(0)), "weeks": 1}},
+        {"pause": {"from": str(D(14)), "to": str(D(16))}},
+    )
+    plans = Plans(data)
+    for i in range(14, 28):
+        day = plans.day(D(i))
+        if day and any(step.session for step in data.recipes[day.dinner].ahead):
+            assert plans.sessions_before(D(i)), (D(i), day.dinner)
+
+
 def test_the_last_menu_change_can_be_undone_once(data_dir):
     data = planned(data_dir)
     before = plan_for(data, MONDAY)

@@ -19,7 +19,7 @@ import subprocess
 from .calendar import busy_afternoons
 from .changes import GIT_LOCK, git_env
 from .model import DataError
-from .planner import PLAN_LOCK, PlanError, generate, load_plan, plans_dir, repair
+from .planner import PLAN_LOCK, PlanError, Plans, generate, load_plan, plans_dir, repair
 from .targets import evaluate, sync_start
 
 log = logging.getLogger("supermealplanner")
@@ -73,8 +73,9 @@ def _ensure_plan(state, today: dt.date | None = None):
     paths = sorted(plans_dir(data).glob("*.yaml"))
     plans = [load_plan(p) for p in paths]
     # the data changed under the plans: repair the slots that must change, never redo a plan
+    view = Plans(data)
     for path, plan in zip(paths, plans, strict=True):
-        changed, cooked_bad = repair(data, plan, today)
+        changed, cooked_bad = repair(data, plan, today, plans=view)
         if changed:
             plan.save(path)
             log.warning(
