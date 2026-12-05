@@ -344,6 +344,21 @@ def test_lunch_guests_eat_the_side_salad_too(data_dir, week):
     assert sum(rows[k].get("guests", 0) for k in side) == 3
 
 
+def test_guests_add_nothing_to_a_side_that_is_brought(data_dir, week):
+    """A side tagged out (someone brings it) needs no guest servings, even at a lunch at home."""
+    plan, _before, db = week
+    day = next(d for d in plan.days if d.side)
+    _guests(data_dir, {f"{day.date}_lunch": 3})
+    after = load(data_dir)
+    after.recipes[day.side].tags.append("out")
+    monday = day.date - dt.timedelta(days=day.date.weekday())
+    rows = servings_by_eater(after, db, plan, monday)
+    side = [k for k in rows if recipe_of(after, k).id == day.side]
+    assert side and sum(rows[k].get("guests", 0) for k in side) == 0
+    lunch = [k for k in rows if recipe_of(after, k).id == day.lunch]
+    assert sum(rows[k].get("guests", 0) for k in lunch) == 3
+
+
 def test_the_plan_check_sees_the_guests(data_dir, week):
     from supermealplanner import verifier
     from supermealplanner.planner import plans_dir
