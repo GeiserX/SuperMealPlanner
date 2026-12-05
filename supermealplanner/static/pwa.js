@@ -16,7 +16,9 @@
 
   const registration = await navigator.serviceWorker.ready;
   const status = document.querySelector('#push-status');
+  const storageKey = 'smp-push-subscription';
   let subscription;
+  let enabled = false;
   try {
     subscription = await registration.pushManager.getSubscription();
   } catch {
@@ -24,47 +26,84 @@
   }
 
   function show(message = '') {
-    toggle.setAttribute('aria-pressed', String(Boolean(subscription)));
+    toggle.setAttribute('aria-pressed', String(enabled));
     status.textContent = message;
     status.hidden = !message;
   }
 
-  async function save(action, current) {
+  function remembered() {
+    try { return JSON.parse(localStorage.getItem(storageKey)); }
+    catch { return null; }
+  }
+
+  function remember(current) {
+    try {
+      if (current) localStorage.setItem(storageKey, JSON.stringify(current));
+      else localStorage.removeItem(storageKey);
+    } catch {
+      // Push can operate when local storage is unavailable.
+    }
+  }
+
+  async function save(action, current, previous) {
+    const body = current.toJSON ? current.toJSON() : current;
+    if (previous && (previous.endpoint !== body.endpoint || previous.keys.auth !== body.keys.auth ||
+        previous.keys.p256dh !== body.keys.p256dh)) body.previous = previous;
     const response = await fetch('/push/' + action, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(current),
+      body: JSON.stringify(body),
       redirect: 'error',
     });
     if (!response.ok) throw new Error('Subscription request failed');
   }
 
+  async function enable(current) {
+    await save('subscribe', current, remembered());
+    remember(current);
+    enabled = true;
+  }
+
+  const message = () => Notification.permission === 'denied' ? toggle.dataset.denied : toggle.dataset.error;
+  try {
+    const previous = remembered();
+    if (subscription) await enable(subscription);
+    else if (previous) {
+      await save('unsubscribe', previous);
+      remember(null);
+    }
+    show(Notification.permission === 'denied' ? toggle.dataset.denied : '');
+  } catch {
+    show(message());
+  }
   toggle.hidden = false;
-  show(Notification.permission === 'denied' ? toggle.dataset.denied : '');
+
   toggle.addEventListener('click', async () => {
     toggle.disabled = true;
     try {
-      if (subscription) {
+      if (enabled) {
         await save('unsubscribe', subscription);
+        enabled = false;
+        remember(null);
         await subscription.unsubscribe();
         subscription = null;
       } else {
         const key = toggle.dataset.key.replace(/-/g, '+').replace(/_/g, '/');
-        const current = await registration.pushManager.subscribe({
+        const current = subscription || await registration.pushManager.subscribe({
           userVisibleOnly: true,
           applicationServerKey: Uint8Array.from(atob(key), (c) => c.charCodeAt(0)),
         });
         try {
-          await save('subscribe', current);
+          await enable(current);
         } catch (error) {
-          await current.unsubscribe();
+          if (!subscription) await current.unsubscribe();
           throw error;
         }
         subscription = current;
       }
       show();
     } catch {
-      show(Notification.permission === 'denied' ? toggle.dataset.denied : toggle.dataset.error);
+      show(message());
     } finally {
       toggle.disabled = false;
     }

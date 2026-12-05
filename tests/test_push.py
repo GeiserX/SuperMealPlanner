@@ -274,3 +274,90 @@ def test_push_transport_refuses_redirects(monkeypatch):
 
     monkeypatch.setattr(Session, "post", capture)
     push._PushSession().post(PROVIDER + "browser")
+
+
+def test_refreshed_subscription_replaces_its_endpoint_and_keeps_delivery_history(
+    web, subscription, monkeypatch
+):
+    monkeypatch.setattr(push, "MAX_SUBSCRIPTIONS", 1)
+    c = TestClient(web, base_url=ORIGIN)
+    db = web.state.smp.db
+    assert c.post("/push/subscribe", json=subscription).status_code == 200
+    [old] = db.pending_push("task", _now().timestamp())
+    assert db.claim_push(old["id"], "task")
+    refreshed = subscription | {
+        "endpoint": PROVIDER + "refreshed",
+        "keys": subscription["keys"] | {"auth": secrets.token_urlsafe(16)},
+        "previous": subscription,
+    }
+    assert c.post("/push/subscribe", json=refreshed).status_code == 200
+    assert not db.pending_push("task", _now().timestamp())
+    [new] = db.pending_push("another-task", _now().timestamp())
+    assert new["id"] == old["id"] and new["endpoint"] == refreshed["endpoint"]
+    assert new["auth"] == refreshed["keys"]["auth"]
+
+
+def _guest_client(web):
+    from supermealplanner import access
+
+    c = TestClient(web, base_url=ORIGIN, headers={"X-SMP-Access": "guest"})
+    assert (
+        c.post("/login", data={"password": access.password()}, follow_redirects=False).status_code
+        == 303
+    )
+    return c
+
+
+def test_guest_quota_reserves_room_for_household_browsers(web, subscription, monkeypatch):
+    monkeypatch.setattr(push, "MAX_SUBSCRIPTIONS", 2)
+    monkeypatch.setattr(push, "MAX_GUEST_SUBSCRIPTIONS", 1)
+    guest = _guest_client(web)
+    assert guest.post("/push/subscribe", json=subscription).status_code == 200
+    another = subscription | {"endpoint": PROVIDER + "another-browser"}
+    assert guest.post("/push/subscribe", json=another).status_code == 409
+    household = TestClient(web, base_url=ORIGIN)
+    assert household.post("/push/subscribe", json=another).status_code == 200
+
+
+@pytest.mark.parametrize("password_changed", [True, False], ids=["revoked", "expired"])
+def test_guest_reminders_stop_when_the_guest_authorization_ends(
+    web, subscription, monkeypatch, password_changed
+):
+    from supermealplanner import access
+
+    guest = _guest_client(web)
+    assert guest.post("/push/subscribe", json=subscription).status_code == 200
+    db = web.state.smp.db
+    home_endpoint = _add(db, subscription, "household")
+    now = _now()
+    if password_changed:
+        monkeypatch.setenv("SMP_GUEST_PASSWORD", secrets.token_urlsafe())
+    else:
+        now += dt.timedelta(days=access.COOKIE_DAYS)
+    endpoints = []
+    monkeypatch.setattr(
+        push,
+        "webpush",
+        lambda **options: endpoints.append(options["subscription_info"]["endpoint"]),
+    )
+    push.send_due(db, push.load_vapid(db), now, "es", lambda *_: [_job("first", now)])
+    assert endpoints == [home_endpoint]
+    assert [row["endpoint"] for row in db.pending_push("probe", now.timestamp())] == [home_endpoint]
+
+    # A new sign-in on the same browser can renew the grant.
+    renewed = _guest_client(web)
+    assert renewed.post("/push/subscribe", json=subscription).status_code == 200
+    push.send_due(db, push.load_vapid(db), _now(), "es", lambda *_: [_job("second", _now())])
+    assert set(endpoints) == {home_endpoint, subscription["endpoint"]}
+
+
+def test_delivery_rechecks_guest_access_after_a_worker_queues_the_subscription(
+    web, subscription, monkeypatch
+):
+    guest = _guest_client(web)
+    assert guest.post("/push/subscribe", json=subscription).status_code == 200
+    db = web.state.smp.db
+    [row] = db.pending_push("queued", _now().timestamp())
+    monkeypatch.setenv("SMP_GUEST_PASSWORD", secrets.token_urlsafe())
+    monkeypatch.setattr(push, "webpush", lambda **_: pytest.fail("revoked guest received a push"))
+    push._deliver(db, push.load_vapid(db), "queued", row, "{}", 60)

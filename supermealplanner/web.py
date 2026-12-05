@@ -473,10 +473,13 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     async def push_subscribe(request: Request):
         if not same_site(request):
             raise HTTPException(403, "cross-site subscription")
-        endpoint, p256dh, auth = await push.read_subscription(request)
-        added = await asyncio.to_thread(
-            state.db.add_push_subscription, endpoint, p256dh, auth, push.MAX_SUBSCRIPTIONS
-        )
+        grant = None
+        if access.is_guest(request.headers):
+            grant = access.push_grant(request.cookies)
+            if grant is None:
+                raise HTTPException(404)
+        current, previous = await push.read_subscription(request)
+        added = await asyncio.to_thread(push.subscribe, state.db, current, previous, grant)
         if not added:
             raise HTTPException(409, "subscription unavailable")
         return {"ok": True}
@@ -485,8 +488,8 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     async def push_unsubscribe(request: Request):
         if not same_site(request):
             raise HTTPException(403, "cross-site subscription")
-        endpoint, p256dh, auth = await push.read_subscription(request)
-        await asyncio.to_thread(state.db.remove_push_subscription, endpoint, p256dh, auth)
+        current, _ = await push.read_subscription(request)
+        await asyncio.to_thread(state.db.remove_push_subscription, *current)
         return {"ok": True}
 
     @page("/who/{pid}")

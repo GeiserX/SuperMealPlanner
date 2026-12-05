@@ -17,13 +17,15 @@ from py_vapid import Vapid
 from pywebpush import WebPushException, webpush
 from requests import RequestException, Session
 
+from . import access
 from .db import DB
 from .i18n import Translator
 from .render import link_labels
 
 log = logging.getLogger("supermealplanner")
 MAX_SUBSCRIPTIONS = 50
-MAX_BODY = 4096
+MAX_GUEST_SUBSCRIPTIONS = 20
+MAX_BODY = 6144
 LATE = dt.timedelta(minutes=15)
 _VAPID = "push.vapid"
 _CONTACT = "https://github.com/GeiserX/SuperMealPlanner/issues"
@@ -83,7 +85,18 @@ def _decode_key(value, size: int) -> bytes:
     return raw
 
 
-async def read_subscription(request: Request) -> tuple[str, str, str]:
+def _subscription(body) -> tuple[str, str, str]:
+    endpoint = _endpoint(body["endpoint"])
+    p256dh, auth = body["keys"]["p256dh"], body["keys"]["auth"]
+    point = _decode_key(p256dh, 65)
+    if point[0] != 4:  # RFC 8291 uses an uncompressed P-256 public key.
+        raise ValueError
+    ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
+    _decode_key(auth, 16)
+    return endpoint, p256dh, auth
+
+
+async def read_subscription(request: Request) -> tuple[tuple, tuple | None]:
     if request.headers.get("content-type", "").partition(";")[0].strip() != "application/json":
         raise HTTPException(415, "expected JSON")
     raw = bytearray()
@@ -93,16 +106,22 @@ async def read_subscription(request: Request) -> tuple[str, str, str]:
         raw.extend(chunk)
     try:
         body = json.loads(raw)
-        endpoint = _endpoint(body["endpoint"])
-        p256dh, auth = body["keys"]["p256dh"], body["keys"]["auth"]
-        point = _decode_key(p256dh, 65)
-        if point[0] != 4:  # RFC 8291 uses an uncompressed P-256 public key.
-            raise ValueError
-        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
-        _decode_key(auth, 16)
+        current = _subscription(body)
+        previous = _subscription(body["previous"]) if "previous" in body else None
     except (ValueError, KeyError, TypeError, RecursionError):
         raise HTTPException(400, "invalid push subscription") from None
-    return endpoint, p256dh, auth
+    return current, previous
+
+
+def subscribe(db: DB, current: tuple, previous: tuple | None, grant: tuple[str, float] | None):
+    db.expire_guest_push(access.push_generation(), dt.datetime.now(dt.UTC).timestamp())
+    return db.add_push_subscription(
+        *current,
+        MAX_SUBSCRIPTIONS,
+        guest_limit=MAX_GUEST_SUBSCRIPTIONS,
+        grant=grant,
+        previous=previous,
+    )
 
 
 class _PushSession(Session):
@@ -111,7 +130,7 @@ class _PushSession(Session):
 
 
 def _deliver(db: DB, vapid: Vapid, key: str, row: dict, payload: str, ttl: int) -> None:
-    if not db.claim_push(row["id"], key):
+    if not db.claim_push(row["id"], key, access.push_generation()):
         return
     try:
         with _PushSession() as session:
@@ -143,6 +162,7 @@ def send_due(db: DB, vapid: Vapid, now: dt.datetime, locale: str, kitchen_tasks)
         return
     zone = now.tzinfo
     now_utc = now.astimezone(dt.UTC)
+    db.expire_guest_push(access.push_generation(), now_utc.timestamp())
     earliest = now_utc - LATE
     jobs = kitchen_tasks(earliest.astimezone(zone).date(), now.date())
     t = Translator(locale)

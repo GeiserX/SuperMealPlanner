@@ -49,18 +49,36 @@ def token(pw: str, issued: int | None = None) -> str:
     return f"{issued}.{mac}"
 
 
-def signed_in(cookies, now: float | None = None) -> bool:
-    """A cookie from this password, issued in the last COOKIE_DAYS: the server checks the age,
-    so a kept cookie value stops working even if the browser never drops it."""
+def _issued_at(cookies, now: float | None = None) -> int | None:
+    """Return the issue time of a valid guest cookie."""
     pw = password()
     got = cookies.get(COOKIE, "")
     issued, _, _ = got.partition(".")
     if not pw or not _ISSUED.fullmatch(issued):  # ASCII digits, a sane length: never a 500
-        return False
-    age = (time.time() if now is None else now) - int(issued)
-    if not -60 <= age <= COOKIE_DAYS * 86400:
-        return False
-    return hmac.compare_digest(token(pw, int(issued)), got)
+        return None
+    stamp = int(issued)
+    age = (time.time() if now is None else now) - stamp
+    if -60 <= age <= COOKIE_DAYS * 86400 and hmac.compare_digest(token(pw, stamp), got):
+        return stamp
+    return None
+
+
+def signed_in(cookies, now: float | None = None) -> bool:
+    return _issued_at(cookies, now) is not None
+
+
+def push_generation() -> str | None:
+    """An identifier for the current guest password that cannot be used as a login cookie."""
+    pw = password()
+    return hmac.new(pw.encode(), b"smp-guest-push-v1", hashlib.sha256).hexdigest() if pw else None
+
+
+def push_grant(cookies) -> tuple[str, float] | None:
+    issued = _issued_at(cookies)
+    generation = push_generation()
+    if issued is None or generation is None:
+        return None
+    return generation, issued + COOKIE_DAYS * 86400
 
 
 class Tries:
