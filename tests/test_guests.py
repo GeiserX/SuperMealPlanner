@@ -1,8 +1,9 @@
-"""Guests at any meal the household names (`<weekday>_<meal>`), not only Sunday lunch: they are
-bought for, cooked for and thawed for on the day they eat, and an occasion the app cannot place is
-refused instead of ignored."""
+"""Guests at any meal the household names, not only Sunday lunch: every week (`<weekday>_<meal>`)
+or on one date (`<YYYY-MM-DD>_<meal>`). They are bought for, cooked for and thawed for on the day
+they eat, and an occasion the app cannot place is refused instead of ignored."""
 
 import datetime as dt
+import re
 
 import pytest
 import yaml
@@ -16,6 +17,7 @@ from supermealplanner.portions import batch_sheet, needs, servings_by_eater, tha
 from .conftest import MONDAY
 
 SATURDAY = MONDAY + dt.timedelta(days=5)
+NEXT_SATURDAY = SATURDAY + dt.timedelta(days=7)
 
 
 def _guests(data_dir, guests: dict) -> None:
@@ -185,3 +187,144 @@ def test_sunday_lunch_guests_leave_the_plan_as_it_was(data_dir):
     _guests(data_dir, {"sunday_lunch": 4})
     again = generate(load(data_dir), MONDAY, 4)
     assert again.days == plan.days and again.sessions == plan.sessions
+
+
+# Guests for one day: <YYYY-MM-DD>_<meal> applies on that date only and wins over <weekday>_<meal>.
+
+
+def _lunch_dishes(plan, day):
+    """Each batch dish whose containers include `day`'s lunch, with its session."""
+    return [(s, x) for s in plan.sessions for x in s.dishes if day in x.eat]
+
+
+def _guests_in_week(data, db, plan, monday) -> float:
+    return sum(row.get("guests", 0) for row in servings_by_eater(data, db, plan, monday).values())
+
+
+def test_a_dated_lunch_is_bought_for_on_its_date_only(data_dir, week):
+    plan, _before, db = week
+    _guests(data_dir, {f"{SATURDAY}_lunch": 4})
+    after = load(data_dir)
+    assert _guests_in_week(after, db, plan, MONDAY) == 4
+    assert _guests_in_week(after, db, plan, MONDAY + dt.timedelta(days=7)) == 0
+
+
+def test_a_dated_lunch_is_in_that_days_container_only(data_dir, week):
+    plan, _before, db = week
+    _guests(data_dir, {f"{SATURDAY}_lunch": 4})
+    after = load(data_dir)
+    for day, want in ((SATURDAY, 4), (NEXT_SATURDAY, 0)):
+        for s, x in _lunch_dishes(plan, day):
+            dish = next(b for b in batch_sheet(after, db, plan, s.date) if b.recipe.id == x.recipe)
+            for c in dish.containers:
+                assert c.servings.get("guests", 0) == (want if c.eat == day else 0)
+
+
+def test_a_dated_lunch_is_thawed_for_on_its_date_only(data_dir, week):
+    plan, before, db = week
+    ids = {
+        item.id
+        for day in (SATURDAY, NEXT_SATURDAY)
+        for _s, x in _lunch_dishes(plan, day)
+        for item in before.recipes[x.recipe].ingredients
+    }
+    _frozen(data_dir, ids)
+    before = load(data_dir)
+    _guests(data_dir, {f"{SATURDAY}_lunch": 4})
+    after = load(data_dir)
+
+    def lunch(data, day):
+        return {t.ingredient.id: t.qty for t in thaw_for(data, db, plan, day) if t.meal == "lunch"}
+
+    (_s, x), *_ = _lunch_dishes(plan, SATURDAY)
+    for item in after.recipes[x.recipe].ingredients:
+        assert lunch(after, SATURDAY)[item.id] == pytest.approx(
+            lunch(before, SATURDAY)[item.id] + 4 * item.qty
+        )
+    assert lunch(before, NEXT_SATURDAY)
+    assert lunch(after, NEXT_SATURDAY) == lunch(before, NEXT_SATURDAY)
+
+
+def test_a_dated_zero_cancels_the_weekly_guests_on_that_day_only(data_dir, week):
+    plan, _before, db = week
+    _guests(data_dir, {"saturday_lunch": 4, f"{SATURDAY}_lunch": 0})
+    after = load(data_dir)
+    assert after.household.guests_at(SATURDAY, "lunch") == 0
+    assert after.household.guests_at(NEXT_SATURDAY, "lunch") == 4
+    assert _guests_in_week(after, db, plan, MONDAY) == 0
+    assert _guests_in_week(after, db, plan, MONDAY + dt.timedelta(days=7)) == 4
+
+
+def test_a_dated_key_wins_over_the_weekday_key(data_dir):
+    _guests(data_dir, {"saturday_lunch": 4, f"{SATURDAY}_lunch": 6, f"{SATURDAY}_dinner": 2})
+    hh = load(data_dir).household
+    assert hh.guests_at(SATURDAY, "lunch") == 6
+    assert hh.guests_at(SATURDAY, "dinner") == 2
+    assert hh.guests_at(NEXT_SATURDAY, "lunch") == 4
+    assert hh.guests_at(NEXT_SATURDAY, "dinner") == 0
+    assert hh.guests_at(SATURDAY - dt.timedelta(days=1), "lunch") == 0
+
+
+BOTH_FORMS = re.escape("<weekday>_<meal>") + ".*" + re.escape("<YYYY-MM-DD>_<meal>")
+
+
+@pytest.mark.parametrize("key", ["2026-02-30_lunch", "2026-12-12_brunch", "12-12-2026_lunch"])
+def test_smp_check_refuses_a_dated_key_it_cannot_place_and_names_both_forms(data_dir, key):
+    _guests(data_dir, {key: 4})
+    with pytest.raises(DataError, match=f"(?s)guests.*{re.escape(key)}.*{BOTH_FORMS}"):
+        check(data_dir, health=False)
+
+
+@pytest.mark.parametrize("n", [-1, float("nan"), float("inf")])
+def test_smp_check_refuses_a_dated_count_that_is_not_servings(data_dir, n):
+    _guests(data_dir, {"2026-12-12_lunch": n})
+    with pytest.raises(DataError, match=r"guests\.2026-12-12_lunch: .* 0 or more"):
+        check(data_dir, health=False)
+
+
+def test_smp_check_takes_dated_keys_past_ones_too(data_dir):
+    _guests(data_dir, {"sunday_lunch": 4, "2026-12-12_lunch": 6, "2020-02-29_dinner": 0})
+    assert check(data_dir, health=False).startswith("ok")
+
+
+def test_the_chat_sets_and_removes_guests_for_one_day(data_dir, data):
+    """The AI's block, the comment-keeping writer and the app's reader all keep the dated key as
+    the text it is, never a date."""
+    _clean, raw = changes.extract(
+        "Done.\n```change\nasked: true\nset:\n  household.guests.2026-12-12_lunch: 4\n```"
+    )
+    texts = changes.render(data_dir, changes.parse(raw, data, "ana"))
+    changes.validate(data_dir, texts)
+    assert re.search(r"(?m)^  2026-12-12_lunch: 4$", texts["household.yaml"])
+    (data_dir / "household.yaml").write_text(texts["household.yaml"], encoding="utf-8")
+    assert list(yaml.safe_load(texts["household.yaml"])["guests"]) == ["2026-12-12_lunch"]
+    again = load(data_dir)
+    assert again.household.guests["2026-12-12_lunch"] == 4
+    assert again.household.guests_at(dt.date(2026, 12, 12), "lunch") == 4
+
+    # another change from the chat saves the file again and leaves the dated key as it was
+    p = changes.parse({"asked": True, "set": {"household.lunch_time": "14:30"}}, again, "ana")
+    texts = changes.render(data_dir, p)
+    assert re.search(r"(?m)^  2026-12-12_lunch: 4$", texts["household.yaml"])
+    (data_dir / "household.yaml").write_text(texts["household.yaml"], encoding="utf-8")
+
+    # null removes it
+    p = changes.parse(
+        {"asked": True, "set": {"household.guests.2026-12-12_lunch": None}}, load(data_dir), "ana"
+    )
+    texts = changes.render(data_dir, p)
+    changes.validate(data_dir, texts)
+    assert "2026-12-12" not in texts["household.yaml"]
+    (data_dir / "household.yaml").write_text(texts["household.yaml"], encoding="utf-8")
+    assert load(data_dir).household.guests_at(dt.date(2026, 12, 12), "lunch") == 0
+
+
+def test_the_planner_leans_to_guest_dishes_on_a_dated_day(data_dir):
+    """Guests on every Saturday the plans cover, one dated key each, draw the same plans as a
+    weekly Saturday key, and lean to guest dishes the same way."""
+    _tag_guests(data_dir, [f"merluza-cena-{i}" for i in range(4)])
+    without = _saturday_guest_dinners(data_dir)
+    _guests(data_dir, {"saturday_dinner": 4})
+    weekly = _saturday_guest_dinners(data_dir)
+    _guests(data_dir, {f"{SATURDAY + dt.timedelta(days=7 * k)}_dinner": 4 for k in range(32)})
+    assert _saturday_guest_dinners(data_dir) == weekly >= without + 5

@@ -200,7 +200,8 @@ asked: true
 set:
   household.lunch_time: "14:30"
   household.shopping_day: monday
-  household.guests.saturday_lunch: 2   # extra servings at one meal: <weekday>_<meal> (meal: breakfast, lunch, snack or dinner); 0 for none
+  household.guests.<YYYY-MM-DD>_lunch: 4   # guests for one day: <YYYY-MM-DD>_<meal> (meal: breakfast, lunch, snack or dinner); 0 cancels the weekly value that day; null removes it
+  household.guests.saturday_lunch: 2   # <weekday>_<meal> only when the household says the guests come every week
   household.batch.preferred_days: [monday, thursday]
   household.batch.sessions_per_week: 2
   household.batch.avoid_days: [tuesday]   # never a batch session on these days
