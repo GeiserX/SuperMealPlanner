@@ -551,13 +551,25 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
 def guests_now(data: Data, plans: Plans, monday: dt.date) -> list[str]:
     """The guest servings at each meal of the two weeks (household.guests): the menu does not say
     them, and a plan judged without them misses a pot too small or a dish wrong for guests. A meal
-    eaten out (tag `out`) has none, as on the list (portions.guests_at)."""
+    eaten out (tag `out`) has none, as on the list (portions.guests_at). A session of the two weeks
+    may cook a lunch eaten after them (sessions_now shows it): that lunch's guests size its pot, so
+    they are here too."""
+    weeks = [monday + dt.timedelta(days=i) for i in range(14)]
+    later = sorted(
+        {
+            e
+            for d in weeks
+            for _, s in plans.sessions_on(d)
+            for x in s.dishes
+            for e in x.eat
+            if e > weeks[-1]
+        }
+    )
     out = []
-    for i in range(14):
-        d = monday + dt.timedelta(days=i)
+    for d in weeks + later:
         if (day := plans.day(d)) is None:  # paused, or no plan: nobody cooks
             continue
-        for meal in ("breakfast", "lunch", "snack", "dinner"):
+        for meal in ("breakfast", "lunch", "snack", "dinner") if d in weeks else ("lunch",):
             if n := guests_at(data, day, d, meal, getattr(day, meal)):
                 out.append(f"{d.isoformat()} {meal}: {n} guest servings")
     return out
