@@ -333,16 +333,14 @@ def recipe_of(data: Data, key: str) -> Recipe | None:
 
 def guests_at(data: Data, day, date: dt.date, meal: str | None, rid: str) -> float:
     """Guest servings for one planned meal: what the list buys and the web and app totals show. A
-    recipe tagged `out` adds none; a side salad follows lunch's guests and lunch's `out` check; a
-    dish that is not planned that day (meal None) has none."""
+    recipe tagged `out` adds none; a side salad follows lunch's guests, and adds none when lunch
+    or the side itself is tagged `out`; a dish that is not planned that day (meal None) has none."""
     if meal is None:
         return 0
-    at = "lunch" if meal == "side" else meal
-    main = (day.lunch if day else None) if meal == "side" else rid
-    r = data.recipes.get(main or "")
-    if r is not None and r.has("out"):
+    mains = [rid, day.lunch if day else None] if meal == "side" else [rid]
+    if any((r := data.recipes.get(m or "")) is not None and r.has("out") for m in mains):
         return 0
-    return data.household.guests_at(date, at)
+    return data.household.guests_at(date, "lunch" if meal == "side" else meal)
 
 
 def servings_on(
