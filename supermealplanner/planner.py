@@ -18,6 +18,7 @@ import logging
 import os
 import random
 import threading
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -601,7 +602,7 @@ def generate(
     today: dt.date | None = None,
     cooked: list[tuple[Session, list[Day]]] | None = None,
     eaten: dict[dt.date, Day] | None = None,
-    known_errors: set[str] | None = None,
+    known_errors: list[RuleBreak] | None = None,
 ) -> Plan:
     """ratings: recipe -> the household's summed 👍/👎 votes. A liked dish comes up more often; a
     disliked one only fills a slot nothing else can. paused: the paused days, when a change not
@@ -615,7 +616,7 @@ def generate(
     paused = paused_days(data) if paused is None else paused
     cooked = cooked or []
     eaten_dates = eaten or {}
-    known_errors = known_errors or set()
+    known_errors = known_errors or []
     missing = {
         x.recipe
         for s, _ in cooked
@@ -644,7 +645,7 @@ def generate(
             cooked,
             eaten,
         )
-        errs = [error for error in validate(data, plan) if error not in known_errors]
+        errs = new_rule_breaks(rule_breaks(data, plan), known_errors)
         if not errs:
             for meal, month in sorted(season_fallbacks):
                 log.warning(
@@ -1152,14 +1153,42 @@ def repair(
 # ---------------------------------------------------------------- validation
 
 
+@dataclass(frozen=True)
+class RuleBreak:
+    message: str
+    # Daily message, (week index, minimum label), or (recipe ID,).
+    key: str | tuple[int, str] | tuple[str]
+    amount: int = 1  # weekly shortfall or number of times a dish was cooked
+
+
+def new_rule_breaks(errors: Iterable[RuleBreak], known: Iterable[RuleBreak]) -> list[str]:
+    """Messages for rules that are newly broken or broken by more than before."""
+    limits = {}
+    for error in known:
+        limits[error.key] = max(limits.get(error.key, 0), error.amount)
+    return [error.message for error in errors if error.amount > limits.get(error.key, 0)]
+
+
 def validate(data: Data, plan: Plan, repeats: bool = True) -> list[str]:
     """Every hard rule a plan must meet. Empty list = valid. repeats: also the limit on how often
     a dish is cooked, which is for a draw; a dish someone asked for by name may go over it."""
+    return [error.message for error in rule_breaks(data, plan, repeats)]
+
+
+def rule_breaks(data: Data, plan: Plan, repeats: bool = True) -> list[RuleBreak]:
+    errors = [RuleBreak(e, e) for e in _daily_breaks(data, plan.days)]
+    errors.extend(weekly_minimum_breaks(data, plan))
+    if repeats:
+        errors.extend(_repeat_breaks(data, plan))
+    return errors
+
+
+def _daily_breaks(data: Data, days: list[Day]) -> list[str]:
     errs: list[str] = []
     hh = data.household
     rules = hh.rules
     avoided = hh.avoided()
-    for d in plan.days:
+    for d in days:
         for meal in ("breakfast", "lunch", "dinner", "snack", "side"):
             rid = getattr(d, meal)
             if not rid:
@@ -1197,6 +1226,12 @@ def validate(data: Data, plan: Plan, repeats: bool = True) -> list[str]:
         if rules.salad_daily and not (lunch.has("salad") or dinner.has("salad") or d.side):
             errs.append(f"{d.date}: no salad")
 
+    return errs
+
+
+def weekly_minimum_breaks(data: Data, plan: Plan) -> list[RuleBreak]:
+    errors = []
+    rules = data.household.rules
     for w in range(plan.weeks):
         week = [d for d in plan.days if _week_of(d.date, plan.start) == w]
         if len(week) < 7:
@@ -1217,20 +1252,26 @@ def validate(data: Data, plan: Plan, repeats: bool = True) -> list[str]:
             ("oily-fish", rules.oily_fish_min, "oily fish"),
         ):
             need = max(0, minimum - out_meals)
-            if n(tag) < need:
-                errs.append(f"week {w + 1}: {label} {n(tag)} < {need}")
-    if not repeats:
-        return errs
+            count = n(tag)
+            if count < need:
+                errors.append(
+                    RuleBreak(f"week {w + 1}: {label} {count} < {need}", (w, label), need - count)
+                )
+    return errors
+
+
+def _repeat_breaks(data: Data, plan: Plan) -> list[RuleBreak]:
     fresh: dict[str, int] = {}
     for s in plan.sessions:
         for x in s.dishes:
             fresh[x.recipe] = fresh.get(x.recipe, 0) + 1
     for d in plan.days:
         fresh[d.dinner] = fresh.get(d.dinner, 0) + 1
-    limit = rules.max_repeats_per_4_weeks * max(1, plan.weeks // 4)
+    limit = data.household.rules.max_repeats_per_4_weeks * max(1, plan.weeks // 4)
+    errors = []
     for rid, k in fresh.items():
         if (r := data.recipes.get(rid)) is not None and r.has("out"):
             continue
         if k > limit:
-            errs.append(f"{rid} cooked {k} times (limit {limit})")
-    return errs
+            errors.append(RuleBreak(f"{rid} cooked {k} times (limit {limit})", (rid,), k))
+    return errors
