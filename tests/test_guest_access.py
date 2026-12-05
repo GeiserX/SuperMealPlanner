@@ -1,5 +1,7 @@
 """A guest from outside the home sees the menu after a password, and nothing else (access.py)."""
 
+import secrets
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -9,7 +11,7 @@ from supermealplanner.planner import generate, plans_dir
 from .conftest import MONDAY
 
 GUEST = {"X-SMP-Access": "guest"}
-PW = "lentejas-con-chorizo"
+PW = secrets.token_urlsafe(12)  # made at run time, never a literal
 
 
 @pytest.fixture
@@ -46,7 +48,7 @@ def test_a_guest_without_the_password_sees_only_the_password_page(app):
         assert r.status_code == 303 and r.headers["location"] == "/login", path
     page = c.get("/login")
     assert page.status_code == 200 and 'type="password"' in page.text
-    r = c.post("/login", data={"password": "wrong"}, follow_redirects=False)
+    r = c.post("/login", data={"password": PW[::-1]}, follow_redirects=False)
     assert r.headers["location"] == "/login?wrong=1" and access.COOKIE not in r.cookies
     assert c.get(f"/week?d={MONDAY}", follow_redirects=False).status_code == 303
 
@@ -107,7 +109,7 @@ def test_no_password_set_lets_no_guest_in(app, monkeypatch):
 def test_a_new_password_signs_every_guest_out(app, monkeypatch):
     c = _guest(app[0])
     assert c.get(f"/week?d={MONDAY}", follow_redirects=False).status_code == 200
-    monkeypatch.setenv("SMP_GUEST_PASSWORD", "otra")
+    monkeypatch.setenv("SMP_GUEST_PASSWORD", secrets.token_urlsafe(12))
     assert c.get(f"/week?d={MONDAY}", follow_redirects=False).status_code == 303
 
 
