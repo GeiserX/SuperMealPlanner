@@ -32,7 +32,7 @@ import json
 import logging
 import re
 import shutil
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .model import Data
@@ -480,10 +480,48 @@ def _amount(data: Data, was: str, a: dict) -> None:
         raise MenuError(f"{use.id} and {was} are in different units: give qty, per serving")
 
 
+def _cooked_lunches(
+    plans: dict[Path, Plan], start: dt.date, end: dt.date, today: dt.date
+) -> list[tuple[Session, list[Day]]]:
+    """The sessions already cooked for days a new draw will replace, with their lunch days."""
+    owners = {
+        d.date: (path, d)
+        for path, plan in sorted(plans.items())
+        for d in plan.days
+        if plan.start <= d.date < plan.end and start <= d.date < end
+    }
+    cooked = []
+    for path, plan in plans.items():
+        days = {date: day for date, (owner, day) in owners.items() if owner == path}
+        for session in plan.sessions:
+            if session.date >= start or session.date > today:
+                continue
+            dishes = []
+            for dish in session.dishes:
+                eat = [
+                    date
+                    for date in dish.eat
+                    if (day := days.get(date))
+                    and (day.lunch, day.lunch_cook) == (dish.recipe, dish.cook)
+                ]
+                if eat:
+                    dishes.append(replace(dish, eat=eat))
+            if dishes:
+                cooked.append(
+                    (
+                        replace(session, dishes=dishes),
+                        [days[e] for dish in dishes for e in dish.eat],
+                    )
+                )
+    return cooked
+
+
 def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date) -> set[Path]:
     start = op.args["from"]
+    end = start + dt.timedelta(weeks=4)
     path = plans_dir(data) / f"{start.isoformat()}.yaml"
     seed = plans[path].seed + 1000 if path in plans else None  # past every seed that draw tried
+    cooked = _cooked_lunches(plans, start, end, today)
     touched = {path}
     for p, plan in list(plans.items()):
         if plan.start >= start:  # replaced by the new draw
@@ -501,9 +539,7 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
     try:
         from .calendar import busy_afternoons
 
-        busy = busy_afternoons(
-            data.household, start - FIRST_SESSION_LOOKBACK, start + dt.timedelta(days=28)
-        )
+        busy = busy_afternoons(data.household, start - FIRST_SESSION_LOOKBACK, end)
     except Exception as e:  # noqa: BLE001  a calendar outage must not stop the new draw
         log.warning("calendar unavailable, planning without it: %s", type(e).__name__)
         busy = {}
@@ -521,6 +557,7 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
             ratings=ratings,
             paused=paused,
             today=today,
+            cooked=cooked,
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None

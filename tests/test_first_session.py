@@ -6,7 +6,7 @@ import pytest
 from supermealplanner import calendar, doctor, menu, scheduler, tasks
 from supermealplanner.db import DB
 from supermealplanner.model import Ahead, RecipeItem
-from supermealplanner.planner import Plans, Swap, generate, plan_for, plans_dir, without
+from supermealplanner.planner import Plans, Swap, generate, plan_for, plans_dir, validate, without
 from supermealplanner.portions import batch_sheet, session_sheets
 
 from .conftest import MONDAY
@@ -76,6 +76,21 @@ def test_latest_free_preferred_afternoon_wins(data, previous):
     )
 
 
+def test_opening_session_skips_a_paused_batch_day(data, previous):
+    data.household.batch.preferred_days = ["wednesday", "friday", "saturday"]
+    data.household.batch.avoid_days = ["sunday"]
+    plan = generate(data, START, previous=previous, today=MONDAY, paused={SATURDAY})
+    assert (plan.sessions[0].date, plan.sessions[0].morning) == (FRIDAY, False)
+    assert all(day.lunch_cook == FRIDAY for day in plan.days[:3])
+
+
+def test_opening_session_requires_a_plan_ending_at_the_boundary(data, previous):
+    start = START + dt.timedelta(weeks=1)
+    plan = generate(data, start, previous=previous, today=MONDAY)
+    assert (plan.sessions[0].date, plan.sessions[0].morning) == (start, True)
+    assert plan == generate(data, start, previous=previous)
+
+
 def test_opening_lunches_beyond_the_fridge_limit_get_defrost_tasks(data, previous):
     plan = _draw(data, previous)
     db = DB(data.state / "supermealplanner.db")
@@ -137,12 +152,12 @@ def test_pausing_saturday_moves_the_opening_session_to_sunday(data, previous):
 
 
 def test_prep_uses_the_day_the_opening_session_moves_to(data):
-    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    data.household.batch.preferred_days = ["wednesday", "saturday", "friday"]
     rules = data.household.rules
     rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
     rules.max_repeats_per_4_weeks = 14
-    previous = generate(data, MONDAY, 1, busy={SATURDAY: ["An appointment"]})
-    assert previous.sessions[-1].date == FRIDAY
+    previous = generate(data, MONDAY, 1)
+    assert previous.sessions[-1].date == SATURDAY
 
     fallback = "ensalada-0"
     for recipe in data.recipes.values():
@@ -153,11 +168,38 @@ def test_prep_uses_the_day_the_opening_session_moves_to(data):
     wednesday = OPENING_LUNCHES[-1]
     plan = generate(data, START, 1, previous=previous, today=MONDAY, ratings=ratings)
     assert plan.day(wednesday).dinner == fallback
-    # Sunday is close enough to prepare Wednesday's dinner. Saturday is too early.
+    # The earlier plan's Saturday session moves to Sunday, close enough for Wednesday prep.
     paused = generate(
         data, START, 1, previous=previous, today=MONDAY, ratings=ratings, paused={SATURDAY}
     )
+    assert paused.sessions[0].date == FRIDAY
     assert paused.day(wednesday).dinner != fallback
+
+
+@pytest.mark.parametrize("today", [SATURDAY, SUNDAY])
+def test_a_redraw_keeps_the_opening_lunches_already_cooked(data, previous, today):
+    plan = _draw(data, previous)
+    day = plan.days[0]
+    original = data.recipes[day.lunch].ingredients[0].id
+    data.ingredients["opening-swap"] = data.ingredients[original].model_copy(
+        update={"id": "opening-swap"}
+    )
+    day.swaps.append(Swap(meal="lunch", out=original, use="opening-swap"))
+    plan.save(plans_dir(data) / f"{START}.yaml")
+    db = DB(data.state / "supermealplanner.db")
+    db.mark_task(tasks.session_key(SATURDAY, False), tasks.DONE, None)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": START})], today)
+
+    new = plan_for(data, START, raw=True)
+    assert new.seed != plan.seed
+    assert [x for x in new.sessions if x.date < START] == [plan.sessions[0]]
+    assert [(d.lunch, d.lunch_cook, d.swaps) for d in new.days[:3]] == [
+        (d.lunch, d.lunch_cook, d.swaps) for d in plan.days[:3]
+    ]
+    assert not any(s.morning and s.date == START for s in new.sessions)
+    assert validate(data, new) == []
+    assert [p for p in doctor.problems(data, db, SUNDAY) if p.kind != "avoided"] == []
 
 
 def test_the_merged_sheet_uses_swaps_from_the_plan_that_owns_the_lunch(data, previous):
