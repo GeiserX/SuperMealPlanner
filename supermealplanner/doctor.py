@@ -71,6 +71,7 @@ from . import tasks
 from .db import DB
 from .model import WEEKDAYS, Data
 from .planner import (
+    AHEAD_KEEPS_DAYS,
     MEAL_HOURS,
     MEALS,
     Day,
@@ -97,9 +98,6 @@ KINDS = (
     "stale_reminder",
     "going_off",
     "unused",
-)
-AHEAD_KEEPS_DAYS = (
-    3  # what a session cooks for a later dish (pulses, a roast pepper) keeps this long
 )
 REMINDER_LEAD_DAYS = 3  # a reminder further ahead than this of its step is not about that dish
 SOAK_MAX_H = 24  # a dried pulse soaks at most this long before it is cooked, out of the fridge
@@ -384,16 +382,6 @@ def _linked(data: Data, db: DB, offered) -> dict[tuple[str, str], list[float]]:
     return out
 
 
-def _sessions_before(plans: Plans, d: dt.date) -> list[dt.date]:
-    """The batch sessions in the AHEAD_KEEPS_DAYS before d, soonest first."""
-    out = []
-    for i in range(AHEAD_KEEPS_DAYS, 0, -1):
-        x = d - dt.timedelta(days=i)
-        if x not in plans.paused and plans.sessions_on(x):
-            out.append(x)
-    return out
-
-
 def _prep(data: Data, db: DB, plans: Plans, dates: list[dt.date], offered) -> list[Problem]:
     zone = ZoneInfo(data.household.timezone)
     linked = _linked(data, db, offered)
@@ -412,7 +400,7 @@ def _prep(data: Data, db: DB, plans: Plans, dates: list[dt.date], offered) -> li
             if r is None or not r.ahead or (meal == "lunch" and _cooked(plans, day)):
                 continue  # a dried pulse's soak and cook are the chain checks' (_chains)
             session = [a.step for a in r.ahead if a.session]
-            before = _sessions_before(plans, d) if session else []
+            before = plans.sessions_before(d) if session else []
             # a step `days` ahead is due by the end of that day, one on the day before the meal
             due = [
                 at(d - dt.timedelta(days=a.days - 1)) if a.days else at(d, MEAL_HOURS[meal][0])

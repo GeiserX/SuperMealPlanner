@@ -42,6 +42,7 @@ from .planner import (
     Dish,
     Plan,
     PlanError,
+    Plans,
     Session,
     Swap,
     _eligible,
@@ -477,7 +478,7 @@ def _amount(data: Data, was: str, a: dict) -> None:
         raise MenuError(f"{use.id} and {was} are in different units: give qty, per serving")
 
 
-def _regenerate(data: Data, plans, op: Op) -> set[Path]:
+def _regenerate(data: Data, plans, op: Op, paused: set[dt.date]) -> set[Path]:
     start = op.args["from"]
     path = plans_dir(data) / f"{start.isoformat()}.yaml"
     seed = plans[path].seed + 1000 if path in plans else None  # past every seed that draw tried
@@ -507,7 +508,7 @@ def _regenerate(data: Data, plans, op: Op) -> set[Path]:
 
         ratings = DB(data.state / "supermealplanner.db").ratings()
         plans[path] = generate(
-            data, start, 4, busy=busy, previous=previous, seed=seed, ratings=ratings
+            data, start, 4, busy=busy, previous=previous, seed=seed, ratings=ratings, paused=paused
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None
@@ -627,9 +628,10 @@ def retire(data: Data, pairs: set[tuple[str, str]], start: dt.date) -> int:
     Returns how many days changed. The plans as they were are kept for undo."""
     with PLAN_LOCK:
         changed, days = {}, 0
+        view = Plans(data)
         for path, plan in _load(data).items():
             before = [asdict(d) for d in plan.days]
-            repair(data, plan, start, retired=pairs)
+            repair(data, plan, start, retired=pairs, plans=view)
             moved = sum(1 for old, d in zip(before, plan.days, strict=True) if old != asdict(d))
             if moved:
                 changed[path] = plan
@@ -640,6 +642,32 @@ def retire(data: Data, pairs: set[tuple[str, str]], start: dt.date) -> int:
                 plan.save(path)
             _seal(data)
         return days
+
+
+def _paused_after(ops: list[Op], was: set[dt.date]) -> set[dt.date]:
+    """The paused days once the block's pauses, resumes and shifts are made, in their order."""
+    paused = set(was)
+    for op in ops:
+        if op.kind == "shift":
+            # the days the menu left are paused, so nothing new is drawn for them; paused days
+            # after `from` move with the dishes
+            first, delta = op.args["from"], dt.timedelta(weeks=op.args["weeks"])
+            gap = {first + dt.timedelta(days=i) for i in range(delta.days)}
+            paused = {d if d < first else d + delta for d in paused} | gap
+        elif op.kind in ("pause", "resume"):
+            span = (op.args["to"] - op.args["from"]).days + 1
+            days = {op.args["from"] + dt.timedelta(days=i) for i in range(span)}
+            paused = paused | days if op.kind == "pause" else paused - days
+    return paused
+
+
+def _unshifted(paused: set[dt.date], later: list[Op]) -> set[dt.date]:
+    """The paused days as a draw made before the `later` ops sees them: a later shift moves the
+    drawn days on by whole weeks, so its days are taken back (the gap it opens holds none)."""
+    for op in reversed([o for o in later if o.kind == "shift"]):
+        first, delta = op.args["from"], dt.timedelta(weeks=op.args["weeks"])
+        paused = {d if d < first else d - delta for d in paused if not first <= d < first + delta}
+    return paused
 
 
 def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None:
@@ -654,9 +682,10 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         plans = _load(data)
         known = {p: set(validate(data, plan, repeats=False)) for p, plan in plans.items()}
         was = paused_days(data)
-        paused = set(was)
+        # every pause of the block first: a new draw in it must see them, wherever they come
+        paused = _paused_after(ops, was)
         touched: set[Path] = set()
-        for op in ops:
+        for i, op in enumerate(ops):
             if op.kind == "set":
                 touched |= _set(data, plans, op, today)
             elif op.kind == "swap":
@@ -664,18 +693,9 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             elif op.kind in ("use", "restore"):
                 touched |= _use(data, plans, op, today)
             elif op.kind == "regenerate":
-                touched |= _regenerate(data, plans, op)
+                touched |= _regenerate(data, plans, op, _unshifted(paused, ops[i + 1 :]))
             elif op.kind == "shift":
                 touched |= _shift(data, plans, op)
-                # the days the menu left are paused, so nothing new is drawn for them; paused
-                # days after `from` move with the dishes
-                first, delta = op.args["from"], dt.timedelta(weeks=op.args["weeks"])
-                gap = {first + dt.timedelta(days=i) for i in range(delta.days)}
-                paused = {d if d < first else d + delta for d in paused} | gap
-            else:
-                span = (op.args["to"] - op.args["from"]).days + 1
-                days = {op.args["from"] + dt.timedelta(days=i) for i in range(span)}
-                paused = paused | days if op.kind == "pause" else paused - days
         shifted = any(op.kind == "shift" for op in ops)
         before = _undated(e for errs in known.values() for e in errs)
         for p in sorted(touched & set(plans)):

@@ -27,6 +27,7 @@ from .model import WEEKDAYS, Data, Recipe
 
 ATTEMPTS = 400
 VARIETY_DAYS = 6  # the same recipe is not cooked again within this many days
+AHEAD_KEEPS_DAYS = 3  # how long prep from a cooking session keeps
 LIKED = 0.5  # score per net 👍 a dish has (two at most): it beats a random draw more often
 PLAN_LOCK = threading.Lock()  # one writer at a time for the plan files and the paused days
 
@@ -220,15 +221,8 @@ def without(plan: Plan, hidden: set[dt.date]) -> Plan:
     disk is untouched, so taking the pause away brings everything back."""
     if not hidden:
         return plan
-    one = dt.timedelta(days=1)
-
-    def moved(cook: dt.date, eat: dt.date) -> dt.date:
-        while cook in hidden and cook < eat:
-            cook += one
-        return cook
-
     days = [
-        replace(d, lunch_cook=moved(d.lunch_cook, d.date))
+        replace(d, lunch_cook=_cook_after_pause(d.lunch_cook, d.date, hidden))
         for d in plan.days
         if d.date not in hidden
     ]
@@ -238,7 +232,7 @@ def without(plan: Plan, hidden: set[dt.date]) -> Plan:
             eat = [e for e in x.eat if e not in hidden]
             if not eat:
                 continue
-            cook = moved(x.cook, eat[0])
+            cook = _cook_after_pause(x.cook, eat[0], hidden)
             key = (s.date, s.morning) if cook == x.cook else (cook, cook == eat[0])
             if key not in sessions:
                 busy = list(s.busy) if cook == x.cook else []
@@ -246,6 +240,12 @@ def without(plan: Plan, hidden: set[dt.date]) -> Plan:
             sessions[key].dishes.append(Dish(recipe=x.recipe, cook=cook, eat=eat))
     ordered = sorted(sessions.values(), key=lambda s: (s.date, not s.morning))
     return Plan(start=plan.start, weeks=plan.weeks, seed=plan.seed, days=days, sessions=ordered)
+
+
+def _cook_after_pause(cook: dt.date, eat: dt.date, hidden: set[dt.date]) -> dt.date:
+    while cook in hidden and cook < eat:
+        cook += dt.timedelta(days=1)
+    return cook
 
 
 class Plans:
@@ -305,6 +305,12 @@ class Plans:
     def day(self, day: dt.date) -> Day | None:
         plan = self.plan(day)
         return plan.day(day) if plan else None
+
+    def sessions_before(self, day: dt.date) -> list[dt.date]:
+        """The batch sessions in the AHEAD_KEEPS_DAYS before `day` that happen (not paused, and
+        cooking for days their plan still covers), earliest first: what a dish's session step
+        can count on."""
+        return [x for x in ahead_session_dates(day) if x not in self.paused and self.sessions_on(x)]
 
 
 MEALS = ("breakfast", "lunch", "side", "snack", "dinner")  # in eating order
@@ -446,8 +452,13 @@ def nibbles(data: Data, day: Day, n: int = 3) -> list[Recipe]:
 # ---------------------------------------------------------------- selection helpers
 
 
-def _eligible(data: Data, r: Recipe, meal: str, month: int) -> bool:
-    if meal not in r.meals or not r.in_season(month):
+def ahead_session_dates(day: dt.date) -> list[dt.date]:
+    """Dates on which a cooking session could prepare food for this day, earliest first."""
+    return [day - dt.timedelta(days=i) for i in range(AHEAD_KEEPS_DAYS, 0, -1)]
+
+
+def _eligible(data: Data, r: Recipe, meal: str, month: int | None) -> bool:
+    if meal not in r.meals or (month is not None and not r.in_season(month)):
         return False
     avoided = data.household.avoided()
     if any(i.id in avoided for i in r.ingredients):
@@ -543,20 +554,40 @@ def generate(
     previous: Plan | None = None,
     seed: int | None = None,
     ratings: dict[str, int] | None = None,
+    paused: set[dt.date] | None = None,
 ) -> Plan:
     """ratings: recipe -> the household's summed 👍/👎 votes. A liked dish comes up more often; a
-    disliked one only fills a slot nothing else can."""
+    disliked one only fills a slot nothing else can. paused: the paused days, when a change not
+    yet saved has new ones (read from disk otherwise)."""
     if start.weekday() != 0:
         raise ValueError(f"{start} is not a Monday")
     busy = busy or {}
+    paused = paused_days(data) if paused is None else paused
     base_seed = seed if seed is not None else int(start.strftime("%Y%m%d"))
     for warning in fixed_conflicts(data):
         log.warning(warning)
     last_err: list[str] = []
     for attempt in range(ATTEMPTS):
-        plan = _draft(data, start, weeks, busy, previous, base_seed + attempt, ratings or {})
+        season_fallbacks: set[tuple[str, int]] = set()
+        plan = _draft(
+            data,
+            start,
+            weeks,
+            busy,
+            previous,
+            base_seed + attempt,
+            ratings or {},
+            paused,
+            season_fallbacks,
+        )
         errs = validate(data, plan)
         if not errs:
+            for meal, month in sorted(season_fallbacks):
+                log.warning(
+                    "no eligible %s recipes in season for month %d: using the full rotation",
+                    meal,
+                    month,
+                )
             return plan
         last_err = errs
     raise PlanError("no plan satisfies the rules:\n" + "\n".join(last_err))
@@ -566,7 +597,7 @@ class PlanError(Exception):
     pass
 
 
-def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
+def _draft(data, start, weeks, busy, previous, seed, ratings, paused, season_fallbacks) -> Plan:
     rng = random.Random(seed)
     hh = data.household
     rules = hh.rules
@@ -592,6 +623,22 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
             covered = [start]
         for j in range(0, len(covered), 2):
             slots.append(_Slot("lunch", covered[j : j + 2], s.date, s))
+    # Count only sessions that cook a lunch. Pauses can move a cook to the first day back.
+    session_dates = set()
+    for slot in slots:
+        if eat := next((d for d in slot.dates if d not in paused), None):
+            session_dates.add(_cook_after_pause(slot.cook, eat, paused))
+    if previous:
+        session_dates.update(
+            s.date
+            for s in without(previous, paused).sessions
+            if s.date < start and any(e < start for dish in s.dishes for e in dish.eat)
+        )
+    prep_days = {d for d in dates if session_dates.intersection(ahead_session_dates(d))}
+
+    def can_prepare(r: Recipe, day: dt.date) -> bool:
+        return day in prep_days or not any(step.session for step in r.ahead)
+
     for d in dates:
         slots.append(_Slot("dinner", [d], d))
     slots.sort(key=lambda s: (s.dates[0], 0 if s.meal == "lunch" else 1))
@@ -627,12 +674,16 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
         if slot.meal == "lunch" and slot.session and slot.session.morning:
             need_kind = {"batch", "quick"}
         gap_max = max((x - slot.cook).days for x in slot.dates)
+        eligible = [
+            r
+            for r in data.recipes.values()
+            if r.kind in need_kind
+            and not r.has("side")
+            and _eligible(data, r, slot.meal, month)
+            and (slot.session is not None or can_prepare(r, d0))
+        ]
         cands = []
-        for r in data.recipes.values():
-            if r.kind not in need_kind or not _eligible(data, r, slot.meal, month):
-                continue
-            if r.has("side"):  # a side salad is never the main dish
-                continue
+        for r in eligible:
             if ratings.get(r.id, 0) < 0:
                 continue
             if slot.meal == "lunch" and gap_max > r.fridge_days and not r.freezes:
@@ -657,13 +708,7 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
             cands.append((score, r.id))
         if not cands:
             # relax variety for this slot rather than fail the whole plan; a disliked dish last
-            cands = [
-                (rng.random() - (ratings.get(r.id, 0) < 0), r.id)
-                for r in data.recipes.values()
-                if r.kind in need_kind
-                and not r.has("side")
-                and _eligible(data, r, slot.meal, month)
-            ]
+            cands = [(rng.random() - (ratings.get(r.id, 0) < 0), r.id) for r in eligible]
         if not cands:
             raise PlanError(
                 f"no {slot.meal} recipe fits {d0} (kinds {sorted(need_kind)}, month {month}): "
@@ -676,29 +721,39 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
         last_cooked[pick] = slot.cook
 
     # fixed meals
-    def rotation(meal: str, exclude_tag: str | None = None) -> list[str]:
-        ids = [
-            r.id
+    def rotation(meal: str, exclude_tag: str | None = None) -> list[Recipe]:
+        recipes = [
+            r
             for r in data.recipes.values()
             if meal in r.meals
             and r.kind == "fixed"
             and not (exclude_tag and r.has(exclude_tag))
             and not _avoided_in(data, r)
         ]
-        rng.shuffle(ids)
-        return ids or [""]
+        rng.shuffle(recipes)
+        return recipes
+
+    def pick_rotation(recipes: list[Recipe], meal: str, day: dt.date, index: int) -> str:
+        ready = [r for r in recipes if can_prepare(r, day)]
+        if not ready:
+            return ""
+        seasonal = [r for r in ready if r.in_season(day.month)]
+        if not seasonal:
+            season_fallbacks.add((meal, day.month))
+        pool = seasonal or ready
+        return pool[index % len(pool)].id
 
     breakfasts = rotation("breakfast")
     snacks = rotation("snack", "treat")
     treats = [
-        r.id
+        r
         for r in data.recipes.values()
         if "snack" in r.meals and r.has("treat") and not _avoided_in(data, r)
     ]
     sides = [
-        r.id
+        r
         for r in data.recipes.values()
-        if r.has("side") and r.has("salad") and _eligible(data, r, "lunch", start.month)
+        if r.has("side") and r.has("salad") and _eligible(data, r, "lunch", None)
     ]
     rng.shuffle(sides)
 
@@ -711,23 +766,19 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
     dinner_of = {s.dates[0]: s for s in slots if s.meal == "dinner"}
     for i, d in enumerate(dates):
         ls, ds = lunch_of[d], dinner_of[d]
-        snack = (
-            treats[i // 7 % len(treats)]
-            if (treats and d.weekday() == 5)
-            else snacks[i % len(snacks)]
-        )
+        treat = pick_rotation(treats, "treat", d, i // 7) if d.weekday() == 5 else ""
         day = Day(
             date=d,
-            breakfast=breakfasts[i % len(breakfasts)],
+            breakfast=pick_rotation(breakfasts, "breakfast", d, i),
             lunch=ls.recipe,
             lunch_cook=ls.cook,
             dinner=ds.recipe,
-            snack=snack,
+            snack=treat or pick_rotation(snacks, "snack", d, i),
             busy=busy.get(d, []),
         )
         has_salad = data.recipes[day.lunch].has("salad") or data.recipes[day.dinner].has("salad")
-        if rules.salad_daily and sides and not has_salad:
-            day.side = sides[i % len(sides)]
+        if rules.salad_daily and not has_salad:
+            day.side = pick_rotation(sides, "side salad", d, i) or None
         days.append(day)
 
     for s in sessions:
@@ -769,7 +820,11 @@ def _breaks_household(data: Data, rid: str, meal: str) -> bool:
 
 
 def repair(
-    data: Data, plan: Plan, today: dt.date, retired: set[tuple[str, str]] | None = None
+    data: Data,
+    plan: Plan,
+    today: dt.date,
+    retired: set[tuple[str, str]] | None = None,
+    plans: Plans | None = None,
 ) -> int:
     """Fix a plan in place after the data changed, touching only the slots that must change.
 
@@ -778,9 +833,26 @@ def repair(
     now breaks the household's avoided ingredients or dinner rules. A lunch cooked before today stays
     as it is (it is in the fridge); the caller is told about it. retired: (recipe, meal) pairs
     the household just took away ("no porridge at breakfast"), replaced from today on as well.
+    A substitute that needs a step done in a batch session goes first to a day a session comes
+    before, as the plans on disk have them (the consistency check's own reading, so a substitute
+    it would call late is a last resort; when it is the only one, the check reports it). A side
+    salad with no substitute goes: it is optional. plans: the plans on disk, read once by a caller
+    that repairs several (repairs change dishes, never when sessions are); read here when needed.
     Returns (slots changed, cooked lunches that now break a rule).
     """
     retired = retired or set()
+    view = [plans] if plans else []
+    prepped: dict[dt.date, bool] = {}
+
+    def ready(r: Recipe, day: dt.date | None) -> bool:
+        if day is None or not any(step.session for step in r.ahead):
+            return True
+        if day not in prepped:
+            if not view:
+                view.append(Plans(data))
+            prepped[day] = bool(view[0].sessions_before(day))
+        return prepped[day]
+
     uses: dict[str, int] = {}
     last: dict[str, dt.date] = {}
     for d in plan.days:
@@ -788,14 +860,14 @@ def repair(
             uses[rid] = uses.get(rid, 0) + 1
             last[rid] = max(last.get(rid, when), when)
 
-    def pick(meal, kinds, when, old=None, gap=0, tag=None):
+    def pick(meal, kinds, when, old=None, gap=0, tag=None, day=None):
         want = None
         if old in data.recipes:  # keep the protein of the dish it replaces
             want = data.recipes[old].protein
         cands = []
         for r in data.recipes.values():
-            if r.kind not in kinds or not _eligible(data, r, meal, when.month):
-                continue
+            if r.id == old or r.kind not in kinds or not _eligible(data, r, meal, when.month):
+                continue  # a substitute is never the dish it replaces
             wants_side = tag == "side"
             if r.has("side") != wants_side:  # side salads replace side salads only
                 continue
@@ -808,10 +880,10 @@ def repair(
             if meal in ("lunch", "dinner") and _breaks_household(data, r.id, meal):
                 continue
             recent = r.id in last and abs((when - last[r.id]).days) < VARIETY_DAYS
-            cands.append((r.protein != want, recent, uses.get(r.id, 0), r.id))
+            cands.append((not ready(r, day), r.protein != want, recent, uses.get(r.id, 0), r.id))
         if not cands:
             return None
-        best = min(cands)[3]
+        best = min(cands)[-1]
         uses[best] = uses.get(best, 0) + 1
         last[best] = max(last.get(best, when), when)
         return best
@@ -869,12 +941,16 @@ def repair(
             if not rid:
                 continue
             gone = rid not in data.recipes
-            if gone or (
-                d.date >= today and (_breaks_household(data, rid, meal) or (rid, meal) in retired)
-            ):
-                new = pick("lunch" if meal == "side" else meal, kinds, d.date, rid, tag=tag)
+            taken = (rid, "lunch" if meal == "side" else meal) in retired  # a side goes with lunch
+            if gone or (d.date >= today and (_breaks_household(data, rid, meal) or taken)):
+                new = pick(
+                    "lunch" if meal == "side" else meal, kinds, d.date, rid, tag=tag, day=d.date
+                )
                 if new:
                     setattr(d, meal, new)
+                    changed += 1
+                elif meal == "side":
+                    d.side = None
                     changed += 1
     return changed, cooked_bad
 
