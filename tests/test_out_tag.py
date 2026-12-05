@@ -79,7 +79,7 @@ def test_out_recipe_never_drawn_direct(data_dir):
     out_ids = {"aaa-eat-out", "aaa-out-side", "aaa-out-snack"}
 
     for seed in range(25):
-        plan = _draft(data, MONDAY, 4, {}, None, seed, ratings, set(), set(), None, [], None)
+        plan = _draft(data, MONDAY, 4, {}, None, seed, ratings, set(), set(), None, [])
         for d in plan.days:
             used = {d.breakfast, d.lunch, d.dinner, d.snack, d.side}
             assert not (used & out_ids), f"seed {seed} drew {used & out_ids} on {d.date}"

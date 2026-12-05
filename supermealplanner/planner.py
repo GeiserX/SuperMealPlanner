@@ -664,7 +664,7 @@ def _draft(
     season_fallbacks,
     today,
     cooked,
-    eaten,
+    eaten=None,
 ) -> Plan:
     rng = random.Random(seed)
     hh = data.household
