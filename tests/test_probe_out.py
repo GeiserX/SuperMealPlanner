@@ -2,9 +2,10 @@
 
 import datetime as dt
 
+import pytest
 import yaml
 
-from supermealplanner import menu
+from supermealplanner import cli, menu
 from supermealplanner.model import load
 from supermealplanner.planner import generate, load_plan, plans_dir, validate
 
@@ -103,3 +104,43 @@ def test_marking_dinner_out_can_improve_an_existing_fish_shortfall(data):
     updated = load_plan(path)
     assert updated.day(target.date).dinner == out.id
     assert validate(data, updated, repeats=False) == [f"week 1: fish {fish} < {fish + 1}"]
+
+
+@pytest.mark.parametrize("redraw", ["menu", "cli"])
+def test_redraw_keeps_future_out_lunches_and_dinners(data_dir, redraw):
+    _add_out(data_dir)
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    lunch_day = MONDAY + dt.timedelta(days=9)
+    dinner_day = lunch_day + dt.timedelta(days=1)
+    ops = [
+        {"set": {"date": str(lunch_day), "meal": "lunch", "recipe": "eat-out"}},
+        {"set": {"date": str(dinner_day), "meal": "dinner", "recipe": "eat-out"}},
+    ]
+    menu.apply(data, menu.parse(ops, data), MONDAY)
+
+    if redraw == "menu":
+        menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], MONDAY)
+    else:
+        assert (
+            cli.main(
+                [
+                    "--data",
+                    str(data_dir),
+                    "plan",
+                    "--start",
+                    str(MONDAY),
+                    "--no-calendar",
+                    "--write",
+                ]
+            )
+            == 0
+        )
+
+    plan = load_plan(path)
+    assert plan.day(lunch_day).lunch == plan.day(dinner_day).dinner == "eat-out"
+    assert not any(d.recipe == "eat-out" for s in plan.sessions for d in s.dishes)
+    assert plan.day(lunch_day).dinner != "eat-out"
+    assert plan.day(dinner_day).lunch != "eat-out"
+    assert not validate(data, plan)
