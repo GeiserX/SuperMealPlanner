@@ -23,7 +23,16 @@ from . import push
 from .calendar import busy_afternoons
 from .changes import GIT_LOCK, git_env
 from .model import DataError
-from .planner import PLAN_LOCK, PlanError, Plans, generate, load_plan, plans_dir, repair
+from .planner import (
+    FIRST_SESSION_LOOKBACK,
+    PLAN_LOCK,
+    PlanError,
+    Plans,
+    generate,
+    load_plan,
+    plans_dir,
+    repair,
+)
 from .targets import evaluate, sync_start
 
 log = logging.getLogger("supermealplanner")
@@ -102,14 +111,16 @@ def _ensure_plan(state, today: dt.date | None = None):
         start = today - dt.timedelta(days=today.weekday())
     end = start + dt.timedelta(days=28)
     try:
-        busy = busy_afternoons(data.household, start, end)
+        busy = busy_afternoons(data.household, start - FIRST_SESSION_LOOKBACK, end)
     except Exception as e:  # noqa: BLE001  a calendar outage must not stop the plan
         from .bot import safe
 
         log.warning("calendar unavailable, planning without it: %s", safe(e))
         busy = {}
     try:
-        plan = generate(data, start, 4, busy=busy, previous=prev, ratings=state.db.ratings())
+        plan = generate(
+            data, start, 4, busy=busy, previous=prev, ratings=state.db.ratings(), today=today
+        )
     except PlanError as e:  # the data cannot make a plan: say so, keep the rest of the tick running
         log.warning("cannot make the next plan: %s", str(e)[:500])
         return None

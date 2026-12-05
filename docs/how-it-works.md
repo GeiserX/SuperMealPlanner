@@ -2,7 +2,7 @@
 
 ## The plan
 
-The planner is plain code: the same data and the same start date always give the same plan, and it needs no AI.
+The same data, start date and current date always give the same plan. The planner runs without AI.
 
 1. It picks two batch afternoons a week from `batch.preferred_days`, skipping afternoons with a calendar event between `calendar.busy_afternoon` times, and never on a day in `batch.avoid_days`, even when every other afternoon is busy.
 2. Each batch dish covers up to two lunches. A lunch eaten more than `fridge_days` after cooking comes from the freezer, so only dishes that freeze can go there. The batch sheet says which container goes where and when to move it to the fridge.
@@ -10,6 +10,9 @@ The planner is plain code: the same data and the same start date always give the
 4. Breakfasts and snacks rotate through fixed staples. A `treat` snack lands on Saturday. A staple that uses an avoided ingredient is left out of the rotation, and the plan logs a warning naming the staple and the ingredient instead of failing.
 5. A side salad is added whenever neither lunch nor dinner is a salad.
 6. The validator checks every hard rule. A failing draft is redrawn with the next seed, up to 400 times.
+
+When one plan follows another, its first lunches use the last free, allowed batch afternoon in the three days before Monday.
+That afternoon must still be ahead. The first lunches use a Monday morning session if no afternoon qualifies or this is the first plan.
 
 The app keeps a plan ready on its own: once an hour it checks that a plan covers the next seven days and makes the next four weeks when it does not.
 
@@ -32,7 +35,7 @@ The menu can be changed from the chat (see the bot below). Plans are generated f
 - A dish can be put in any meal of any day, and two days can swap one meal or all of them. A lunch that changes leaves the container it shared and is cooked in the same batch session when that is still to come and the dish keeps until its day; otherwise it is cooked that morning. When neither main dish of a changed day is a salad, a side salad is added.
 - A pause covers a range of dates in which the household eats off the plan. The paused days are kept in `state/paused.yaml` and the plan on disk is not touched: those days show no dishes on any page or in the bot, the shopping list and the batch sheet leave them out, and the meal, batch, defrost and shopping reminders stay silent (the shopping reminder only when the rest of its week is paused; the soaking on the eve of the first session back still goes). A lunch for a later day that a paused day would have cooked is cooked on the first day back. The pause ends by itself after its last day, and it can be ended early.
 - A shift moves the menu from a day on 1 to 4 whole weeks later, so each dish keeps its weekday: the days, the batch sessions and the paused days after that day move with it, and the plan grows by those weeks. The days it leaves are paused, so nothing new is drawn for them. A lunch cooked before that day for a day that moves is cooked again on the first day back. Calendar marks stay with their dates.
-- A new draw starts on a Monday. The days before it stay as they are, the earlier plan stops cooking for the days it lost, and asking again gives another draw.
+- A new draw starts on a Monday. Meals before that Monday stay as planned. The earlier plan drops any cooking for the meals it loses. Asking again gives another draw.
 - An ingredient can be swapped in planned meals without touching the recipe (`use`: bulgur instead of bread, on one meal or on every meal of some days that has it). The plates, the list, the batch sheet, the soak and thaw tasks and the checks all follow it, and `restore` or undo takes it back ([data format](data-format.md#changes-from-the-chat)).
 - Every change runs through the validator first. One that would newly break a hard rule (an avoided ingredient, a dinner rule, a weekly minimum, a lunch that would not keep) is refused with the reason and nothing is written. The limit on how often a dish repeats only shapes a draw: a dish someone asked for may go over it.
 - The plans and paused days as they were before the last change are kept in `state/menu-undo/`, so the last menu change can be undone once. The undo is refused while a plan was written after that change without a copy (the next 4-week plan, an hourly repair): putting the old copy back would delete what they wrote.

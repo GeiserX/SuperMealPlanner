@@ -125,6 +125,46 @@ def test_fixed_meals_and_sides_follow_the_serving_month(data, caplog):
         assert f"no eligible {meal} recipes in season for month 11" in caplog.text
 
 
+@pytest.mark.parametrize("ready_candidate", [False, True])
+def test_fixed_meals_prefer_ready_recipes_and_keep_the_rotation_as_a_fallback(
+    data, ready_candidate
+):
+    prep = [Ahead(step="Roast a pepper.", session=True)]
+    for rid in ("desayuno-a", "merienda-a"):
+        recipe = data.recipes[rid]
+        recipe.ahead = prep
+        recipe.season = [MONDAY.month]
+        other = rid.removesuffix("-a") + "-b"
+        data.recipes[other] = recipe.model_copy(
+            update={"id": other, "season": [11], "ahead": [] if ready_candidate else prep}
+        )
+
+    plan = generate(data, MONDAY, 1)
+    suffix = "b" if ready_candidate else "a"
+    first = plan.day(MONDAY)
+    assert (first.breakfast, first.snack) == (f"desayuno-{suffix}", f"merienda-{suffix}")
+
+    plan.save(plans_dir(data) / f"{MONDAY}.yaml")
+    db = DB(data.state / "supermealplanner.db")
+    late = {
+        p.key
+        for p in problems(data, db, MONDAY)
+        if p.kind == "prep_late" and p.args["date"] == MONDAY
+    }
+    assert late == (
+        set()
+        if ready_candidate
+        else {f"prep_late:{rid}:{MONDAY}" for rid in (first.breakfast, first.snack)}
+    )
+
+
+def test_a_ready_snack_takes_the_place_of_a_treat_without_a_prep_session(data):
+    data.household.batch.preferred_days = ["monday", "sunday"]
+    data.recipes["treat"].ahead = [Ahead(step="Roast a pepper.", session=True)]
+    plan = generate(data, MONDAY, 1)
+    assert plan.day(MONDAY + dt.timedelta(days=5)).snack == "merienda-a"
+
+
 def test_session_prep_uses_only_recent_sessions_before_the_meal(data):
     data.household.batch.preferred_days = ["wednesday", "saturday"]
     rules = data.household.rules
