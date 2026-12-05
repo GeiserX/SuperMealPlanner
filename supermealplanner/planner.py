@@ -28,6 +28,7 @@ from .model import WEEKDAYS, Data, Recipe
 ATTEMPTS = 400
 VARIETY_DAYS = 6  # the same recipe is not cooked again within this many days
 AHEAD_KEEPS_DAYS = 3  # how long prep from a cooking session keeps
+FIRST_SESSION_LOOKBACK = dt.timedelta(days=3)
 LIKED = 0.5  # score per net 👍 a dish has (two at most): it beats a random draw more often
 PLAN_LOCK = threading.Lock()  # one writer at a time for the plan files and the paused days
 
@@ -296,7 +297,10 @@ class Plans:
                 if not dishes:
                     continue
                 if s.morning in found:
+                    # each dish's days as its own plan has them, so its swaps stay
                     plan, old = found[s.morning]
+                    eat = {e for x in dishes for e in x.eat}
+                    plan = replace(plan, days=[d for d in view.days if d.date in eat] + plan.days)
                     found[s.morning] = (plan, replace(old, dishes=old.dishes + dishes))
                 else:
                     found[s.morning] = (view, replace(s, dishes=dishes))
@@ -549,10 +553,12 @@ def generate(
     seed: int | None = None,
     ratings: dict[str, int] | None = None,
     paused: set[dt.date] | None = None,
+    today: dt.date | None = None,
 ) -> Plan:
     """ratings: recipe -> the household's summed 👍/👎 votes. A liked dish comes up more often; a
     disliked one only fills a slot nothing else can. paused: the paused days, when a change not
-    yet saved has new ones (read from disk otherwise)."""
+    yet saved has new ones (read from disk otherwise). With a previous plan and a household date,
+    the first session can use a batch afternoon that is still ahead of today."""
     if start.weekday() != 0:
         raise ValueError(f"{start} is not a Monday")
     busy = busy or {}
@@ -573,6 +579,7 @@ def generate(
             ratings or {},
             paused,
             season_fallbacks,
+            today,
         )
         errs = validate(data, plan)
         if not errs:
@@ -591,7 +598,9 @@ class PlanError(Exception):
     pass
 
 
-def _draft(data, start, weeks, busy, previous, seed, ratings, paused, season_fallbacks) -> Plan:
+def _draft(
+    data, start, weeks, busy, previous, seed, ratings, paused, season_fallbacks, today
+) -> Plan:
     rng = random.Random(seed)
     hh = data.household
     rules = hh.rules
@@ -602,8 +611,21 @@ def _draft(data, start, weeks, busy, previous, seed, ratings, paused, season_fal
     sessions: list[Session] = []
     for w in range(weeks):
         sessions += _choose_sessions(data, start + dt.timedelta(days=7 * w), busy)
-    first_morning = Session(date=start, morning=True)
-    sessions = [first_morning] + sessions
+    first = Session(date=start, morning=True)
+    if previous is not None and today is not None:
+        for offset in range(1, FIRST_SESSION_LOOKBACK.days + 1):
+            cook = start - dt.timedelta(days=offset)
+            if cook <= today:
+                break
+            weekday = WEEKDAYS[cook.weekday()]
+            if (
+                weekday in hh.batch.preferred_days
+                and weekday not in hh.batch.avoid_days
+                and cook not in busy
+            ):
+                first = Session(date=cook)
+                break
+    sessions.insert(0, first)
     slots: list[_Slot] = []
     for i, s in enumerate(sessions):
         nxt = sessions[i + 1].date if i + 1 < len(sessions) else end - dt.timedelta(days=1)

@@ -37,6 +37,7 @@ from pathlib import Path
 
 from .model import Data
 from .planner import (
+    FIRST_SESSION_LOOKBACK,
     PLAN_LOCK,
     Day,
     Dish,
@@ -403,8 +404,9 @@ def _swap(data: Data, plans, op: Op) -> set[Path]:
             continue
         la, lb = (a.lunch, a.lunch_cook), (b.lunch, b.lunch_cook)
         for plan, day, (rid, cook) in ((plan_a, a, lb), (plan_b, b, la)):
-            # a lunch cooked after its new day, or by another plan, is cooked that morning
-            _put_lunch(plan, day, rid, cook if plan.start <= cook <= day.date else day.date)
+            # Within one plan the cook date can precede the plan's first day.
+            keep_cook = cook <= day.date and (plan_a is plan_b or plan.start <= cook)
+            _put_lunch(plan, day, rid, cook if keep_cook else day.date)
     _salad(data, a)
     _salad(data, b)
     return {pa, pb}
@@ -477,7 +479,7 @@ def _amount(data: Data, was: str, a: dict) -> None:
         raise MenuError(f"{use.id} and {was} are in different units: give qty, per serving")
 
 
-def _regenerate(data: Data, plans, op: Op, paused: set[dt.date]) -> set[Path]:
+def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date) -> set[Path]:
     start = op.args["from"]
     path = plans_dir(data) / f"{start.isoformat()}.yaml"
     seed = plans[path].seed + 1000 if path in plans else None  # past every seed that draw tried
@@ -498,7 +500,9 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date]) -> set[Path]:
     try:
         from .calendar import busy_afternoons
 
-        busy = busy_afternoons(data.household, start, start + dt.timedelta(days=28))
+        busy = busy_afternoons(
+            data.household, start - FIRST_SESSION_LOOKBACK, start + dt.timedelta(days=28)
+        )
     except Exception as e:  # noqa: BLE001  a calendar outage must not stop the new draw
         log.warning("calendar unavailable, planning without it: %s", type(e).__name__)
         busy = {}
@@ -507,7 +511,15 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date]) -> set[Path]:
 
         ratings = DB(data.state / "supermealplanner.db").ratings()
         plans[path] = generate(
-            data, start, 4, busy=busy, previous=previous, seed=seed, ratings=ratings, paused=paused
+            data,
+            start,
+            4,
+            busy=busy,
+            previous=previous,
+            seed=seed,
+            ratings=ratings,
+            paused=paused,
+            today=today,
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None
@@ -664,7 +676,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             elif op.kind in ("use", "restore"):
                 touched |= _use(data, plans, op, today)
             elif op.kind == "regenerate":
-                touched |= _regenerate(data, plans, op, paused)
+                touched |= _regenerate(data, plans, op, paused, today)
             elif op.kind == "shift":
                 touched |= _shift(data, plans, op)
                 # the days the menu left are paused, so nothing new is drawn for them; paused
