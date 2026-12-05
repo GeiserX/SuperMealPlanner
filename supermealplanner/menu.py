@@ -50,6 +50,7 @@ from .planner import (
     Swap,
     _eligible,
     generate,
+    has_main_salad,
     load_plan,
     paused_days,
     plans_dir,
@@ -344,10 +345,7 @@ def _put_lunch(plan: Plan, day: Day, recipe: str, cook: dt.date) -> None:
 
 def _salad(data: Data, day: Day) -> None:
     """Keep the daily salad when a main dish changed: add a side salad if neither main is one."""
-    if not data.household.rules.salad_daily or day.side:
-        return
-    mains = [data.recipes.get(day.lunch), data.recipes.get(day.dinner)]
-    if any(r is not None and r.has("salad") for r in mains):
+    if not data.household.rules.salad_daily or day.side or has_main_salad(data, day):
         return
     sides = sorted(
         r.id
@@ -355,7 +353,7 @@ def _salad(data: Data, day: Day) -> None:
         if r.has("side") and r.has("salad") and _eligible(data, r, "lunch", day.date.month)
     )
     if sides:
-        day.side = sides[day.date.toordinal() % len(sides)]
+        day.side = day.auto_side = sides[day.date.toordinal() % len(sides)]
 
 
 def _set(data: Data, plans, op: Op, today: dt.date) -> set[Path]:
@@ -368,6 +366,8 @@ def _set(data: Data, plans, op: Op, today: dt.date) -> set[Path]:
     day.swaps = [x for x in day.swaps if x.meal != a["meal"]]
     if a["meal"] != "lunch":
         setattr(day, a["meal"], r.id)
+        if a["meal"] == "side":
+            day.auto_side = None
     else:
         # in the batch session that cooked the lunch it replaces, when that is still to come and
         # the dish keeps until the day; otherwise cooked the same morning
@@ -405,6 +405,8 @@ def _swap(data: Data, plans, op: Op) -> set[Path]:
             va, vb = getattr(a, meal), getattr(b, meal)
             setattr(a, meal, vb)
             setattr(b, meal, va)
+            if meal == "side":
+                a.auto_side, b.auto_side = b.auto_side, a.auto_side
             continue
         la, lb = (a.lunch, a.lunch_cook), (b.lunch, b.lunch_cook)
         for plan, day, (rid, cook) in ((plan_a, a, lb), (plan_b, b, la)):
