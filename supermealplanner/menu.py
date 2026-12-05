@@ -589,6 +589,42 @@ def _redraw_minimums(
     return weekly_minimum_breaks(data, Plan(start, 4, 0, days, []))
 
 
+def _redraw_kept_breaks(
+    data: Data, plans: dict[Path, Plan], start: dt.date, today: dt.date
+) -> list[RuleBreak]:
+    """Before any edits, the daily breaks of the meals a redraw from today keeps as they are: the
+    lunches still to come from a pot already cooked, and the meals eaten out. A meal that an
+    earlier change of the same block set gets no such pass."""
+    end = start + dt.timedelta(weeks=4)
+    db = DB(data.state / "supermealplanner.db")
+    eaten = set(_plan_days(plans, start, min(today, end)))
+    ahead = {
+        d.date: d
+        for _, days in _cooked_lunches(data, db, plans, max(start, today), end, today)
+        for d in days
+        if d.date not in eaten
+    }
+    kept_meals = {f"{date} lunch" for date in ahead}
+    for date, (_, day) in _plan_days(plans, max(start, today), end).items():
+        for meal in MEALS:
+            if (r := data.recipes.get(getattr(day, meal))) is not None and r.has("out"):
+                ahead.setdefault(date, day)
+                kept_meals.add(f"{date} {meal}")
+    days = Plan(start, 4, 0, list(ahead.values()), [])
+    breaks = [
+        e
+        for e in rule_breaks(data, days, repeats=False, minimums=False)
+        if e.message.startswith(tuple(kept_meals))
+    ]
+    # With both mains kept, only a side can bring the salad, and a draw adds one whenever a side
+    # salad fits. So a day like that can stay with no salad.
+    return breaks + [
+        RuleBreak(f"{date}: no salad", f"{date}: no salad")
+        for date in ahead
+        if {f"{date} lunch", f"{date} dinner"} <= kept_meals
+    ]
+
+
 def _regenerate(
     data: Data,
     plans,
@@ -596,9 +632,10 @@ def _regenerate(
     paused: set[dt.date],
     today: dt.date,
     known_minimums: list[RuleBreak],
+    kept_breaks: list[RuleBreak],
 ) -> tuple[set[Path], list[RuleBreak]]:
-    """Draw the plan anew from today. Returns the plans it touched and the rule breaks the new
-    draw may keep, for the final check."""
+    """Draw the plan anew from today. kept_breaks: from _redraw_kept_breaks, before any edits.
+    Returns the plans it touched and the kept breaks the new draw has, for the final check."""
     start = op.args["from"]
     end = start + dt.timedelta(weeks=4)
     path = plans_dir(data) / f"{start.isoformat()}.yaml"
@@ -611,31 +648,9 @@ def _regenerate(
         + _cooked_lunches(data, db, plans, max(start, today), end, today)
     )
     eaten = {date: day for date, (_, day) in history.items()}
-    # Only repeats and daily breaks already present in the kept meals are unavoidable: the days
-    # eaten, the lunches still to come from a pot already cooked, and the meals eaten out.
+    # Only repeats and daily breaks already present in the kept meals are unavoidable.
     kept = Plan(start, 4, 0, list(eaten.values()), [s for s, _ in cooked])
-    known_errors = known_minimums + rule_breaks(data, kept, minimums=False)
-    ahead = {d.date: d for _, days in cooked for d in days if d.date not in eaten}
-    kept_meals = {f"{date} lunch" for date in ahead}
-    for date, day in out_days.items():
-        for meal in MEALS:
-            if (r := data.recipes.get(getattr(day, meal))) is not None and r.has("out"):
-                ahead.setdefault(date, day)
-                kept_meals.add(f"{date} {meal}")
-    known_errors += [
-        e
-        for e in rule_breaks(
-            data, Plan(start, 4, 0, list(ahead.values()), []), repeats=False, minimums=False
-        )
-        if e.message.startswith(tuple(kept_meals))
-    ]
-    # With both mains kept, only a side can bring the salad, and a draw adds one whenever a side
-    # salad fits. So a day like that can stay with no salad.
-    known_errors += [
-        RuleBreak(f"{date}: no salad", f"{date}: no salad")
-        for date in ahead
-        if {f"{date} lunch", f"{date} dinner"} <= kept_meals
-    ]
+    known_errors = known_minimums + rule_breaks(data, kept, minimums=False) + kept_breaks
     touched = {path}
     for p, plan in list(plans.items()):
         if plan.start >= start:  # replaced by the new draw
@@ -675,7 +690,8 @@ def _regenerate(
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None
-    return touched, known_errors
+    drawn = {e.message for e in rule_breaks(data, plans[path], repeats=False, minimums=False)}
+    return touched, [e for e in kept_breaks if e.message in drawn]
 
 
 def _shift(data: Data, plans, op: Op) -> set[Path]:
@@ -847,11 +863,9 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             return
         plans = _load(data)
         known = {p: rule_breaks(data, plan, repeats=False) for p, plan in plans.items()}
-        redraw_minimums = {
-            op.args["from"]: _redraw_minimums(data, plans, op.args["from"], today)
-            for op in ops
-            if op.kind == "regenerate"
-        }
+        redraws = [op.args["from"] for op in ops if op.kind == "regenerate"]
+        redraw_minimums = {start: _redraw_minimums(data, plans, start, today) for start in redraws}
+        redraw_kept = {start: _redraw_kept_breaks(data, plans, start, today) for start in redraws}
         daily = [
             error for errors in known.values() for error in errors if isinstance(error.key, str)
         ]
@@ -869,11 +883,17 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             elif op.kind == "regenerate":
                 start = op.args["from"]
                 minimums = redraw_minimums[start]
-                drawn, accepted = _regenerate(
-                    data, plans, op, _unshifted(paused, ops[i + 1 :]), today, minimums
+                drawn, kept = _regenerate(
+                    data,
+                    plans,
+                    op,
+                    _unshifted(paused, ops[i + 1 :]),
+                    today,
+                    minimums,
+                    redraw_kept[start],
                 )
                 touched |= drawn
-                known[plans_dir(data) / f"{start.isoformat()}.yaml"] = accepted + daily
+                known[plans_dir(data) / f"{start.isoformat()}.yaml"] = minimums + kept + daily
             elif op.kind == "shift":
                 touched |= _shift(data, plans, op)
         shifted = any(op.kind == "shift" for op in ops)

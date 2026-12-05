@@ -211,3 +211,73 @@ def test_a_redraw_still_adds_a_salad_when_it_can_change_the_dinner(data_dir):
     menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], D(27))
 
     assert f"{D(27)}: no salad" not in validate(data, load_plan(path), repeats=False)
+
+
+def _write_recipe(data_dir, rid, meals, tags, kind="quick", items=None):
+    spec = recipe(rid, meals, kind, tags=tags, items=items)
+    (data_dir / "recipes" / f"{rid}.yaml").write_text(yaml.safe_dump(spec, allow_unicode=True))
+
+
+def _change(data, today, *ops):
+    menu.apply(data, menu.parse(list(ops), data), today)
+
+
+def _redraw():
+    return {"regenerate": {"from": str(MONDAY)}}
+
+
+@pytest.mark.parametrize("meal", ["out dinner", "cooked lunch"])
+def test_a_meal_set_in_the_same_change_gets_no_pass_from_the_redraw(data_dir, meal):
+    """A meal the redraw must keep may keep its old break. A meal set in the same change may not."""
+    spinach = [{"id": "espinaca", "qty": 50}]
+    _write_recipe(data_dir, "takeaway-with-spinach", ["dinner"], ["out"], "fixed", spinach)
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    if meal == "out dinner":
+        today, slot, rid = D(26), "dinner", "takeaway-with-spinach"
+        update = {"set": {"date": str(D(27)), "meal": slot, "recipe": rid}}
+    else:
+        slot, rid = "lunch", "espinacas-con-garbanzos"
+        today = _cooked(data, load_plan(path), D(27))
+        update = {"set": {"date": str(D(27)), "meal": slot, "recipe": rid, "cook": str(today)}}
+    before = path.read_bytes()
+    refused = f"{D(27)} {slot}: {rid} uses an avoided ingredient"
+    with pytest.raises(menu.MenuError, match=refused):
+        _change(data, today, update)
+
+    with pytest.raises(menu.MenuError, match=refused):
+        _change(data, today, update, _redraw())
+
+    assert path.read_bytes() == before
+
+
+def test_a_swap_after_the_redraw_cannot_take_away_the_salad_it_drew(data_dir):
+    for f in (data_dir / "recipes").glob("*.yaml"):
+        spec = yaml.safe_load(f.read_text())
+        if "dinner" in spec["meals"] and "salad" not in spec["tags"]:
+            spec["tags"].append("salad")
+            f.write_text(yaml.safe_dump(spec, allow_unicode=True))
+    _write_recipe(data_dir, "eat-out", ["lunch", "dinner"], ["out"], "fixed")
+    _write_recipe(data_dir, "out-with-salad", ["dinner"], ["out", "salad"], "fixed")
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    saturday, sunday = D(26), D(27)
+    _change(
+        data,
+        MONDAY,
+        {"set": {"date": str(saturday), "meal": "lunch", "recipe": "eat-out"}},
+        {"set": {"date": str(saturday), "meal": "dinner", "recipe": "eat-out"}},
+        {"set": {"date": str(sunday), "meal": "dinner", "recipe": "out-with-salad"}},
+    )
+    for rid in ("guarnicion-0", "guarnicion-1"):
+        data.recipes[rid].season = [1]  # out of season, so only the draw's fallback picks one
+    before = path.read_bytes()
+    assert load_plan(path).day(saturday).side in {"guarnicion-0", "guarnicion-1"}
+
+    swap = {"swap": {"a": str(saturday), "b": str(sunday), "meal": "side"}}
+    with pytest.raises(menu.MenuError, match=f"{saturday}: no salad"):
+        _change(data, saturday, _redraw(), swap)
+
+    assert path.read_bytes() == before
