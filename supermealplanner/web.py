@@ -331,7 +331,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         t = Translator(state.data.locale)
         shop = (
             shopping_list(state.data, state.db, plans, m, t, view=store, today=state.today())
-            if plans.shops(m)
+            if plans.plan(m) is not None or plans.shops(m)
             else None
         )
         return tpl.TemplateResponse(
