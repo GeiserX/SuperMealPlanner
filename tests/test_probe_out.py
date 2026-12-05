@@ -144,3 +144,21 @@ def test_redraw_keeps_future_out_lunches_and_dinners(data_dir, redraw):
     assert plan.day(lunch_day).dinner != "eat-out"
     assert plan.day(dinner_day).lunch != "eat-out"
     assert not validate(data, plan)
+
+
+def test_the_plan_preview_shows_what_write_would_save(data_dir, capsys):
+    """Without --write, smp plan prints the menu that --write saves: a future meal eaten out stays."""
+    _add_out(data_dir)
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    dinner_day = MONDAY + dt.timedelta(days=10)
+    ops = [{"set": {"date": str(dinner_day), "meal": "dinner", "recipe": "eat-out"}}]
+    menu.apply(data, menu.parse(ops, data), MONDAY)
+    argv = ["--data", str(data_dir), "plan", "--start", str(MONDAY), "--no-calendar"]
+    capsys.readouterr()
+
+    assert cli.main(argv) == 0
+
+    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith(str(dinner_day)))
+    assert "dinner=eat-out" in line
