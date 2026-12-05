@@ -75,11 +75,11 @@ AUDIO_TYPES = {  # what POST /transcribe takes, and the file name the transcribe
 
 
 def _day(raw: str | None, today: dt.date) -> dt.date:
-    if not raw:
+    if raw is None or raw == "":
         return today
     try:
         return dt.date.fromisoformat(raw)
-    except ValueError:
+    except (TypeError, ValueError):  # a JSON body can send a number, not only a bad string
         raise HTTPException(400, "d must be a date as YYYY-MM-DD") from None
 
 
@@ -580,8 +580,9 @@ def router(state) -> APIRouter:
         if not ingredient:
             raise HTTPException(400, "ingredient is required")
         today = state.today()
+        m = _monday(_day(body.get("d"), today))  # a bad date is refused before anything is saved
         state.db.set_have(ingredient, bool(body.get("on", True)), today)
-        return {"ok": True, "have": _week_have(_monday(_day(body.get("d"), today)))}
+        return {"ok": True, "have": _week_have(m)}
 
     def _week_have(m: dt.date) -> list[str]:
         """What a week's list keeps off as at home (shopping_list's `have`), by ingredient id."""
