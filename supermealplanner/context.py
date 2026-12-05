@@ -757,12 +757,13 @@ def unused_now(data: Data, db: DB, monday: dt.date) -> list[str]:
     ]
 
 
-def pantry_now(data: Data, db: DB, today: dt.date) -> list[str]:
+def pantry_now(data: Data, db: DB, today: dt.date, plans: Plans | None = None) -> list[str]:
     """What is at home now (pantry.py), across weeks: each ingredient with its amount, since when
-    and until when it is good, and what «I have it» keeps off the lists without counting it."""
+    and until when it is good, and what «I have it» keeps off the lists without counting it.
+    plans: a reading of the plans already in hand, for what the plan cooked since."""
     from . import pantry
 
-    items = pantry.now(data, db, today)
+    items = pantry.now(data, db, today, pantry.Walk(data, db, plans) if plans else None)
     have = sorted(data.ingredients[i].name for i in pantry.at_home(data, db, today))
     out = [
         (

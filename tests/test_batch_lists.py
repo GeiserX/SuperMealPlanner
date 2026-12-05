@@ -203,3 +203,25 @@ def test_have_without_a_week_answers_the_marks_as_before(data, monkeypatch):
         put = client.post("/api/v1/list/have", headers=h, json={"ingredient": "aceite"})
     assert put.status_code == 200
     assert put.json() == {"ok": True, "have": ["aceite"]}
+
+
+def test_answer_review_reads_one_snapshot_for_problems_and_menu(data, tmp_path, monkeypatch):
+    """The review of an answer shows the menu and the problems of one reading of the plans: a
+    plan saved while it runs does not drop a problem of the menu it shows."""
+    db = DB(tmp_path / "review.db")
+    data.recipes["merienda-a"].ahead = [Ahead(step="Make dough.", session=True)]
+    old = day(D(0))
+    old.snack = "merienda-a"
+    write(data, Plan(D(0), 1, 0, [old], []))
+    assert any("Merienda a" in line for line in verifier.as_is(data, db, D(0), ())["standing"])
+    real = verifier.Plans
+
+    def read_then_save(data):
+        plans = real(data)
+        write(data, Plan(D(0), 1, 0, [day(D(0))], []))  # the snack changes after this reading
+        return plans
+
+    monkeypatch.setattr(verifier, "Plans", read_then_save)
+    after = verifier.as_is(data, db, D(0), ())
+    assert any("snack Merienda a [merienda-a]" in line for line in after["menu"])
+    assert any("Merienda a" in line for line in after["standing"])
