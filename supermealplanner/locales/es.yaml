@@ -476,3 +476,8 @@ change_task_done: "hecho"
 change_task_not_done: "no hecho"
 change_task_unknown: "respuesta retirada"
 change_part_tasks: lo que se ha hecho
+guest_intro: "Escribe la contraseña que te han dado para ver el menú."
+guest_password: Contraseña
+guest_enter: Ver el menú
+guest_wrong: "Esa contraseña no es correcta."
+guest_too_many: "Demasiadas contraseñas incorrectas. Vuelve a intentarlo dentro de 15 minutos."

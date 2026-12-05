@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import __version__, pantry, render
+from . import __version__, access, pantry, render
 from .api import router as api_router
 from .db import DB
 from .i18n import Translator
@@ -109,6 +109,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             "request": request,
             "hh": data.household,
             "who": who,
+            "guest": access.is_guest(request.headers),
             "version": __version__,
             "t": t,
             "lang": data.locale,
@@ -135,6 +136,58 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     # The phone apps: /api/v1, one bearer per paired device (api.py, devices.py). Mounted here so
     # the pages and the API are one program reading one plan — a tick on a phone shows on the laptop.
     app.include_router(api_router(state))
+
+    @app.middleware("http")
+    async def guests(request: Request, call_next):
+        """A request from outside the home (the proxy says so) sees the menu only (access.py)."""
+        if not access.is_guest(request.headers):
+            return await call_next(request)
+        path = request.url.path
+        what = access.verdict(request.method, path, request.cookies)
+        if what == "pass":
+            return await call_next(request)
+        if what == "home":
+            q = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse("/week" + q, status_code=303)
+        if what == "login":
+            return RedirectResponse("/login", status_code=303)
+        return HTMLResponse("", status_code=404)
+
+    tries = access.Tries()  # wrong guest passwords, for the attempt limit
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request, wrong: int = 0):
+        if not access.is_guest(request.headers) or access.signed_in(request.cookies):
+            return RedirectResponse("/week" if access.is_guest(request.headers) else "/", 303)
+        return tpl.TemplateResponse(request, "login.html", ctx(request, wrong=wrong))
+
+    @app.post("/login")
+    async def login_post(request: Request, password: str = Form("")):
+        if not access.is_guest(request.headers):
+            return RedirectResponse("/", status_code=303)
+        who = access.client(request.headers, request.client.host if request.client else "?")
+        if tries.blocked(who):
+            return RedirectResponse("/login?wrong=2", status_code=303)
+        if not access.right_password(password):
+            tries.fail(who)
+            await access.wrong_wait()
+            return RedirectResponse("/login?wrong=1", status_code=303)
+        resp = RedirectResponse("/week", status_code=303)
+        resp.set_cookie(
+            access.COOKIE,
+            access.token(access.password()),
+            max_age=3600 * 24 * access.COOKIE_DAYS,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+        )
+        return resp
+
+    @app.get("/logout")
+    def logout():
+        resp = RedirectResponse("/login", status_code=303)
+        resp.delete_cookie(access.COOKIE)
+        return resp
 
     @app.get("/healthz")
     def healthz():
@@ -361,6 +414,8 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             f = day_factor(state.data.household, p, current_kcal(state.db, p), day, meal)
             plates.append((p, plate(state.data, r, f, p.swaps)))
         total = together(state.data, r, {p.id: pl.factor for p, pl in plates})
+        if access.is_guest(request.headers):  # no one's swaps: they would show what a person avoids
+            total = plate(state.data, r, total.factor)
         return tpl.TemplateResponse(
             request,
             "recipe.html",

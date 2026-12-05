@@ -151,3 +151,13 @@ The same checks run on the plan as it stands. Every 10 minutes, when no answer i
 ## Other chat apps
 
 Telegram is the chat app that ships. The commands, reminders and AI answers do not depend on it: a WhatsApp, Signal or Matrix adapter only has to receive messages and voice notes and send text, and it can be added beside `bot.py` without changing the rest.
+
+## Guests
+
+The household opens the app from home or the tailnet with no login. Someone outside, a friend you give the password to, may look at the menu and nothing else.
+
+The reverse proxy decides who is outside. It adds `X-SMP-Access: guest` to every request from outside the home network and removes that header from every other request. The app trusts that header only. With no proxy in front (the LAN port, tests) the header never comes, so nothing changes for the household.
+
+A guest writes one password (`SMP_GUEST_PASSWORD`; there is no user name) and gets a cookie that lasts 30 days. The cookie carries the time it was issued and an HMAC of that time under the password. The server checks its age, so a kept cookie stops working after 30 days, and a new password signs every guest out. Each wrong password waits one second. After 10 wrong passwords from one address, or 50 from everyone, in 15 minutes, the password page refuses until the oldest try is 15 minutes old. A guest already signed in is not affected. With no password set, no guest gets in.
+
+A guest sees the Week page and the recipes, with the amounts for everyone together as the recipe is written, without anyone's ingredient swaps. A guest never sees the people's portions, calories, calendar events or votes. A guest also never sees the shopping list, the tasks, the cooking page, the log or the weights. Every form post from a guest is refused. The phone API (`/api/...`) is not affected: it keeps its own device tokens.

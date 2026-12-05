@@ -5,6 +5,9 @@
 <header class="bar"><a href="javascript:history.back()">‹</a><h1>{{ r.name }}</h1><span></span></header>
 <p class="sub">{{ t('recipe_minutes', n=r.minutes) }} · {% if r.kind == 'batch' %}{{ t('recipe_batch', n=r.fridge_days) }}{% if r.freezes %}{{ t('recipe_freezes') }}{% endif %}{% else %}{{ t('recipe_' + r.kind) }}{% endif %}
  · {{ t('recipe_reference', kcal=r.nutrition.kcal | int, protein=r.nutrition.protein_g | int) }}</p>
+{% if guest %}
+{{ together(total) }}
+{% else %}
 {{ vote(r.id) }}
 {% if score %}<p class="sub">{{ t('vote_score_up', n=score) if score > 0 else t('vote_score_down', n=-score) }}</p>{% endif %}
 {% if plates | length > 1 %}{{ together(total) }}{% endif %}
@@ -16,8 +19,9 @@
   </div>
 {% endfor %}
 </div>
+{% endif %}
 {% if r.video %}<p><a class="video" href="{{ r.video }}" target="_blank" rel="noopener">▶ {{ t('recipe_video') }}</a></p>{% endif %}
 <section class="steps"><h2>{{ t('recipe_steps') }}</h2><ol>{% for s in r.steps %}<li>{{ s }}</li>{% endfor %}</ol></section>
-<p class="sub">{{ t('vote_note') }}</p>
+{% if not guest %}<p class="sub">{{ t('vote_note') }}</p>{% endif %}
 {% if r.tags %}<p class="sub">{% for tag in r.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</p>{% endif %}
 {% endblock %}
