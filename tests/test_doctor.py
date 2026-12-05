@@ -8,10 +8,10 @@ import time
 
 import yaml
 
-from supermealplanner import context, doctor, llm, menu
+from supermealplanner import context, doctor, llm, menu, tasks
 from supermealplanner.db import DB
 from supermealplanner.model import load
-from supermealplanner.planner import load_plan, plan_for, plans_dir
+from supermealplanner.planner import Day, Dish, Plan, Session, load_plan, plan_for, plans_dir
 
 from .conftest import MONDAY
 from .test_conversations import block as change
@@ -57,6 +57,31 @@ def retire(data_dir, rid, **fields):
     path = data_dir / "recipes" / f"{rid}.yaml"
     raw = yaml.safe_load(path.read_text())
     path.write_text(yaml.safe_dump({**raw, "meals": [], **fields}, allow_unicode=True))
+
+
+def test_one_unconfirmed_soak_covers_both_lunches_in_a_batch(data, tmp_path):
+    db = DB(tmp_path / "test.db")
+    data.ingredients["garbanzo"].soak = True
+    recipe = "legumbre-0"
+    cook, second = D(0), D(1)
+    days = [
+        Day(date=d, breakfast="", lunch=recipe, lunch_cook=cook, dinner="", snack="")
+        for d in (cook, second)
+    ]
+    dish = Dish(recipe=recipe, cook=cook, eat=[cook, second])
+    session = Session(date=cook, morning=True, dishes=[dish])
+    Plan(start=cook, weeks=1, seed=0, days=days, sessions=[session]).save(
+        plans_dir(data) / f"{cook}.yaml"
+    )
+
+    (soak,) = [t for t in tasks.tasks_for(data, db, D(-1), D(-1)) if t.kind == "soak"]
+    assert db.task_states([soak.key]) == {}
+    found = keys(data, db, today=cook)
+    assert f"unconfirmed:{soak.key}" in found
+    assert f"no_soak:{recipe}:{second}" not in found
+
+    db.mark_task(soak.key, tasks.DONE, None)
+    assert not [k for k in keys(data, db, today=cook) if k.startswith(("unconfirmed:", "no_soak:"))]
 
 
 # ---------------------------------------------------------------- recipes nobody can have

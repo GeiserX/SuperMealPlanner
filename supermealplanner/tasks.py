@@ -72,7 +72,7 @@ class Task:
     reminder: int | None = None  # a chat reminder's id
     source: str = "auto"  # auto: the planner's own; chat: a reminder set in the chat
     line: str = field(default="", compare=False)  # how the chat's reminder lists it
-    dishes: tuple = field(default=(), compare=False)  # cook: (recipe, eaten) of each dish
+    dishes: tuple[tuple[str, dt.date], ...] = field(default=(), compare=False)
 
 
 def state(db: DB, key: str) -> str:
@@ -210,15 +210,15 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
             )
         )
     for _, sheet in session_sheets(data, db, plans, tomorrow):  # soaked the evening before
-        eaten = {b.recipe.id: b.containers[0].eat for b in sheet if b.containers}
+        eaten: dict[str, list[dt.date]] = {}
+        for b in sheet:
+            eaten.setdefault(b.recipe.id, []).extend(c.eat for c in b.containers)
         for x in soaks_in(data, sheet):
+            dates = eaten[x.recipe.id]
+            first = min(dates, default=None)
             text = line = ""
             if bot:
-                dish = (
-                    bot.recipe_url(x.recipe.id, eaten[x.recipe.id], x.recipe.name)
-                    if x.recipe.id in eaten
-                    else x.recipe.name
-                )
+                dish = bot.recipe_url(x.recipe.id, first, x.recipe.name) if first else x.recipe.name
                 words = {"name": x.ingredient.name, "amount": x.amount, "dish": dish}
                 text, line = t("task_soak", **words), t("reminder_soak_item", **words)
             out.append(
@@ -229,9 +229,10 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
                     kind="soak",
                     text=text,
                     recipe=x.recipe.id,
-                    eat=eaten.get(x.recipe.id),
+                    eat=first,
                     ingredient=x.ingredient.id,
                     line=line,
+                    dishes=tuple((x.recipe.id, d) for d in sorted(set(dates))),
                 )
             )
     later = plans.plan(tomorrow)
@@ -376,7 +377,7 @@ def tasks_now(data: Data, db: DB, first: dt.date, last: dt.date, said: bool = Tr
             row["for"] = x.eat.isoformat()
         if x.ingredient:
             row["food"] = x.ingredient
-        if x.dishes:
+        if x.kind == "cook" and x.dishes:
             row["cooks"] = [f"{rid} for {e.isoformat()}" for rid, e in x.dishes]
         if x.source == "chat":
             row["reminder"] = x.reminder
