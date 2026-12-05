@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block main %}
+<header class="bar"><span></span><h1>{{ t('app_name') }}</h1><span></span></header>
+<form method="post" action="/login" class="login">
+  <p class="sub">{{ t('guest_intro') }}</p>
+  {% if wrong %}<p class="note">{{ t('guest_wrong') }}</p>{% endif %}
+  <input type="password" name="password" autocomplete="current-password" aria-label="{{ t('guest_password') }}" placeholder="{{ t('guest_password') }}" required autofocus>
+  <button type="submit">{{ t('guest_enter') }}</button>
+</form>
+{% endblock %}

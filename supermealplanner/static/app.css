@@ -72,3 +72,6 @@ section.day.today { border-color: var(--acc); }
 .fold > summary h2::before { content: "▾ "; }
 .fold:not([open]) > summary h2::before { content: "▸ "; }
 details.meal.fold:not([open]) > summary h2 { margin: 0; }
+form.login { display: flex; flex-direction: column; gap: 12px; max-width: 320px; margin: 24px auto; }
+form.login input, form.login button { font: inherit; background: var(--card); color: var(--fg); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--mut); }
+form.login button { background: var(--acc); color: var(--bg); border: 0; cursor: pointer; }
