@@ -174,3 +174,17 @@ def test_guests_at_a_lunch_eaten_out_stay_off_the_check(data, tmp_path):
     data.household.guests = {f"{D(14)}_lunch": 3}
     text, _ = verifier.plan_brief(data, db, D(0))
     assert f"{D(14)} lunch" not in text
+
+
+@pytest.mark.parametrize("bad", ["friday", 20261012], ids=["word", "number"])
+def test_have_rejects_a_bad_date_before_it_saves(opening_session, monkeypatch, bad):
+    """A `d` that is not a date is a client error, and the mark it came with is not saved."""
+    data = opening_session
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setattr(web.App, "today", lambda self: D(0))
+    app = web.create_app(data.root)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        h = auth(pair(client, data.root)["token"])
+        put = client.post("/api/v1/list/have", headers=h, json={"ingredient": "merluza", "d": bad})
+        assert put.status_code == 400
+    assert app.state.smp.db.have() == set()
