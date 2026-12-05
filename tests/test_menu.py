@@ -390,6 +390,29 @@ def test_pages_show_a_paused_day_as_paused(data_dir, monkeypatch):
 # ---------------------------------------------------------------- regenerate and undo
 
 
+@pytest.mark.parametrize("named_days", [3, 4])
+def test_redraw_after_a_dish_asked_for_by_name_three_times(data, named_days):
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    favorite = "merluza-cena-0"
+    menu.apply(
+        data,
+        [
+            menu.Op("set", {"date": D(i), "meal": "dinner", "recipe": favorite})
+            for i in range(named_days)
+        ],
+        MONDAY,
+    )
+    before = load_plan(path)
+    assert any(e.startswith(f"{favorite} cooked") for e in validate(data, before))
+
+    change(data, {"regenerate": {"from": str(MONDAY)}}, today=D(3))
+
+    after = load_plan(path)
+    assert after.days[:3] == before.days[:3]
+    assert validate(data, after) == [f"{favorite} cooked 3 times (limit 2)"]
+
+
 def test_a_new_draw_from_a_monday_keeps_the_days_before_it(data_dir):
     data = planned(data_dir)
     old = plan_for(data, MONDAY, raw=True)

@@ -569,7 +569,22 @@ def _join_lunch_batches(
     return list(joined.values())
 
 
-def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date) -> set[Path]:
+def _redraw_errors(data: Data, plans: dict[Path, Plan], start: dt.date) -> set[str]:
+    """Existing rule breaks in the redraw's four weeks, even across old plan files."""
+    owners = _plan_days(plans, start, start + dt.timedelta(weeks=4))
+    days = [day for _, day in owners.values()]
+    sessions = [s for s, _ in _lunch_batches(plans, owners)]
+    return set(validate(data, Plan(start, 4, 0, days, sessions)))
+
+
+def _regenerate(
+    data: Data,
+    plans,
+    op: Op,
+    paused: set[dt.date],
+    today: dt.date,
+    known: dict[Path, set[str]],
+) -> set[Path]:
     start = op.args["from"]
     end = start + dt.timedelta(weeks=4)
     path = plans_dir(data) / f"{start.isoformat()}.yaml"
@@ -580,6 +595,10 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
         _lunch_batches(plans, history)
         + _cooked_lunches(data, db, plans, max(start, today), end, today)
     )
+    eaten = {date: day for date, (_, day) in history.items()}
+    # Keeping three repeats can improve on the old plan's four and still exceed the limit.
+    kept = Plan(start, 4, 0, list(eaten.values()), [s for s, _ in cooked])
+    known_errors = known[path] | set(validate(data, kept))
     touched = {path}
     for p, plan in list(plans.items()):
         if plan.start >= start:  # replaced by the new draw
@@ -613,7 +632,8 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
             paused=paused,
             today=today,
             cooked=cooked,
-            eaten={date: day for date, (_, day) in history.items()},
+            eaten=eaten,
+            known_errors=known_errors,
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None
@@ -824,6 +844,11 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             for p, plan in plans.items()
         }
         known = {p: set(validate(data, plan, repeats=False)) for p, plan in plans.items()}
+        for op in ops:
+            if op.kind == "regenerate":
+                start = op.args["from"]
+                path = plans_dir(data) / f"{start.isoformat()}.yaml"
+                known.setdefault(path, set()).update(_redraw_errors(data, plans, start))
         was = paused_days(data)
         # every pause of the block first: a new draw in it must see them, wherever they come
         paused = _paused_after(ops, was)
@@ -836,7 +861,9 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             elif op.kind in ("use", "restore"):
                 touched |= _use(data, plans, op, today)
             elif op.kind == "regenerate":
-                touched |= _regenerate(data, plans, op, _unshifted(paused, ops[i + 1 :]), today)
+                touched |= _regenerate(
+                    data, plans, op, _unshifted(paused, ops[i + 1 :]), today, known
+                )
             elif op.kind == "shift":
                 touched |= _shift(data, plans, op)
         shifted = any(op.kind == "shift" for op in ops)
