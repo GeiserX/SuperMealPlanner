@@ -251,11 +251,23 @@ def without(plan: Plan, hidden: set[dt.date]) -> Plan:
 class Plans:
     """The plans on disk, read once, and each day as the household sees it (paused days hidden)."""
 
-    def __init__(self, data: Data):
+    def __init__(self, data: Data, plan: Plan | None = None):
+        """plan: a caller's own copy of one plan (as on disk, paused days hidden, or not saved
+        yet), read as given in place of the plan on disk that starts the same day."""
         self.data = data
         self.paused = paused_days(data)
         self.raw = [load_plan(p) for p in sorted(plans_dir(data).glob("*.yaml"))]
         self._seen: dict[int, Plan] = {}
+        if plan is not None:
+            self.raw = sorted(
+                [p for p in self.raw if p.start != plan.start] + [plan], key=lambda p: p.start
+            )
+            self._seen[next(i for i, p in enumerate(self.raw) if p is plan)] = plan
+
+    @classmethod
+    def of(cls, data: Data, plan: Plan | Plans | None) -> Plans:
+        """A view already in hand as it is, else the plans on disk with `plan` read as given."""
+        return plan if isinstance(plan, Plans) else cls(data, plan)
 
     def _best(self, day: dt.date) -> int | None:
         best = None
@@ -296,7 +308,10 @@ class Plans:
                 if not dishes:
                     continue
                 if s.morning in found:
+                    # each dish's days as its own plan has them, so its swaps stay
                     plan, old = found[s.morning]
+                    eat = {e for x in dishes for e in x.eat}
+                    plan = replace(plan, days=[d for d in view.days if d.date in eat] + plan.days)
                     found[s.morning] = (plan, replace(old, dishes=old.dishes + dishes))
                 else:
                     found[s.morning] = (view, replace(s, dishes=dishes))
@@ -305,6 +320,23 @@ class Plans:
     def day(self, day: dt.date) -> Day | None:
         plan = self.plan(day)
         return plan.day(day) if plan else None
+
+    def cooking(self, days: set[dt.date]) -> Plan:
+        """What some days cook and eat, from every plan, as one plan: every session on them
+        (sessions_on: one before its own plan starts too, each dish only for the days its plan
+        still covers) and each day they cook for or eat on as the newest plan covering it has it,
+        so each dish keeps its own plan's swaps. The shopping list and the pantry read this
+        (portions.servings_on). Its start and weeks only frame those days."""
+        sessions = [s for d in sorted(days) for _, s in self.sessions_on(d)]
+        dates = sorted(set(days) | {e for s in sessions for x in s.dishes for e in x.eat})
+        start = dates[0] if dates else dt.date.min
+        return Plan(
+            start=start,
+            weeks=(dates[-1] - start).days // 7 + 1 if dates else 0,
+            seed=0,
+            days=[d for x in dates if (d := self.day(x))],
+            sessions=sessions,
+        )
 
 
 MEALS = ("breakfast", "lunch", "side", "snack", "dinner")  # in eating order
@@ -447,7 +479,7 @@ def nibbles(data: Data, day: Day, n: int = 3) -> list[Recipe]:
 
 
 def _eligible(data: Data, r: Recipe, meal: str, month: int) -> bool:
-    if meal not in r.meals or not r.in_season(month):
+    if meal not in r.meals or r.has("out") or not r.in_season(month):
         return False
     avoided = data.household.avoided()
     if any(i.id in avoided for i in r.ingredients):
@@ -683,6 +715,7 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
             for r in data.recipes.values()
             if meal in r.meals
             and r.kind == "fixed"
+            and not r.has("out")
             and not (exclude_tag and r.has(exclude_tag))
             and not _avoided_in(data, r)
         ]
@@ -694,7 +727,7 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
     treats = [
         r.id
         for r in data.recipes.values()
-        if "snack" in r.meals and r.has("treat") and not _avoided_in(data, r)
+        if "snack" in r.meals and r.has("treat") and not r.has("out") and not _avoided_in(data, r)
     ]
     sides = [
         r.id
@@ -941,13 +974,15 @@ def validate(data: Data, plan: Plan, repeats: bool = True) -> list[str]:
                 data.recipes[d.lunch].has(tag) + data.recipes[d.dinner].has(tag) for d in week
             )
 
+        out_meals = n("out")
         for tag, minimum, label in (
             ("legume", rules.legumes_min, "legumes"),
             ("fish", rules.fish_min, "fish"),
             ("oily-fish", rules.oily_fish_min, "oily fish"),
         ):
-            if n(tag) < minimum:
-                errs.append(f"week {w + 1}: {label} {n(tag)} < {minimum}")
+            need = max(0, minimum - out_meals)
+            if n(tag) < need:
+                errs.append(f"week {w + 1}: {label} {n(tag)} < {need}")
     if not repeats:
         return errs
     fresh: dict[str, int] = {}

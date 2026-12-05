@@ -18,7 +18,7 @@ from . import doctor, tasks
 from .db import DB
 from .i18n import Translator
 from .model import Data
-from .planner import live_swaps, paused_days, plan_for
+from .planner import Plans, live_swaps, paused_days, plan_for
 from .portions import person_days, shopping_list
 from .targets import current_kcal
 
@@ -636,14 +636,18 @@ def equipment_now(data: Data) -> list[str]:
     ]
 
 
-def menu_now(data: Data, t: Translator, today: dt.date) -> list[str]:
+def menu_now(data: Data, t: Translator, today: dt.date, plans: Plans | None = None) -> list[str]:
     """This week and the next, every meal with the recipe id a menu change names, the paused days,
-    and the recipes a `set` may use."""
-    paused = paused_days(data)
+    and the recipes a `set` may use. Each day as the newest plan covering it has it (Plans.day),
+    as the list and the sessions read it. plans: the view the caller already read."""
+    plans = plans or Plans(data)
+    paused = plans.paused
     monday = today - dt.timedelta(days=today.weekday())
 
     def dish(rid: str | None) -> str:
-        return f"{data.recipes[rid].name if rid in data.recipes else '?'} [{rid}]"
+        r = data.recipes.get(rid or "")
+        tag = " (eaten out or brought by guests)" if r is not None and r.has("out") else ""
+        return f"{r.name if r is not None else '?'} [{rid}]{tag}"
 
     def swapped(d, meal: str) -> str:
         """The meal's ingredient swaps (a `use` change), as the plates and the list follow them."""
@@ -660,14 +664,12 @@ def menu_now(data: Data, t: Translator, today: dt.date) -> list[str]:
         )
         return f" (using {said})"
 
-    out, plan = [], None
+    out = []
     for week, title in ((0, "This week"), (1, "Next week")):
         lines = []
         for i in range(7):
             day = monday + dt.timedelta(days=7 * week + i)
-            if plan is None or not plan.start <= day < plan.end:
-                plan = plan_for(data, day)
-            d = plan.day(day) if plan else None
+            d = plans.day(day)
             head = f"- {t.date(day)} ({day.isoformat()})"
             if day in paused:
                 lines.append(f"{head}: paused, the household eats off the plan")
@@ -683,8 +685,15 @@ def menu_now(data: Data, t: Translator, today: dt.date) -> list[str]:
             out += [f"\n## {title}", *lines]
     out.append("\n## Recipes (id: name; meals; kind)")
     for r in sorted(data.recipes.values(), key=lambda r: r.id):
-        side = ", side salad" if r.has("side") else ""
-        out.append(f"- {r.id}: {r.name}; {', '.join(r.meals)}; {r.kind}{side}")
+        flags = "".join(
+            (
+                ", side salad" if r.has("side") else "",
+                ", out (only when the household asks for it; never suggest it as a dish)"
+                if r.has("out")
+                else "",
+            )
+        )
+        out.append(f"- {r.id}: {r.name}; {', '.join(r.meals)}; {r.kind}{flags}")
     return out
 
 

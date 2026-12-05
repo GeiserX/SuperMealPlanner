@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 
 from .db import DB
 from .model import WEEKDAYS, Data, Ingredient, Recipe
-from .planner import MEALS, Plan, Session, served
+from .planner import MEALS, Plan, Plans, Session, served
 from .targets import current_kcal, day_factor
 
 MEAL_ORDER = MEALS
@@ -304,7 +304,7 @@ class Shopping:
 
 
 def servings_by_eater(
-    data: Data, db: DB, plan: Plan, monday: dt.date
+    data: Data, db: DB, plan: Plan | Plans, monday: dt.date
 ) -> dict[str, dict[str, float]]:
     """Reference servings to buy per recipe and eater (person id, or "guests") for the week
     starting `monday`.
@@ -338,12 +338,33 @@ def recipe_of(data: Data, key: str) -> Recipe | None:
     return getattr(key, "recipe", None) or data.recipes.get(key)
 
 
+def guests_at(data: Data, day, date: dt.date, meal: str, rid: str) -> float:
+    """Guest servings for one planned meal. A recipe tagged `out` adds none; a side salad follows
+    lunch's guests and lunch's `out` check."""
+    at = "lunch" if meal == "side" else meal
+    main = (day.lunch if day else None) if meal == "side" else rid
+    r = data.recipes.get(main or "")
+    if r is not None and r.has("out"):
+        return 0
+    return data.household.guests_at(date, at)
+
+
 def servings_on(
-    data: Data, db: DB, plan: Plan, days: set[dt.date], kcal: dict[str, float] | None = None
+    data: Data,
+    db: DB,
+    plan: Plan | Plans,
+    days: set[dt.date],
+    kcal: dict[str, float] | None = None,
 ) -> dict[str, dict[str, float]]:
     """servings_by_eater for any set of days: the lunch dishes cooked on them, every other meal
     eaten on them. One day's is what is cooked that day, which the pantry takes its food from. A
-    meal with ingredient swaps counts under its own key (Served; recipe_of reads it)."""
+    meal with ingredient swaps counts under its own key (Served; recipe_of reads it).
+
+    Every plan counts (Plans.cooking): a session before its own plan starts is bought in the week
+    it is cooked, and a dish only for the days its plan still covers. A Plan given is read as
+    given in place of the one on disk that starts the same day."""
+    plans = Plans.of(data, plan)
+    plan = plans.cooking(days)
     hh = data.household
     kcal = kcal or {p.id: current_kcal(db, p) for p in hh.people}  # read once, not per meal
     total: dict[str, dict[str, float]] = {}
@@ -364,9 +385,10 @@ def servings_on(
         for x in s.dishes:
             if x.cook in days:
                 for e in x.eat:
-                    k = key(plan.day(e), "lunch", x.recipe)
+                    day = plan.day(e)
+                    k = key(day, "lunch", x.recipe)
                     add(k, factors(data, db, e, kcal, "lunch"))
-                    add(k, {"guests": hh.guests_at(e, "lunch")})
+                    add(k, {"guests": guests_at(data, day, e, "lunch", x.recipe)})
     for d in plan.days:
         if d.date in days:
             for meal in ("breakfast", "dinner", "snack", "side"):
@@ -374,9 +396,7 @@ def servings_on(
                 if rid:
                     k = key(d, meal, rid)
                     add(k, factors(data, db, d.date, kcal, meal))
-                    # the side salad goes with lunch, so lunch's guests eat it too
-                    at = "lunch" if meal == "side" else meal
-                    add(k, {"guests": hh.guests_at(d.date, at)})
+                    add(k, {"guests": guests_at(data, d, d.date, meal, rid)})
     return total
 
 
@@ -387,9 +407,22 @@ def servings_for_week(data: Data, db: DB, plan: Plan, monday: dt.date) -> dict[s
     }
 
 
-def needs(data: Data, db: DB, plan: Plan, monday: dt.date) -> dict[str, float]:
+def needs(data: Data, db: DB, plan: Plan | Plans, monday: dt.date) -> dict[str, float]:
     """Ingredient quantities for the week, in each ingredient's unit, with each person's swaps."""
     return ingredients_of(data, servings_by_eater(data, db, plan, monday))
+
+
+def last_use(data: Data, db: DB, plan: Plan | Plans, monday: dt.date) -> dict[str, dt.date]:
+    """The last day of the week starting `monday` that uses each ingredient the week's list buys:
+    the day a lunch is cooked, the day any other meal is eaten (servings_on, one day at a time)."""
+    plans = Plans.of(data, plan)
+    kcal = {p.id: current_kcal(db, p) for p in data.household.people}
+    out: dict[str, dt.date] = {}
+    for i in range(7):
+        d = monday + dt.timedelta(days=i)
+        for iid in ingredients_of(data, servings_on(data, db, plans, {d}, kcal)):
+            out[iid] = d
+    return out
 
 
 def ingredients_of(data: Data, servings: dict[str, dict[str, float]]) -> dict[str, float]:
@@ -407,7 +440,7 @@ def ingredients_of(data: Data, servings: dict[str, dict[str, float]]) -> dict[st
 def shopping_list(
     data: Data,
     db: DB,
-    plan: Plan,
+    plan: Plan | Plans,
     monday: dt.date,
     t=None,
     view: str | None = None,
@@ -435,17 +468,18 @@ def shopping_list(
     groups: dict[str, dict[str, list[ShopLine]]] = {}
     from .pantry import at_home as holding
 
-    at_home = holding(data, db, today or monday)
+    plans = Plans.of(data, plan)  # one reading of the plans for the list and the pantry
+    at_home = holding(data, db, today or monday, last_use(data, db, plans, monday))
     have: list[Ingredient] = []
     stocked: list[Ingredient] = []
     if today is not None:
-        from .pantry import covered
+        from .pantry import Walk, covered
 
-        in_pantry = covered(data, db, monday, today)
+        in_pantry = covered(data, db, monday, today, Walk(data, db, plans))
     else:
         in_pantry = set()
     for iid, q in sorted(
-        needs(data, db, plan, monday).items(), key=lambda kv: data.ingredients[kv[0]].name
+        needs(data, db, plans, monday).items(), key=lambda kv: data.ingredients[kv[0]].name
     ):
         ing = data.ingredients[iid]
         if iid in at_home:
@@ -569,9 +603,9 @@ def batch_sheet(data: Data, db: DB, plan: Plan, session_date: dt.date) -> list[B
             conts, total, eaters, need = [], 0.0, {}, {}
             for e in x.eat:
                 f = factors(data, db, e, meal="lunch")
-                if guests := data.household.guests_at(e, "lunch"):
-                    f["guests"] = guests
                 day = plan.day(e)
+                if guests := guests_at(data, day, e, "lunch", r.id):
+                    f["guests"] = guests
                 r_e = served(data, day, "lunch") if day and day.lunch == r.id else r
                 for iid, q in amounts(data, r_e, f).items():
                     need[iid] = need.get(iid, 0) + q
@@ -663,7 +697,7 @@ def thaw_for(data: Data, db: DB, plan: Plan, day: dt.date) -> list[Thaw]:
         if r is None:
             continue
         eaters = factors(data, db, day, meal=meal)
-        if guests := data.household.guests_at(day, "lunch" if meal == "side" else meal):
+        if guests := guests_at(data, d, day, meal, r.id):
             eaters["guests"] = guests
         for iid, qty in amounts(data, r, eaters).items():
             ing = data.ingredients[iid]
