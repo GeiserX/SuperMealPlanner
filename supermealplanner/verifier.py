@@ -434,7 +434,7 @@ def week(
     shown = [p for p in found if p.kind not in (*SKIP, "avoided", "unconfirmed")]
     before = before or set()
     return {
-        "menu": doctor_menu(sim, t, today),
+        "menu": doctor_menu(sim, t, today, plans),
         "sessions": sessions_now(sim, plans, monday),
         "reminders": tasks.tasks_now(sim, db, monday, monday + dt.timedelta(days=13))
         + thaw_now(sim, [*served_, *(sim.recipes[x] for x in sorted(edited) if x in sim.recipes)]),
@@ -465,11 +465,12 @@ def recipe_texts(data: Data, ids: set[str]) -> list[str]:
     return texts
 
 
-def doctor_menu(data: Data, t: Translator, today: dt.date) -> list[str]:
-    """This week's and next week's menu with the recipe ids, without the list of every recipe."""
+def doctor_menu(data: Data, t: Translator, today: dt.date, plans: Plans | None = None) -> list[str]:
+    """This week's and next week's menu with the recipe ids, without the list of every recipe,
+    read from the same plans as the sessions beside it."""
     from .context import menu_now
 
-    lines = menu_now(data, t, today)
+    lines = menu_now(data, t, today, plans)
     cut = next((i for i, x in enumerate(lines) if x.startswith("\n## Recipes")), len(lines))
     return lines[:cut]
 
@@ -530,7 +531,7 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
             dishes |= {getattr(day, m) for m in MEALS}
             served_ += [r for m in MEALS if (r := served(data, day, m))]
     after = {
-        "menu": doctor_menu(data, t, today),
+        "menu": doctor_menu(data, t, today, plans),
         "sessions": sessions_now(data, plans, monday),
         # every task of the two weeks with what was said of it: the chat's reminders among them
         "reminders": tasks.tasks_now(data, db, monday, monday + dt.timedelta(days=13))

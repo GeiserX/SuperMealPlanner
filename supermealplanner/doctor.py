@@ -167,7 +167,7 @@ def problems(data: Data, db: DB, today: dt.date, offered: list[dict] | tuple = (
     off = _going_off(data, db, plans, today, end)
     out += off
     named = {p.args["food"] for p in off}
-    left = [x for x in unused_food(data, db, monday) if x not in named]
+    left = [x for x in unused_food(data, db, monday, plans) if x not in named]
     if left:
         out.append(
             Problem(
@@ -795,15 +795,15 @@ def _going_off(data: Data, db: DB, plans: Plans, today: dt.date, end: dt.date) -
     return out
 
 
-def unused_food(data: Data, db: DB, monday: dt.date) -> list[str]:
+def unused_food(data: Data, db: DB, monday: dt.date, plans: Plans | None = None) -> list[str]:
     """Food ticked as bought on last week's or this week's list that no dish uses, from last Monday
-    to the end of next week: a dish was moved or dropped after the shopping. Names, sorted."""
-    from .planner import plan_for
-
+    to the end of next week: a dish was moved or dropped after the shopping. Names, sorted. plans:
+    the view the caller already read."""
+    plans = plans or Plans(data)
     weeks = [monday + dt.timedelta(days=7 * w) for w in (-1, 0, 1)]
     used: set[str] = set()
     for m in weeks:
-        if plan := plan_for(data, m):
-            used |= set(needs(data, db, plan, m))
+        if plans.plan(m):
+            used |= set(needs(data, db, plans, m))
     bought = db.ticked(weeks[0]) | db.ticked(weeks[1])
     return sorted(data.ingredients[i].name for i in bought - used if i in data.ingredients)

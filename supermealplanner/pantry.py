@@ -20,8 +20,9 @@ Everything else follows from the plan and the data, the same way every time:
 
 «I have it» (db.have) is at home in an amount nobody counted, never used up, and off the lists
 while it holds (at_home): for good on an ingredient that keeps, for its `keeps_days` from the day
-it was marked on a fresh one. Fresh food marked once must not stay off every list after it was
-eaten: the list asks for it again, and marking it again keeps it off again.
+it was marked on a fresh one, and off a week's list only if it still holds on the last day that
+week uses it. Fresh food marked once must not stay off every list after it was eaten: the list
+asks for it again, and marking it again keeps it off again.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from zoneinfo import ZoneInfo
 
 from .db import DB, FROZEN_DAYS
 from .model import WEEKDAYS, Data, Ingredient, Recipe
-from .planner import Plans, plan_for
+from .planner import Plans
 from .portions import fmt_qty, ingredients_of, needs, servings_on
 from .targets import current_kcal
 
@@ -77,21 +78,25 @@ class Item:
     frozen_amount: str = ""  # the same, as the page writes it
 
 
-def at_home(data: Data, db: DB, today: dt.date) -> set[str]:
+def at_home(data: Data, db: DB, today: dt.date, last: dict[str, dt.date] | None = None) -> set[str]:
     """What «I have it» keeps off the lists today. An ingredient without `keeps_days` stays until
     someone puts it back; a fresh one, `keeps_days` from the day it was marked. A fresh mark with
-    no day (kept from before the day was stored) no longer holds."""
+    no day (kept from before the day was stored) no longer holds.
+
+    last: the last day a week's list uses each ingredient (portions.last_use). A fresh mark then
+    keeps it off that list only if it still holds on that day: a mark that goes off on Wednesday
+    does not cover Saturday's dish."""
     out = set()
     for iid, day in db.have_marks().items():
         ing = data.ingredients.get(iid)
         if ing is None:
             continue
-        if (
-            ing.keeps_days is None
-            or day
-            and today < dt.date.fromisoformat(day) + dt.timedelta(days=ing.keeps_days)
-        ):
+        if ing.keeps_days is None:
             out.add(iid)
+        elif day:
+            ends = dt.date.fromisoformat(day) + dt.timedelta(days=ing.keeps_days)
+            if today < ends and (last or {}).get(iid, today) < ends:
+                out.add(iid)
     return out
 
 
@@ -148,12 +153,9 @@ class Walk:
 
     def uses(self, d: dt.date) -> dict[str, float]:
         if d not in self._uses:
-            plan = self.plans.plan(d)
-            self._uses[d] = (
-                ingredients_of(self.data, servings_on(self.data, self.db, plan, {d}, self.kcal))
-                if plan
-                else {}
-            )
+            # every plan's sessions that day, one before its own plan starts too
+            servings = servings_on(self.data, self.db, self.plans, {d}, self.kcal)
+            self._uses[d] = ingredients_of(self.data, servings)
         return self._uses[d]
 
     def run(
@@ -262,23 +264,26 @@ def unbought(data: Data, db: DB, plan, day: dt.date) -> list[tuple[Ingredient, R
     """What a dish of `day` needs that its week's list still asks for, unticked, once that week's
     shopping day has passed, and that the pantry does not hold enough of for that day's cooking:
     the shop came and went without it. With the recipe it is for, the first one that day that uses
-    it."""
+    it. A fresh «I have it» mark still good that day covers it: the list asks for it only for a
+    later day of the week, after the mark ends."""
     from .portions import amounts, recipe_of, shopping_list
 
     monday = day - dt.timedelta(days=day.weekday())
     shop_day = monday + dt.timedelta(days=WEEKDAYS.index(data.household.shopping_day))
     if day <= shop_day:
         return []
-    shop = shopping_list(data, db, plan, monday, today=day)
+    plans = Plans.of(data, plan)
+    shop = shopping_list(data, db, plans, monday, today=day)
     asked = {x.ingredient.id for s in shop.stores for x in s.lines} - db.ticked(monday)
-    walk = Walk(data, db)
+    asked -= at_home(data, db, day)
+    walk = Walk(data, db, plans)
     stock, _ = walk.run(day)
     need = walk.uses(day)
     asked = {
         iid for iid in asked if sum(x.qty for x in stock.get(iid, [])) + EPS < need.get(iid, 0)
     }
     out: dict[str, tuple[Ingredient, Recipe]] = {}
-    for rid, row in servings_on(data, db, plan, {day}).items():
+    for rid, row in servings_on(data, db, plans, {day}).items():
         rec = recipe_of(data, rid)
         if rec is None:
             continue
@@ -314,8 +319,8 @@ def bought(data: Data, db: DB, monday: dt.date, iid: str) -> float | None:
     have that ingredient."""
     from .stores import catalogs, pick
 
-    plan = plan_for(data, monday)
-    need = needs(data, db, plan, monday).get(iid) if plan else None
+    plans = Plans(data)
+    need = needs(data, db, plans, monday).get(iid) if plans.plan(monday) else None
     if not need:
         return None
     ing = data.ingredients[iid]
