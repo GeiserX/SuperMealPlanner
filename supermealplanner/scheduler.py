@@ -7,15 +7,19 @@
    Monday after the newest plan (or this Monday), reading busy afternoons from the calendar.
    The bot then tells the chat, with the links to each week's menu, list and batch sheet.
 3. Run the weekly target check for each person. It only changes a target when the rules allow it.
+
+A separate loop checks for browser notifications every 30 seconds.
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import os
 import subprocess
 
+from . import push
 from .calendar import busy_afternoons
 from .changes import GIT_LOCK, git_env
 from .model import DataError
@@ -125,3 +129,15 @@ def tick(state) -> None:
         st = evaluate(state.db, state.data.household, p, today, apply=True)
         if st.changed:
             log.info("%s: calorie target changed (%s)", p.id, st.changed[0])
+
+
+async def push_loop(state, vapid, kitchen_tasks) -> None:
+    """Deliver separately from planning and Telegram, even when a provider is slow."""
+    while True:
+        try:
+            await asyncio.to_thread(
+                push.send_due, state.db, vapid, state.now(), state.data.locale, kitchen_tasks
+            )
+        except Exception as exc:  # noqa: BLE001  retry the scheduler on the next poll
+            log.warning("web push scheduler failed (%s)", type(exc).__name__)
+        await asyncio.sleep(30)

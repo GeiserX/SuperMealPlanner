@@ -154,10 +154,16 @@ Telegram is the chat app that ships. The commands, reminders and AI answers do n
 
 ## Guests
 
-The household opens the app from home or the tailnet with no login. Someone outside, a friend you give the password to, may look at the menu and nothing else.
+The household opens the app from home or the tailnet with no login. A friend outside the network can sign in with the password you give them and read the household plan.
 
-The reverse proxy decides who is outside. It adds `X-SMP-Access: guest` to every request from outside the home network and removes that header from every other request. The app trusts that header only. The proxy must serve the name over HTTPS, because the guest cookie is `Secure`, and it must set `X-Forwarded-For` to the client's address, because the wrong-password limit counts per address (without it, every guest counts as one address). With no proxy in front (the LAN port, tests) the header never comes, so nothing changes for the household.
+The reverse proxy adds `X-SMP-Access: guest` to requests from outside the home network. It removes the header from all other requests. Serve the site over HTTPS so the browser can accept the `Secure` guest cookie. Set `X-Forwarded-For` to the client's address so the app can count wrong passwords per address. Direct LAN requests and tests send no guest header.
 
-A guest writes one password (`SMP_GUEST_PASSWORD`; there is no user name) and gets a cookie that lasts 30 days. The cookie carries the time it was issued and an HMAC of that time under the password. The server checks its age, so a kept cookie stops working after 30 days, and a new password signs every guest out. Each wrong password waits one second. After 10 wrong passwords from one address, or 50 from everyone, in 15 minutes, the password page refuses until the oldest try is 15 minutes old. A guest already signed in is not affected. With no password set, no guest gets in.
+A guest enters `SMP_GUEST_PASSWORD` and gets a cookie that lasts 30 days. The form only asks for a password. The cookie carries the time it was issued and an HMAC of that time under the password. The server checks its age, so a kept cookie stops working after 30 days, and a new password signs every guest out. Each wrong password waits one second. After 10 wrong passwords from one address, or 50 from everyone, in 15 minutes, the password page refuses until the oldest try is 15 minutes old. A guest already signed in is not affected. With no password set, no guest gets in.
 
-A guest sees the Week page and the recipes, with the amounts for everyone together as the recipe is written, without anyone's ingredient swaps. A guest never sees the people's portions, calories, calendar events or votes. A guest also never sees the shopping list, the tasks, the cooking page, the log or the weights. Every form post from a guest is refused. The phone API (`/api/...`) is not affected: it keeps its own device tokens.
+A signed-in guest sees the same plan, recipes, portions, calories, calendar events and votes as the household. They can also open the shopping list, tasks, cook sheets, logs and progress. The person selector changes the view on that browser. Only the household can submit changes on the website, such as shopping ticks, votes and logs. The phone API (`/api/...`) still uses its own pairing codes and bearer tokens for device access and management.
+
+## Notifications
+
+On **Tasks**, turn on **Notify me** and allow browser notifications. Each browser needs its own subscription. On iOS and iPadOS 16.4 or later, add Comidas to the Home Screen and open it there. Browser tabs on those devices cannot subscribe. Tap a notification to open Tasks.
+
+The scheduler checks the same task list as the Tasks page every 30 seconds. It skips tasks more than 15 minutes old and makes one delivery attempt per task and subscription. The app stores the subscriptions, delivery records and VAPID keys in its SQLite database. Subscriptions stay on until you turn off **Notify me** on that browser or the subscription expires. The app also removes subscriptions the push provider reports as expired.

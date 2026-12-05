@@ -7,13 +7,17 @@ license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography==51.0.1",
     "fastapi==0.165.0",
     "httpx==0.29.0",
     "icalendar==7.3.2",
     "jinja2==3.1.6",
+    "py-vapid==1.9.6",
     "python-multipart==0.0.34",
+    "pywebpush==2.5.0",
     "pyyaml==6.0.4",
     "recurring-ical-events==3.8.2",
+    "requests==2.34.2",
     "ruamel-yaml==0.19.1",
     "uvicorn==0.54.0",
 ]

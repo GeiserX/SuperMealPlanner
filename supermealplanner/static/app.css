@@ -30,8 +30,8 @@ table { width: 100%; border-collapse: collapse; }
 .containers td, .containers th { font-size: .85rem; border-bottom: 1px solid var(--line); padding: 4px; text-align:left; }
 .check { list-style: none; padding: 0; margin: 0; }
 .check li { padding: 6px 0; border-bottom: 1px solid var(--line); }
-.check label { display: flex; gap: 8px; align-items: baseline; }
-.check label .name { flex: 1; }
+.check .check-row { display: flex; gap: 8px; align-items: baseline; }
+.check .check-row .name { flex: 1; }
 .check span.qty { color: var(--mut); text-align: right; white-space: nowrap; }
 .check input:checked + * , .check label:has(input:checked) { text-decoration: line-through; color: var(--mut); }
 .tabs { position: fixed; bottom: 0; left: 0; right: 0; display: flex; background: var(--card); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
@@ -75,3 +75,8 @@ details.meal.fold:not([open]) > summary h2 { margin: 0; }
 form.login { display: flex; flex-direction: column; gap: 12px; max-width: 320px; margin: 24px auto; }
 form.login input, form.login button { font: inherit; background: var(--card); color: var(--fg); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--mut); }
 form.login button { background: var(--acc); color: var(--bg); border: 0; cursor: pointer; }
+.check .bought { text-decoration: line-through; color: var(--mut); }
+.log-values { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; }
+.log-values dd { margin: 0; overflow-wrap: anywhere; }
+#task-push { font: inherit; padding: 6px 14px; border: 1px solid var(--acc); border-radius: 18px; background: var(--card); color: var(--acc); cursor: pointer; }
+#task-push[aria-pressed="true"] { background: var(--acc); color: var(--bg); }

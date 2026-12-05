@@ -15,12 +15,9 @@
 <body>
 <main>
 {% block main %}{% endblock %}
+{% if guest and not login_page %}<p class="sub"><a href="/logout">{{ t('guest_logout') }}</a></p>{% endif %}
 </main>
-{% if guest %}
-<nav class="tabs">
-  <a href="/week" class="{{ 'on' if tab == 'week' }}">{{ t('tab_week') }}</a>
-</nav>
-{% else %}
+{% if not login_page %}
 <nav class="tabs">
   <a href="/" class="{{ 'on' if tab == 'today' }}">{{ t('tab_today') }}</a>
   <a href="/week" class="{{ 'on' if tab == 'week' }}">{{ t('tab_week') }}</a>
@@ -29,7 +26,7 @@
   <a href="/batch" class="{{ 'on' if tab == 'batch' }}">{{ t('tab_batch') }}</a>
   <a href="/log" class="{{ 'on' if tab == 'log' }}">{{ t('tab_log') }}</a>
 </nav>
+<script src="/static/pwa.js" defer></script>
 {% endif %}
-<script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');</script>
 </body>
 </html>

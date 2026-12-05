@@ -477,8 +477,16 @@ change_task_done: "done"
 change_task_not_done: "not done"
 change_task_unknown: "answer taken back"
 change_part_tasks: what was done
-guest_intro: "Write the password you were given to see the menu."
+guest_intro: "Enter the password you were given to open the household plan."
 guest_password: Password
-guest_enter: See the menu
+guest_enter: Open the plan
 guest_wrong: "That password is not right."
 guest_too_many: "Too many wrong passwords. Try again in 15 minutes."
+guest_logout: Sign out
+shopping_bought: Bought
+log_choose_person: Choose a person to view their log.
+log_no_entry: No entry for today.
+push_toggle: Notify me
+push_denied: Allow notifications for this site in your browser settings.
+push_error: Could not change notifications. Try again.
+push_ios: On iOS or iPadOS 16.4 or later, add {app} to the Home Screen and open it there to turn on notifications.

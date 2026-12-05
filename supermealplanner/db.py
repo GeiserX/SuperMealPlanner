@@ -73,6 +73,14 @@ CREATE TABLE IF NOT EXISTS pair_code (
   code_hash TEXT PRIMARY KEY, person TEXT, created TEXT NOT NULL, expires REAL NOT NULL,
   used INTEGER DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS push_subscription (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL, auth TEXT NOT NULL, created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_delivery (
+  subscription INTEGER NOT NULL REFERENCES push_subscription(id) ON DELETE CASCADE,
+  task_key TEXT NOT NULL, PRIMARY KEY (subscription, task_key)
+);
 """
 
 HAVE = "shop.have"  # «I have it»: ingredient id -> the day it was marked (pantry.at_home)
@@ -111,6 +119,7 @@ class DB:
     def conn(self):
         c = sqlite3.connect(self.path)
         c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys = ON")
         try:
             yield c
             c.commit()
@@ -696,3 +705,58 @@ class DB:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, json.dumps(value)),
             )
+
+    def init_kv(self, key: str, value):
+        """Set a value once, even when two app workers start together."""
+        with self.conn() as c:
+            c.execute("INSERT OR IGNORE INTO kv(key, value) VALUES (?,?)", (key, json.dumps(value)))
+            return json.loads(c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()[0])
+
+    def add_push_subscription(self, endpoint: str, p256dh: str, auth: str, limit: int) -> bool:
+        with self.conn() as c:
+            c.execute(
+                "INSERT INTO push_subscription(endpoint, p256dh, auth, created) "
+                "SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM push_subscription) < ? "
+                "ON CONFLICT(endpoint) DO NOTHING",
+                (endpoint, p256dh, auth, dt.datetime.now(dt.UTC).timestamp(), limit),
+            )
+            row = c.execute(
+                "SELECT p256dh, auth FROM push_subscription WHERE endpoint=?", (endpoint,)
+            ).fetchone()
+            return row is not None and tuple(row) == (p256dh, auth)
+
+    def remove_push_subscription(self, endpoint: str, p256dh: str, auth: str) -> None:
+        with self.conn() as c:
+            c.execute(
+                "DELETE FROM push_subscription WHERE endpoint=? AND p256dh=? AND auth=?",
+                (endpoint, p256dh, auth),
+            )
+
+    def drop_push_subscription(self, subscription: int) -> None:
+        with self.conn() as c:
+            c.execute("DELETE FROM push_subscription WHERE id=?", (subscription,))
+
+    def has_push_subscriptions(self) -> bool:
+        with self.conn() as c:
+            return c.execute("SELECT 1 FROM push_subscription LIMIT 1").fetchone() is not None
+
+    def pending_push(self, key: str, at: float) -> list[dict]:
+        with self.conn() as c:
+            rows = c.execute(
+                "SELECT id, endpoint, p256dh, auth FROM push_subscription s WHERE created <= ? "
+                "AND NOT EXISTS (SELECT 1 FROM push_delivery d "
+                "WHERE d.subscription=s.id AND d.task_key=?)",
+                (at, key),
+            )
+            return [dict(r) for r in rows]
+
+    def claim_push(self, subscription: int, key: str) -> bool:
+        """Reserve the one attempt at a task for this subscription before contacting the provider."""
+        with self.conn() as c:
+            row = c.execute(
+                "INSERT INTO push_delivery(subscription, task_key) "
+                "SELECT id, ? FROM push_subscription WHERE id=? "
+                "ON CONFLICT(subscription, task_key) DO NOTHING",
+                (key, subscription),
+            )
+            return row.rowcount == 1

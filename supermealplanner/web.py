@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import __version__, access, pantry, render
+from . import __version__, access, pantry, push, render
 from .api import router as api_router
 from .db import DB
 from .i18n import Translator
@@ -46,7 +46,7 @@ from .portions import (
     ticked_last,
     together,
 )
-from .scheduler import tick
+from .scheduler import push_loop, tick
 from .targets import current_kcal, day_factor, evaluate, reason_text, trend
 
 log = logging.getLogger("supermealplanner")
@@ -82,6 +82,13 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         tasks = []
         if os.environ.get("SMP_SCHEDULER", "1") == "1":
             tasks.append(asyncio.create_task(_loop(state)))
+            tasks.append(
+                asyncio.create_task(
+                    push_loop(
+                        state, vapid, lambda first, last: _words(state).kitchen_tasks(first, last)
+                    )
+                )
+            )
         if state.data.settings.bot.enabled and os.environ.get("SMP_BOT", "1") == "1":
             from .bot import Bot
 
@@ -91,6 +98,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         for task in tasks:
             task.cancel()
 
+    vapid = push.load_vapid(state.db)
     app = FastAPI(title="SuperMealPlanner", version=__version__, lifespan=lifespan, docs_url=None)
     app.state.smp = state  # the running App, for tests that drive it from outside
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
@@ -127,6 +135,16 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             **kw,
         }
 
+    def page(path, **options):
+        """Register a web page and its HEAD response, with one OpenAPI operation."""
+
+        def register(handler):
+            app.get(path, **options)(handler)
+            app.head(path, **(options | {"include_in_schema": False}))(handler)
+            return handler
+
+        return register
+
     def parse_day(d: str | None) -> dt.date:
         return dt.date.fromisoformat(d) if d else state.today()
 
@@ -139,27 +157,33 @@ def create_app(root: str | Path | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def guests(request: Request, call_next):
-        """A request from outside the home (the proxy says so) sees the menu only (access.py)."""
+        """Guests authenticate here. The phone API checks its own credentials."""
         if not access.is_guest(request.headers):
             return await call_next(request)
         path = request.url.path
         what = access.verdict(request.method, path, request.cookies)
-        if what == "pass":
-            return await call_next(request)
-        if what == "home":
-            q = f"?{request.url.query}" if request.url.query else ""
-            return RedirectResponse("/week" + q, status_code=303)
         if what == "login":
-            return RedirectResponse("/login", status_code=303)
-        return HTMLResponse("", status_code=404)
+            return RedirectResponse(
+                "/login", status_code=303, headers={"Cache-Control": "no-store"}
+            )
+        if what != "pass":
+            return HTMLResponse("", status_code=404)
+        response = await call_next(request)
+        if not path.startswith(("/api/", "/static/")):
+            # The worker can cache household pages for offline use. Guest pages require a live
+            # password check and must never replace a household response in that cache.
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     tries = access.Tries()  # wrong guest passwords, for the attempt limit
 
-    @app.get("/login", response_class=HTMLResponse)
+    @page("/login", response_class=HTMLResponse)
     def login_page(request: Request, wrong: int = 0):
         if not access.is_guest(request.headers) or access.signed_in(request.cookies):
             return RedirectResponse("/week" if access.is_guest(request.headers) else "/", 303)
-        return tpl.TemplateResponse(request, "login.html", ctx(request, wrong=wrong))
+        return tpl.TemplateResponse(
+            request, "login.html", ctx(request, wrong=wrong, login_page=True)
+        )
 
     @app.post("/login")
     async def login_post(request: Request, password: str = Form("")):
@@ -189,7 +213,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         resp.delete_cookie(access.COOKIE)
         return resp
 
-    @app.get("/healthz")
+    @page("/healthz")
     def healthz():
         return {"ok": True, "version": __version__}
 
@@ -201,9 +225,9 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         return handler
 
     for old, new in LEGACY.items():
-        app.add_api_route(old, _redirect_to(new), methods=["GET"], include_in_schema=False)
+        page(old, include_in_schema=False)(_redirect_to(new))
 
-    @app.get("/", response_class=HTMLResponse)
+    @page("/", response_class=HTMLResponse)
     def today(request: Request, d: str | None = None):
         day = parse_day(d)
         plan = plan_for(state.data, day)
@@ -248,7 +272,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             ),
         )
 
-    @app.get("/week", response_class=HTMLResponse)
+    @page("/week", response_class=HTMLResponse)
     def week(request: Request, d: str | None = None):
         m = monday(parse_day(d))
         days = [m + dt.timedelta(days=i) for i in range(7)]
@@ -274,7 +298,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             ),
         )
 
-    @app.get("/tasks", response_class=HTMLResponse)
+    @page("/tasks", response_class=HTMLResponse)
     def tasks(request: Request, d: str | None = None):
         m = monday(parse_day(d))
         return tpl.TemplateResponse(
@@ -286,12 +310,13 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 monday=m,
                 today=state.today(),
                 rows=week_tasks(state, m),
+                push_key=push.public_key(vapid),
                 prev=m - dt.timedelta(days=7),
                 next=m + dt.timedelta(days=7),
             ),
         )
 
-    @app.get("/list", response_class=HTMLResponse)
+    @page("/list", response_class=HTMLResponse)
     def shopping(request: Request, d: str | None = None, store: str | None = None):
         m = monday(parse_day(d))
         plan = plan_for(state.data, m)
@@ -372,7 +397,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         state.db.rate(recipe, who, v, state.today())
         return RedirectResponse(back if _local(back) else "/", status_code=303)
 
-    @app.get("/batch", response_class=HTMLResponse)
+    @page("/batch", response_class=HTMLResponse)
     def batch(request: Request, d: str | None = None):
         m = monday(parse_day(d))
         plans = Plans(state.data)
@@ -400,7 +425,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             ),
         )
 
-    @app.get("/recipe/{rid}", response_class=HTMLResponse)
+    @page("/recipe/{rid}", response_class=HTMLResponse)
     def recipe(request: Request, rid: str, d: str | None = None):
         if rid not in state.data.recipes:
             raise HTTPException(404)
@@ -414,8 +439,6 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             f = day_factor(state.data.household, p, current_kcal(state.db, p), day, meal)
             plates.append((p, plate(state.data, r, f, p.swaps)))
         total = together(state.data, r, {p.id: pl.factor for p, pl in plates})
-        if access.is_guest(request.headers):  # no one's swaps: they would show what a person avoids
-            total = plate(state.data, r, total.factor)
         return tpl.TemplateResponse(
             request,
             "recipe.html",
@@ -430,7 +453,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             ),
         )
 
-    @app.get("/receta/{rid}")
+    @page("/receta/{rid}")
     def receta(rid: str, d: str | None = None):
         return RedirectResponse(f"/recipe/{rid}" + (f"?d={d}" if d else ""), status_code=301)
 
@@ -441,15 +464,42 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             return True  # not a browser cross-site post (curl, the phone shortcut)
         from urllib.parse import urlsplit
 
-        return urlsplit(origin).netloc == request.headers.get("host")
+        try:
+            return urlsplit(origin).netloc == request.headers.get("host")
+        except ValueError:
+            return False
 
-    @app.get("/who/{pid}")
-    def who(pid: str, back: str = "/log"):
-        resp = RedirectResponse(back if _local(back) else "/", status_code=303)
-        resp.set_cookie("who", pid, max_age=3600 * 24 * 400, samesite="lax")
+    @app.post("/push/subscribe")
+    async def push_subscribe(request: Request):
+        if not same_site(request):
+            raise HTTPException(403, "cross-site subscription")
+        endpoint, p256dh, auth = await push.read_subscription(request)
+        added = await asyncio.to_thread(
+            state.db.add_push_subscription, endpoint, p256dh, auth, push.MAX_SUBSCRIPTIONS
+        )
+        if not added:
+            raise HTTPException(409, "subscription unavailable")
+        return {"ok": True}
+
+    @app.post("/push/unsubscribe")
+    async def push_unsubscribe(request: Request):
+        if not same_site(request):
+            raise HTTPException(403, "cross-site subscription")
+        endpoint, p256dh, auth = await push.read_subscription(request)
+        await asyncio.to_thread(state.db.remove_push_subscription, endpoint, p256dh, auth)
+        return {"ok": True}
+
+    @page("/who/{pid}")
+    def who(request: Request, pid: str, back: str = "/log"):
+        """Select a person on this browser. This does not change household data."""
+        resp = RedirectResponse(
+            back if _local(back) else "/", status_code=303, headers={"Cache-Control": "no-store"}
+        )
+        if request.method == "GET":
+            resp.set_cookie("who", pid, max_age=3600 * 24 * 400, samesite="lax")
         return resp
 
-    @app.get("/log", response_class=HTMLResponse)
+    @page("/log", response_class=HTMLResponse)
     def log_page(request: Request, ok: str | None = None):
         day = state.today()
         who = request.cookies.get("who")
@@ -503,7 +553,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         state.db.set_daily(person, d, **fields)
         return RedirectResponse("/log?ok=1", status_code=303)
 
-    @app.get("/progress", response_class=HTMLResponse)
+    @page("/progress", response_class=HTMLResponse)
     def progress(request: Request):
         today = state.today()
         out = []
@@ -544,7 +594,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             raise HTTPException(400, f"bad request: {type(e).__name__}") from None
         return JSONResponse({"ok": True, "person": person, "day": day.isoformat()})
 
-    @app.get("/manifest.webmanifest")
+    @page("/manifest.webmanifest")
     def manifest():
         t = Translator(state.data.locale)
         return JSONResponse(
@@ -570,7 +620,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             media_type="application/manifest+json",
         )
 
-    @app.get("/sw.js")
+    @page("/sw.js")
     def sw():
         return FileResponse(HERE / "static" / "sw.js", media_type="text/javascript")
 

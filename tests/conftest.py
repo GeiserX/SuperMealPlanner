@@ -236,14 +236,18 @@ def recipes():
     return out
 
 
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
+def write_data(tmp_path: Path) -> Path:
     (tmp_path / "recipes").mkdir()
     (tmp_path / "household.yaml").write_text(yaml.safe_dump(HOUSEHOLD, allow_unicode=True))
     (tmp_path / "ingredients.yaml").write_text(yaml.safe_dump(INGREDIENTS, allow_unicode=True))
     for r in recipes():
         (tmp_path / "recipes" / f"{r['id']}.yaml").write_text(yaml.safe_dump(r, allow_unicode=True))
     return tmp_path
+
+
+@pytest.fixture
+def data_dir(tmp_path: Path) -> Path:
+    return write_data(tmp_path)
 
 
 @pytest.fixture
