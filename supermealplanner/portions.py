@@ -355,10 +355,11 @@ def servings_on(
     for s in plan.sessions:
         for x in s.dishes:
             if x.cook in days:
+                r = data.recipes.get(x.recipe)
                 for e in x.eat:
                     k = key(plan.day(e), "lunch", x.recipe)
                     add(k, factors(data, db, e, kcal, "lunch"))
-                    if e.weekday() == 6:
+                    if e.weekday() == 6 and not (r and r.has("out")):
                         add(k, {"guests": guests})
     for d in plan.days:
         if d.date in days:
@@ -558,7 +559,11 @@ def batch_sheet(data: Data, db: DB, plan: Plan, session_date: dt.date) -> list[B
             conts, total, eaters, need = [], 0.0, {}, {}
             for e in x.eat:
                 f = factors(data, db, e, meal="lunch")
-                if e.weekday() == 6 and data.household.guests.get("sunday_lunch"):
+                if (
+                    e.weekday() == 6
+                    and not r.has("out")
+                    and data.household.guests.get("sunday_lunch")
+                ):
                     f["guests"] = data.household.guests["sunday_lunch"]
                 day = plan.day(e)
                 r_e = served(data, day, "lunch") if day and day.lunch == r.id else r
@@ -652,7 +657,12 @@ def thaw_for(data: Data, db: DB, plan: Plan, day: dt.date) -> list[Thaw]:
         if r is None:
             continue
         eaters = factors(data, db, day, meal=meal)
-        if meal == "lunch" and day.weekday() == 6 and data.household.guests.get("sunday_lunch"):
+        if (
+            meal == "lunch"
+            and day.weekday() == 6
+            and not r.has("out")
+            and data.household.guests.get("sunday_lunch")
+        ):
             eaters["guests"] = data.household.guests["sunday_lunch"]
         for iid, qty in amounts(data, r, eaters).items():
             ing = data.ingredients[iid]

@@ -682,8 +682,13 @@ def menu_now(data: Data, t: Translator, today: dt.date) -> list[str]:
             out += [f"\n## {title}", *lines]
     out.append("\n## Recipes (id: name; meals; kind)")
     for r in sorted(data.recipes.values(), key=lambda r: r.id):
-        side = ", side salad" if r.has("side") else ""
-        out.append(f"- {r.id}: {r.name}; {', '.join(r.meals)}; {r.kind}{side}")
+        flags = "".join(
+            (
+                ", side salad" if r.has("side") else "",
+                ", out (set by hand only)" if r.has("out") else "",
+            )
+        )
+        out.append(f"- {r.id}: {r.name}; {', '.join(r.meals)}; {r.kind}{flags}")
     return out
 
 

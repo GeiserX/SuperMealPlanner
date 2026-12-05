@@ -9,7 +9,7 @@ The planner is plain code: the same data and the same start date always give the
 3. Dinners are quick or need no cooking. They are scored toward the week's missing legumes and fish, toward light dishes after a GLP-1 injection, and toward guest dishes on Sunday.
 4. Breakfasts and snacks rotate through fixed staples. A `treat` snack lands on Saturday. A staple that uses an avoided ingredient is left out of the rotation, and the plan logs a warning naming the staple and the ingredient instead of failing.
 5. A side salad is added whenever neither lunch nor dinner is a salad.
-6. The validator checks every hard rule. A failing draft is redrawn with the next seed, up to 400 times.
+6. The validator checks every hard rule. A failing draft is redrawn with the next seed, up to 400 times. A recipe tagged `out` (a meal eaten out or brought by guests) is never drawn, stays valid when set by hand, and guests at it add no servings.
 
 The app keeps a plan ready on its own: once an hour it checks that a plan covers the next seven days and makes the next four weeks when it does not.
 

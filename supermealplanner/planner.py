@@ -447,7 +447,7 @@ def nibbles(data: Data, day: Day, n: int = 3) -> list[Recipe]:
 
 
 def _eligible(data: Data, r: Recipe, meal: str, month: int) -> bool:
-    if meal not in r.meals or not r.in_season(month):
+    if meal not in r.meals or r.has("out") or not r.in_season(month):
         return False
     avoided = data.household.avoided()
     if any(i.id in avoided for i in r.ingredients):
@@ -682,6 +682,7 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
             for r in data.recipes.values()
             if meal in r.meals
             and r.kind == "fixed"
+            and not r.has("out")
             and not (exclude_tag and r.has(exclude_tag))
             and not _avoided_in(data, r)
         ]
@@ -693,7 +694,7 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
     treats = [
         r.id
         for r in data.recipes.values()
-        if "snack" in r.meals and r.has("treat") and not _avoided_in(data, r)
+        if "snack" in r.meals and r.has("treat") and not r.has("out") and not _avoided_in(data, r)
     ]
     sides = [
         r.id
