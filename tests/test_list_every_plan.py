@@ -149,3 +149,104 @@ def test_a_fresh_mark_holds_only_if_it_still_keeps_on_the_day_it_is_used(data_di
     assert "aceite" in have and "aceite" not in on_list(shop)
     assert ("pollo" in have) is kept
     assert ("pollo" in on_list(shop)) is not kept
+
+
+# ---------------------------------------------------------------- guests, once, from the plan
+# that owns their date
+
+
+def at(d, meal="lunch"):
+    return {f"{d.isoformat()}_{meal}": 3}
+
+
+def three_ways(data, db, cook, iid):
+    """What the cook day's week buys of an ingredient, what the pantry takes out on the cook day
+    and what that day's batch sheets ask for: the three must agree."""
+    monday = cook - dt.timedelta(days=cook.weekday())
+    bought = needs(data, db, plan_for(data, monday), monday).get(iid, 0)
+    used = Walk(data, db).uses(cook).get(iid, 0)
+    sheets = session_sheets(data, db, Plans(data), cook)
+    asked = sum(b.need.get(iid, 0) for _, dishes in sheets for b in dishes)
+    return bought, used, asked
+
+
+def sheet_guests(data, db, cook):
+    return {
+        c.eat: c.servings.get("guests", 0)
+        for _, dishes in session_sheets(data, db, Plans(data), cook)
+        for b in dishes
+        for c in b.containers
+    }
+
+
+def test_guests_at_a_lunch_cooked_before_its_plan_are_bought_in_the_cook_week(data_dir, db):
+    """Three guests at the next plan's Tuesday lunch, cooked on this week's Saturday: this week's
+    list buys their lentils and oil, the pantry takes them out on Saturday, the sheet cooks them,
+    and next week's list does not buy them again."""
+    data = load(data_dir)
+    week = Plan(MONDAY, 1, 0, [day(D(n)) for n in range(7)], [])
+    nxt = Plan(
+        D(7), 1, 0, [day(D(7)), day(D(8), "legumbre-1", D(5))], [cooked(D(5), "legumbre-1", D(8))]
+    )
+    write(data, week, nxt)
+    data = load_with_guests(data_dir, at(D(8)))
+    lentils = 70 * (lunch(data, db, D(8)) + 3)
+    oil = 8 * (lunch(data, db, D(8)) + 3)
+    assert three_ways(data, db, D(5), "lenteja") == pytest.approx((lentils,) * 3)
+    assert three_ways(data, db, D(5), "aceite") == pytest.approx((oil,) * 3)
+    assert sheet_guests(data, db, D(5)) == {D(8): 3}
+    assert "lenteja" not in needs(data, db, plan_for(data, D(7)), D(7))
+
+
+def test_guests_at_a_lunch_two_plans_cover_count_once_from_the_newer_plan(data_dir, db):
+    """The old plan cooked next Monday's lunch on Saturday; a new draw over next Monday cooks it
+    that morning. The three guests are bought once, in next week, as the new plan cooks it."""
+    data = load(data_dir)
+    old = Plan(
+        MONDAY,
+        2,
+        0,
+        [day(D(n)) for n in range(7)] + [day(D(7), "legumbre-1", D(5))],
+        [cooked(D(5), "legumbre-1", D(7))],
+    )
+    new = Plan(
+        D(7), 1, 0, [day(D(7), "legumbre-1")], [cooked(D(7), "legumbre-1", D(7), morning=True)]
+    )
+    write(data, old, new)
+    data = load_with_guests(data_dir, at(D(7)))
+    assert three_ways(data, db, D(5), "lenteja") == (0, 0, 0)
+    lentils = 70 * (lunch(data, db, D(7)) + 3)
+    assert three_ways(data, db, D(7), "lenteja") == pytest.approx((lentils,) * 3)
+    assert sheet_guests(data, db, D(5)) == {}
+    assert sheet_guests(data, db, D(7)) == {D(7): 3}
+
+
+def test_guests_at_a_swapped_lunch_in_a_merged_session_eat_the_swap(data_dir, db):
+    """Saturday cooks Sunday's chickpea stew for this plan and Monday's for the next plan, whose
+    Monday swaps chickpeas for lentils and has three guests: the guests' share is lentils too."""
+    data = load(data_dir)
+    this = Plan(
+        MONDAY,
+        1,
+        0,
+        [day(D(n)) for n in range(6)] + [day(D(6), "legumbre-0", D(5))],
+        [cooked(D(5), "legumbre-0", D(6))],
+    )
+    swap = Swap("lunch", "garbanzo", "lenteja")
+    nxt = Plan(
+        D(7), 1, 0, [day(D(7), "legumbre-0", D(5), [swap])], [cooked(D(5), "legumbre-0", D(7))]
+    )
+    write(data, this, nxt)
+    data = load_with_guests(data_dir, at(D(7)))
+    sun, mon = 70 * lunch(data, db, D(6)), 70 * (lunch(data, db, D(7)) + 3)
+    assert three_ways(data, db, D(5), "garbanzo") == pytest.approx((sun,) * 3)
+    assert three_ways(data, db, D(5), "lenteja") == pytest.approx((mon,) * 3)
+    assert sheet_guests(data, db, D(5)) == {D(6): 0, D(7): 3}
+
+
+def load_with_guests(data_dir, guests_at):
+    path = data_dir / "household.yaml"
+    hh = yaml.safe_load(path.read_text())
+    hh["guests"] = guests_at
+    path.write_text(yaml.safe_dump(hh, allow_unicode=True))
+    return load(data_dir)
