@@ -591,6 +591,10 @@ def _week_of(d: dt.date, start: dt.date) -> int:
     return (d - start).days // 7
 
 
+def _repeat_limit(data: Data, weeks: int) -> int:
+    return data.household.rules.max_repeats_per_4_weeks * max(1, weeks // 4)
+
+
 def generate(
     data: Data,
     start: dt.date,
@@ -697,14 +701,18 @@ def _draft(
     if redraw_from is not None:
         dates = [d for d in dates if d >= redraw_from or d in eaten]
 
-    def meal_recipes(meal: str, kinds: set[str], serving_dates: list[dt.date]) -> list[Recipe]:
+    def meal_recipes(
+        meal: str, kinds: set[str], serving_dates: list[dt.date], cook: dt.date
+    ) -> list[Recipe]:
         months = {d.month for d in serving_dates}
+        gap = (serving_dates[-1] - cook).days
         return [
             r
             for r in data.recipes.values()
             if r.kind in kinds
             and not r.has("side")
             and all(r.in_season(month) for month in months)
+            and (meal != "lunch" or gap <= r.fridge_days or r.freezes)
             and _eligible(data, r, meal, None)
         ]
 
@@ -713,7 +721,8 @@ def _draft(
     for w in range(weeks):
         sessions += _choose_sessions(data, start + dt.timedelta(days=7 * w), busy)
     first = Session(date=start, morning=True)
-    if previous is not None and previous.day(start - dt.timedelta(days=1)) and today is not None:
+    prior_day = start - dt.timedelta(days=1)
+    if previous is not None and previous.start <= prior_day < previous.end and today is not None:
         for offset in range(1, FIRST_SESSION_LOOKBACK.days + 1):
             cook = start - dt.timedelta(days=offset)
             if cook <= today:
@@ -749,12 +758,26 @@ def _draft(
             for d in covered
             if d not in lunch_swaps and d not in eaten and (d, "lunch") not in out_meals
         ]
+        if s.date < start and any(
+            not meal_recipes("lunch", {"batch"}, [d], s.date) for d in covered
+        ):
+            # Test each serving because a pot can split at a month boundary.
+            s = sessions[i] = Session(date=start, morning=True)
         if covered and redraw_from is not None and s.date < redraw_from:
-            # A missed batch can still feed these lunches, but only from today on.
-            s = Session(
-                date=redraw_from, morning=covered[0] == redraw_from, busy=busy.get(redraw_from, [])
+            first_lunch = covered[0]
+            cook_dates = [
+                d
+                for d in dates
+                if redraw_from <= d <= first_lunch
+                and WEEKDAYS[d.weekday()] not in hh.batch.avoid_days
+            ]
+            if not cook_dates:
+                raise PlanError(f"no allowed batch day for lunch on {first_lunch}")
+            cook = next((d for d in cook_dates if d == first_lunch or d not in busy), cook_dates[0])
+            morning = cook == first_lunch
+            s = sessions[i] = Session(
+                date=cook, morning=morning, busy=[] if morning else busy.get(cook, [])
             )
-            sessions[i] = s
         slots.extend(
             _Slot("lunch", covered[j : j + 2], s.date, s) for j in range(0, len(covered), 2)
         )
@@ -787,29 +810,25 @@ def _draft(
             slots.append(_Slot("dinner", [d], d, recipe=day.dinner))
     slots.sort(key=lambda s: (s.dates[0], 0 if s.meal == "lunch" else 1))
 
-    # recent use, including the end of the previous plan
+    # Track recent use and count cooks the same way as _repeat_breaks.
     last_cooked: dict[str, dt.date] = {}
     count: dict[str, int] = {}
+    repeat_limit = _repeat_limit(data, weeks)
     if previous:
         for d in previous.days:
             last_cooked[d.lunch] = max(last_cooked.get(d.lunch, d.date), d.lunch_cook)
             last_cooked[d.dinner] = d.date
     for slot in slots:
         if slot.recipe:
-            count[slot.recipe] = count.get(slot.recipe, 0) + 1
+            if slot.meal == "dinner" or slot.session is not None:
+                count[slot.recipe] = count.get(slot.recipe, 0) + 1
             last_cooked[slot.recipe] = max(last_cooked.get(slot.recipe, slot.cook), slot.cook)
 
     def weekly_need(week: int, tag: str, minimum: int) -> float:
         have = 0
         for s in slots:
-            if (
-                s.recipe
-                and _week_of(s.dates[0], start) == week
-                and (r := data.recipes.get(s.recipe))
-            ):
-                have += (r.has(tag) + r.has("out")) * sum(
-                    1 for x in s.dates if _week_of(x, start) == week
-                )
+            if s.recipe and (r := data.recipes.get(s.recipe)) and (r.has("out") or r.has(tag)):
+                have += sum(1 for x in s.dates if _week_of(x, start) == week)
         remaining = sum(
             1 for s in slots if s.recipe is None and _week_of(s.dates[0], start) == week
         )
@@ -819,13 +838,10 @@ def _draft(
         return 1.0 + missing / max(1, remaining)
 
     def candidates(slot: _Slot, kinds: set[str]) -> tuple[list[Recipe], list[Recipe]]:
-        first, last = slot.dates[0], slot.dates[-1]
-        gap = (last - slot.cook).days
         eligible = [
             r
-            for r in meal_recipes(slot.meal, kinds, slot.dates)
-            if (slot.session is not None or can_prepare(r, first))
-            and (slot.meal != "lunch" or gap <= r.fridge_days or r.freezes)
+            for r in meal_recipes(slot.meal, kinds, slot.dates, slot.cook)
+            if slot.session is not None or can_prepare(r, slot.dates[0])
         ]
         preferred = [
             r
@@ -847,29 +863,36 @@ def _draft(
             need_kind = {"batch", "quick"}
         eligible, preferred = candidates(slot, need_kind)
         if not preferred and len(slot.dates) == 2 and slot.dates[1].month != month:
-            # Give each month its own dish before relaxing the rotation or picking a disliked one.
-            second = slot.dates[1]
-            slot.dates = [d0]
-            pos = bisect_left(slots, second, lo=i + 1, key=lambda s: s.dates[0])
-            slots.insert(pos, _Slot("lunch", [second], slot.cook, slot.session))
-            eligible, preferred = candidates(slot, need_kind)
+            eligible = [r for r in eligible if count.get(r.id, 0) < repeat_limit]
+            if not eligible:
+                # Split only when no single dish fits both months within the repeat limit.
+                second = slot.dates[1]
+                slot.dates = [d0]
+                pos = bisect_left(slots, second, lo=i + 1, key=lambda s: s.dates[0])
+                slots.insert(pos, _Slot("lunch", [second], slot.cook, slot.session))
+                eligible, preferred = candidates(slot, need_kind)
         cands = []
-        for r in preferred:
-            score = rng.random()
-            score += 3 * weekly_need(week, "legume", rules.legumes_min) * r.has("legume")
-            score += 3 * weekly_need(week, "fish", rules.fish_min) * r.has("fish")
-            score += 3 * weekly_need(week, "oily-fish", rules.oily_fish_min) * r.has("oily-fish")
+        if preferred:
+            legume_bonus = 3 * weekly_need(week, "legume", rules.legumes_min)
+            fish_bonus = 3 * weekly_need(week, "fish", rules.fish_min)
+            oily_fish_bonus = 3 * weekly_need(week, "oily-fish", rules.oily_fish_min)
             phase = _glp1_phase(data, d0)
-            if phase == "early":
-                score += 0.8 * r.has("light") - 0.8 * r.has("hearty")
-            elif phase == "late":
-                score += 0.4 * r.has("hearty")
             # a guest dish on Sundays, and wherever the household has guests at this meal
-            if any(x.weekday() == 6 or hh.guests_at(x, slot.meal) for x in slot.dates):
-                score += 0.6 * r.has("guests")
-            score += LIKED * min(ratings.get(r.id, 0), 2)
-            cands.append((score, r.id))
-        if not cands:
+            guests = any(x.weekday() == 6 or hh.guests_at(x, slot.meal) for x in slot.dates)
+            for r in preferred:
+                score = rng.random()
+                score += legume_bonus * r.has("legume")
+                score += fish_bonus * r.has("fish")
+                score += oily_fish_bonus * r.has("oily-fish")
+                if phase == "early":
+                    score += 0.8 * r.has("light") - 0.8 * r.has("hearty")
+                elif phase == "late":
+                    score += 0.4 * r.has("hearty")
+                if guests:
+                    score += 0.6 * r.has("guests")
+                score += LIKED * min(ratings.get(r.id, 0), 2)
+                cands.append((score, r.id))
+        else:
             # relax variety for this slot rather than fail the whole plan; a disliked dish last
             cands = [(rng.random() - (ratings.get(r.id, 0) < 0), r.id) for r in eligible]
         if not cands:
@@ -1081,11 +1104,6 @@ def repair(
         return best
 
     changed, cooked_bad = 0, 0
-    automatic_sides = {
-        d.date
-        for d in plan.days
-        if d.side and d.side == d.auto_side and not has_main_salad(data, d)
-    }
     # an ingredient swap that now brings in an avoided food or breaks a swap rule goes, from today
     # on, so the meal eats its recipe again (whose own check follows); a lunch already cooked keeps
     # what is in its pot, so only a swap of a food served at the meal (frozen) goes there
@@ -1155,7 +1173,7 @@ def repair(
             rid = getattr(d, meal)
             if not rid:
                 continue
-            if meal == "side" and d.date in automatic_sides and has_main_salad(data, d):
+            if meal == "side" and rid == d.auto_side and has_main_salad(data, d):
                 d.side = d.auto_side = None
                 d.swaps = [x for x in d.swaps if x.meal != "side"]
                 changed += 1
@@ -1267,19 +1285,16 @@ def weekly_minimum_breaks(data: Data, plan: Plan) -> list[RuleBreak]:
         if any(d.lunch not in data.recipes or d.dinner not in data.recipes for d in week):
             continue
 
-        def n(tag: str, week: list[Day] = week) -> int:
-            return sum(
-                data.recipes[d.lunch].has(tag) + data.recipes[d.dinner].has(tag) for d in week
-            )
-
-        out_meals = n("out")
+        mains = [data.recipes[rid] for d in week for rid in (d.lunch, d.dinner)]
+        at_home = [r for r in mains if not r.has("out")]
+        out_meals = len(mains) - len(at_home)
         for tag, minimum, label in (
             ("legume", rules.legumes_min, "legumes"),
             ("fish", rules.fish_min, "fish"),
             ("oily-fish", rules.oily_fish_min, "oily fish"),
         ):
             need = max(0, minimum - out_meals)
-            count = n(tag)
+            count = sum(r.has(tag) for r in at_home)
             if count < need:
                 errors.append(
                     RuleBreak(f"week {w + 1}: {label} {count} < {need}", (w, label), need - count)
@@ -1294,7 +1309,7 @@ def _repeat_breaks(data: Data, plan: Plan) -> list[RuleBreak]:
             fresh[x.recipe] = fresh.get(x.recipe, 0) + 1
     for d in plan.days:
         fresh[d.dinner] = fresh.get(d.dinner, 0) + 1
-    limit = data.household.rules.max_repeats_per_4_weeks * max(1, plan.weeks // 4)
+    limit = _repeat_limit(data, plan.weeks)
     errors = []
     for rid, k in fresh.items():
         if (r := data.recipes.get(rid)) is not None and r.has("out"):
