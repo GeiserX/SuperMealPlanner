@@ -645,7 +645,9 @@ def menu_now(data: Data, t: Translator, today: dt.date, plans: Plans | None = No
     monday = today - dt.timedelta(days=today.weekday())
 
     def dish(rid: str | None) -> str:
-        return f"{data.recipes[rid].name if rid in data.recipes else '?'} [{rid}]"
+        r = data.recipes.get(rid or "")
+        tag = " (eaten out or brought by guests)" if r is not None and r.has("out") else ""
+        return f"{r.name if r is not None else '?'} [{rid}]{tag}"
 
     def swapped(d, meal: str) -> str:
         """The meal's ingredient swaps (a `use` change), as the plates and the list follow them."""
@@ -683,8 +685,15 @@ def menu_now(data: Data, t: Translator, today: dt.date, plans: Plans | None = No
             out += [f"\n## {title}", *lines]
     out.append("\n## Recipes (id: name; meals; kind)")
     for r in sorted(data.recipes.values(), key=lambda r: r.id):
-        side = ", side salad" if r.has("side") else ""
-        out.append(f"- {r.id}: {r.name}; {', '.join(r.meals)}; {r.kind}{side}")
+        flags = "".join(
+            (
+                ", side salad" if r.has("side") else "",
+                ", out (only when the household asks for it; never suggest it as a dish)"
+                if r.has("out")
+                else "",
+            )
+        )
+        out.append(f"- {r.id}: {r.name}; {', '.join(r.meals)}; {r.kind}{flags}")
     return out
 
 

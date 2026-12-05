@@ -330,6 +330,17 @@ def recipe_of(data: Data, key: str) -> Recipe | None:
     return getattr(key, "recipe", None) or data.recipes.get(key)
 
 
+def guests_at(data: Data, day, date: dt.date, meal: str, rid: str) -> float:
+    """Guest servings for one planned meal. A recipe tagged `out` adds none; a side salad follows
+    lunch's guests and lunch's `out` check."""
+    at = "lunch" if meal == "side" else meal
+    main = (day.lunch if day else None) if meal == "side" else rid
+    r = data.recipes.get(main or "")
+    if r is not None and r.has("out"):
+        return 0
+    return data.household.guests_at(date, at)
+
+
 def servings_on(
     data: Data,
     db: DB,
@@ -366,9 +377,10 @@ def servings_on(
         for x in s.dishes:
             if x.cook in days:
                 for e in x.eat:
-                    k = key(plan.day(e), "lunch", x.recipe)
+                    day = plan.day(e)
+                    k = key(day, "lunch", x.recipe)
                     add(k, factors(data, db, e, kcal, "lunch"))
-                    add(k, {"guests": hh.guests_at(e, "lunch")})
+                    add(k, {"guests": guests_at(data, day, e, "lunch", x.recipe)})
     for d in plan.days:
         if d.date in days:
             for meal in ("breakfast", "dinner", "snack", "side"):
@@ -376,9 +388,7 @@ def servings_on(
                 if rid:
                     k = key(d, meal, rid)
                     add(k, factors(data, db, d.date, kcal, meal))
-                    # the side salad goes with lunch, so lunch's guests eat it too
-                    at = "lunch" if meal == "side" else meal
-                    add(k, {"guests": hh.guests_at(d.date, at)})
+                    add(k, {"guests": guests_at(data, d, d.date, meal, rid)})
     return total
 
 
@@ -585,9 +595,9 @@ def batch_sheet(data: Data, db: DB, plan: Plan, session_date: dt.date) -> list[B
             conts, total, eaters, need = [], 0.0, {}, {}
             for e in x.eat:
                 f = factors(data, db, e, meal="lunch")
-                if guests := data.household.guests_at(e, "lunch"):
-                    f["guests"] = guests
                 day = plan.day(e)
+                if guests := guests_at(data, day, e, "lunch", r.id):
+                    f["guests"] = guests
                 r_e = served(data, day, "lunch") if day and day.lunch == r.id else r
                 for iid, q in amounts(data, r_e, f).items():
                     need[iid] = need.get(iid, 0) + q
@@ -679,7 +689,7 @@ def thaw_for(data: Data, db: DB, plan: Plan, day: dt.date) -> list[Thaw]:
         if r is None:
             continue
         eaters = factors(data, db, day, meal=meal)
-        if guests := data.household.guests_at(day, "lunch" if meal == "side" else meal):
+        if guests := guests_at(data, d, day, meal, r.id):
             eaters["guests"] = guests
         for iid, qty in amounts(data, r, eaters).items():
             ing = data.ingredients[iid]
