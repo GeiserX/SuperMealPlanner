@@ -49,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "plan":
         from .calendar import busy_afternoons
+        from .menu import _cooked_lunches, _load
         from .planner import FIRST_SESSION_LOOKBACK, generate, plan_for, plans_dir
 
         start = dt.date.fromisoformat(a.start)
@@ -60,7 +61,12 @@ def main(argv: list[str] | None = None) -> int:
             else busy_afternoons(data.household, start - FIRST_SESSION_LOOKBACK, end)
         )
         prev = plan_for(data, start - dt.timedelta(days=1))
-        plan = generate(data, start, a.weeks, busy=busy, previous=prev, today=today)
+        path = plans_dir(data) / f"{start.isoformat()}.yaml"
+        cooked = None
+        if a.write and path.is_file():
+            db = DB(data.state / "supermealplanner.db")
+            cooked = _cooked_lunches(data, db, _load(data), start, end, today)
+        plan = generate(data, start, a.weeks, busy=busy, previous=prev, today=today, cooked=cooked)
         for s in plan.sessions:
             kind = "morning" if s.morning else "afternoon"
             dishes = ", ".join(f"{x.recipe} x{len(x.eat)}" for x in s.dishes)
@@ -72,7 +78,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"{'  +' + d.side if d.side else ''}"
             )
         if a.write:
-            path = plans_dir(data) / f"{start.isoformat()}.yaml"
             plan.save(path)
             print(f"saved {path}")
         return 0

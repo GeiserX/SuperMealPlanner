@@ -803,13 +803,14 @@ def _draft(
         return recipes
 
     def pick_rotation(recipes: list[Recipe], meal: str, day: dt.date, index: int) -> str:
-        ready = [r for r in recipes if can_prepare(r, day)]
-        if not ready:
+        # Keep the usual rotation when prep is missing for every recipe, so the check can flag it.
+        available = [r for r in recipes if can_prepare(r, day)] or recipes
+        if not available:
             return ""
-        seasonal = [r for r in ready if r.in_season(day.month)]
+        seasonal = [r for r in available if r.in_season(day.month)]
         if not seasonal:
             season_fallbacks.add((meal, day.month))
-        pool = seasonal or ready
+        pool = seasonal or available
         return pool[index % len(pool)].id
 
     breakfasts = rotation("breakfast")
@@ -835,7 +836,11 @@ def _draft(
     dinner_of = {s.dates[0]: s for s in slots if s.meal == "dinner"}
     for i, d in enumerate(dates):
         ls, ds = lunch_of[d], dinner_of[d]
-        treat = pick_rotation(treats, "treat", d, i // 7) if d.weekday() == 5 else ""
+        treat = ""
+        if d.weekday() == 5 and (
+            any(can_prepare(r, d) for r in treats) or not any(can_prepare(r, d) for r in snacks)
+        ):
+            treat = pick_rotation(treats, "treat", d, i // 7)
         day = Day(
             date=d,
             breakfast=pick_rotation(breakfasts, "breakfast", d, i),

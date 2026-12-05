@@ -35,6 +35,8 @@ import shutil
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from . import tasks
+from .db import DB
 from .model import Data
 from .planner import (
     FIRST_SESSION_LOOKBACK,
@@ -54,6 +56,7 @@ from .planner import (
     repair,
     save_paused,
     validate,
+    without,
 )
 
 log = logging.getLogger("supermealplanner")
@@ -481,9 +484,12 @@ def _amount(data: Data, was: str, a: dict) -> None:
 
 
 def _cooked_lunches(
-    plans: dict[Path, Plan], start: dt.date, end: dt.date, today: dt.date
+    data: Data, db: DB, plans: dict[Path, Plan], start: dt.date, end: dt.date, today: dt.date
 ) -> list[tuple[Session, list[Day]]]:
     """The sessions already cooked for days a new draw will replace, with their lunch days."""
+    # The task key uses the cook date the household saw, which a saved pause can move.
+    paused = paused_days(data)
+    plans = {path: without(plan, paused) for path, plan in plans.items()}
     owners = {
         d.date: (path, d)
         for path, plan in sorted(plans.items())
@@ -495,6 +501,11 @@ def _cooked_lunches(
         days = {date: day for date, (owner, day) in owners.items() if owner == path}
         for session in plan.sessions:
             if session.date >= start or session.date > today:
+                continue
+            answer = tasks.state(db, tasks.session_key(session.date, session.morning))
+            if answer != tasks.DONE and not (
+                answer == tasks.UNKNOWN and tasks.untracked(db, session.date)
+            ):
                 continue
             dishes = []
             for dish in session.dishes:
@@ -521,7 +532,8 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
     end = start + dt.timedelta(weeks=4)
     path = plans_dir(data) / f"{start.isoformat()}.yaml"
     seed = plans[path].seed + 1000 if path in plans else None  # past every seed that draw tried
-    cooked = _cooked_lunches(plans, start, end, today)
+    db = DB(data.state / "supermealplanner.db")
+    cooked = _cooked_lunches(data, db, plans, start, end, today)
     touched = {path}
     for p, plan in list(plans.items()):
         if plan.start >= start:  # replaced by the new draw
@@ -544,9 +556,6 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
         log.warning("calendar unavailable, planning without it: %s", type(e).__name__)
         busy = {}
     try:
-        from .db import DB
-
-        ratings = DB(data.state / "supermealplanner.db").ratings()
         plans[path] = generate(
             data,
             start,
@@ -554,7 +563,7 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
             busy=busy,
             previous=previous,
             seed=seed,
-            ratings=ratings,
+            ratings=db.ratings(),
             paused=paused,
             today=today,
             cooked=cooked,

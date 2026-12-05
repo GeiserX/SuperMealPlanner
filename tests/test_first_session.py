@@ -3,10 +3,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from supermealplanner import calendar, doctor, menu, scheduler, tasks
+from supermealplanner import calendar, cli, doctor, menu, scheduler, tasks
 from supermealplanner.db import DB
 from supermealplanner.model import Ahead, RecipeItem
-from supermealplanner.planner import Plans, Swap, generate, plan_for, plans_dir, validate, without
+from supermealplanner.planner import (
+    Plans,
+    Swap,
+    generate,
+    plan_for,
+    plans_dir,
+    save_paused,
+    validate,
+    without,
+)
 from supermealplanner.portions import batch_sheet, session_sheets
 
 from .conftest import MONDAY
@@ -200,6 +209,77 @@ def test_a_redraw_keeps_the_opening_lunches_already_cooked(data, previous, today
     assert not any(s.morning and s.date == START for s in new.sessions)
     assert validate(data, new) == []
     assert [p for p in doctor.problems(data, db, SUNDAY) if p.kind != "avoided"] == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "buttons_since", "keeps_lunches"),
+    [
+        (tasks.NOT_DONE, SATURDAY, False),
+        (None, SATURDAY, False),
+        (None, SUNDAY, True),
+        (tasks.NOT_DONE, SUNDAY, False),
+    ],
+)
+def test_redraw_uses_the_cooks_task_answer(data, previous, answer, buttons_since, keeps_lunches):
+    plan = _draw(data, previous)
+    db = DB(data.state / "supermealplanner.db")
+    db.set_kv(tasks.SINCE, buttons_since.isoformat())
+    if answer is not None:
+        db.mark_task(tasks.session_key(SATURDAY, False), answer, None)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": START})], SUNDAY)
+
+    new = plan_for(data, START, raw=True)
+    if keeps_lunches:
+        assert new.sessions[0] == plan.sessions[0]
+        assert all(day.lunch_cook == SATURDAY for day in new.days[:3])
+    else:
+        assert (new.sessions[0].date, new.sessions[0].morning) == (START, True)
+        assert all(day.lunch_cook == START for day in new.days[:3])
+
+
+def test_redraw_uses_the_task_for_a_session_moved_by_a_pause(data, previous):
+    plan = _draw(data, previous)
+    save_paused(data, {SATURDAY})
+    db = DB(data.state / "supermealplanner.db")
+    db.set_kv(tasks.SINCE, MONDAY.isoformat())
+    db.mark_task(tasks.session_key(SATURDAY, False), tasks.NOT_DONE, None)
+    db.mark_task(tasks.session_key(SUNDAY, False), tasks.DONE, None)
+
+    menu.apply(data, [menu.Op("regenerate", {"from": START})], SUNDAY)
+
+    saved = plan_for(data, START, raw=True)
+    assert (saved.sessions[0].date, saved.sessions[0].morning) == (SUNDAY, False)
+    assert [d.lunch for d in saved.days[:3]] == [d.lunch for d in plan.days[:3]]
+    assert all(d.lunch_cook == SUNDAY for d in saved.days[:3])
+
+
+def test_cli_write_keeps_the_confirmed_opening_session(data, previous, monkeypatch):
+    plan = _draw(data, previous)
+    db = DB(data.state / "supermealplanner.db")
+    db.set_kv(tasks.SINCE, MONDAY.isoformat())
+    db.mark_task(tasks.session_key(SATURDAY, False), tasks.DONE, None)
+
+    class FixedTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.combine(SUNDAY, dt.time(10), tz)
+
+    monkeypatch.setattr(
+        cli, "dt", SimpleNamespace(date=dt.date, datetime=FixedTime, timedelta=dt.timedelta)
+    )
+    assert (
+        cli.main(
+            ["--data", str(data.root), "plan", "--start", str(START), "--no-calendar", "--write"]
+        )
+        == 0
+    )
+
+    saved = plan_for(data, START, raw=True)
+    assert saved.sessions[0] == plan.sessions[0]
+    assert [(d.lunch, d.lunch_cook) for d in saved.days[:3]] == [
+        (d.lunch, d.lunch_cook) for d in plan.days[:3]
+    ]
 
 
 def test_the_merged_sheet_uses_swaps_from_the_plan_that_owns_the_lunch(data, previous):
