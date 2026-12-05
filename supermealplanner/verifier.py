@@ -75,7 +75,7 @@ from .db import DB
 from .i18n import Translator
 from .model import WEEKDAYS, Data, DataError, load
 from .planner import MEALS, Plans, served
-from .portions import MORNING, session_at
+from .portions import MORNING, guests_at, session_at
 
 log = logging.getLogger(__name__)
 
@@ -433,7 +433,7 @@ def week(
     # week: every change answer that day asking about it too is noise (as in plan_brief)
     shown = [p for p in found if p.kind not in (*SKIP, "avoided", "unconfirmed")]
     before = before or set()
-    return {
+    after = {
         "menu": doctor_menu(sim, t, today, plans),
         "sessions": sessions_now(sim, plans, monday),
         "reminders": tasks.tasks_now(sim, db, monday, monday + dt.timedelta(days=13))
@@ -443,6 +443,9 @@ def week(
         "new": [p.text for p in shown if p.key not in before],
         "recipes": recipe_texts(sim, dishes),
     }
+    if guests := guests_now(sim, plans, monday):  # as the plan check sees them
+        after["guests"] = guests
+    return after
 
 
 def recipe_texts(data: Data, ids: set[str]) -> list[str]:
@@ -547,14 +550,15 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
 
 def guests_now(data: Data, plans: Plans, monday: dt.date) -> list[str]:
     """The guest servings at each meal of the two weeks (household.guests): the menu does not say
-    them, and a plan judged without them misses a pot too small or a dish wrong for guests."""
+    them, and a plan judged without them misses a pot too small or a dish wrong for guests. A meal
+    eaten out (tag `out`) has none, as on the list (portions.guests_at)."""
     out = []
     for i in range(14):
         d = monday + dt.timedelta(days=i)
-        if plans.day(d) is None:  # paused, or no plan: nobody cooks
+        if (day := plans.day(d)) is None:  # paused, or no plan: nobody cooks
             continue
         for meal in ("breakfast", "lunch", "snack", "dinner"):
-            if n := data.household.guests_at(d, meal):
+            if n := guests_at(data, day, d, meal, getattr(day, meal)):
                 out.append(f"{d.isoformat()} {meal}: {n} guest servings")
     return out
 

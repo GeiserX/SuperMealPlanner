@@ -357,3 +357,36 @@ def test_the_plan_check_sees_the_guests(data_dir, week):
     assert f"{SATURDAY} dinner: 2" in text
     _guests(data_dir, {"sunday_lunch": 0})  # no guests: the brief is as it was
     assert verifier.plan_brief(load(data_dir), db, MONDAY)[1] == key
+
+
+def test_the_check_after_an_answer_sees_the_guests(data_dir, week):
+    """A change to one meal is judged with the week's guests, as the plan check judges it."""
+    from supermealplanner import verifier
+    from supermealplanner.planner import plans_dir
+
+    plan, before, db = week
+    plan.save(plans_dir(before) / f"{MONDAY}.yaml")
+    _guests(data_dir, {f"{SATURDAY}_dinner": 4})
+    data = load(data_dir)
+    after = verifier.week(data, data, db, MONDAY, None, (), [], set())
+    assert [g.split(":")[0] for g in after["guests"]] == [f"{SATURDAY} dinner"]
+    assert f"{SATURDAY} dinner: 4" in verifier.brief(data, MONDAY, "-", [], after, None)
+
+
+def test_the_checks_leave_out_guests_at_a_meal_eaten_out(data_dir, week):
+    """Guests at a meal eaten out (tag `out`) eat no food from home: no check asks for it."""
+    from supermealplanner import verifier
+    from supermealplanner.planner import plans_dir
+
+    plan, before, db = week
+    rid = plan.day(SATURDAY).dinner
+    path = data_dir / "recipes" / f"{rid}.yaml"
+    raw = yaml.safe_load(path.read_text())
+    raw["tags"] = [*raw.get("tags", []), "out"]
+    path.write_text(yaml.safe_dump(raw, allow_unicode=True))
+    plan.save(plans_dir(before) / f"{MONDAY}.yaml")
+    _guests(data_dir, {f"{SATURDAY}_dinner": 4, f"{SATURDAY}_lunch": 2})
+    data = load(data_dir)
+    assert f"{SATURDAY} dinner" not in verifier.plan_brief(data, db, MONDAY)[0]
+    after = verifier.week(data, data, db, MONDAY, None, (), [], set())
+    assert [g.split(":")[0] for g in after["guests"]] == [f"{SATURDAY} lunch"]
