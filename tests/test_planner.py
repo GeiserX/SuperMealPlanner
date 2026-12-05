@@ -2,7 +2,7 @@ import datetime as dt
 
 import pytest
 
-from supermealplanner.model import DataError, load
+from supermealplanner.model import Ahead, DataError, load
 from supermealplanner.planner import Plan, generate, validate
 
 from .conftest import MONDAY
@@ -81,6 +81,66 @@ def test_only_fixed_snack_with_avoided_ingredient_still_plans(data_dir, caplog):
     assert "merienda-a" not in {d.snack for d in plan.days}
     assert {d.snack for d in plan.days if d.date.weekday() == 5} == {"treat"}
     assert "fixed snack merienda-a uses avoided espinaca" in caplog.text
+
+
+def test_fixed_meals_and_sides_follow_the_serving_month(data, caplog):
+    data.recipes["merienda-b"] = data.recipes["merienda-a"].model_copy(update={"id": "merienda-b"})
+    data.recipes["treat-b"] = data.recipes["treat"].model_copy(update={"id": "treat-b"})
+    recipes_by_month = {
+        10: ("desayuno-a", "merienda-a", "treat", "guarnicion-0"),
+        11: ("desayuno-b", "merienda-b", "treat-b", "guarnicion-1"),
+    }
+    for month, recipes in recipes_by_month.items():
+        for rid in recipes:
+            data.recipes[rid].season = [month]
+
+    plan = generate(data, MONDAY, 4)
+    for day in plan.days:
+        breakfast, snack, treat, side = recipes_by_month[day.date.month]
+        assert day.breakfast == breakfast, day.date
+        assert day.snack == (treat if day.date.weekday() == 5 else snack), day.date
+        if day.side:
+            assert day.side == side, day.date
+    assert {d.side for d in plan.days if d.side} == {"guarnicion-0", "guarnicion-1"}
+    assert plan == generate(data, MONDAY, 4)
+    assert not caplog.records
+
+    for rid in recipes_by_month[11]:
+        data.recipes[rid].season = [10]
+
+    plan = generate(data, MONDAY, 4)
+    november = [d for d in plan.days if d.date.month == 11]
+    assert all(d.breakfast and d.snack for d in november)
+    assert any(d.side for d in november)
+    for meal in ("breakfast", "snack", "treat", "side salad"):
+        assert f"no eligible {meal} recipes in season for month 11" in caplog.text
+
+
+def test_session_prep_uses_only_recent_sessions_before_the_meal(data):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = 14
+    previous = generate(data, MONDAY, 1)
+
+    fallback = "ensalada-0"
+    for r in data.recipes.values():
+        if "dinner" in r.meals and r.id != fallback:
+            r.ahead = [Ahead(step="Roast a pepper.", session=True)]
+
+    start = previous.end
+    ratings = {fallback: -1}  # only relax ratings when the other dinners cannot be drawn
+    first_plan = generate(data, start, 2, ratings=ratings)
+    assert first_plan.day(start).dinner == fallback
+
+    plan = generate(data, start, 2, previous=previous, ratings=ratings)
+    assert plan.day(start).dinner != fallback  # the previous Saturday counts
+    wednesday = start + dt.timedelta(days=9)
+    assert plan.day(wednesday).dinner == fallback  # the same day is too late, Saturday too old
+    session_dates = {s.date for s in previous.sessions + plan.sessions}
+    for day in plan.days:
+        if day.dinner != fallback:
+            assert any(1 <= (day.date - s).days <= 3 for s in session_dates), day.date
 
 
 def test_weekly_minimums(data):

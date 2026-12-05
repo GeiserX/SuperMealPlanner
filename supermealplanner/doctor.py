@@ -71,11 +71,13 @@ from . import tasks
 from .db import DB
 from .model import WEEKDAYS, Data
 from .planner import (
+    AHEAD_KEEPS_DAYS,
     MEAL_HOURS,
     MEALS,
     Day,
     Plans,
     _choose_sessions,
+    ahead_session_dates,
     served,
 )
 from .portions import needs
@@ -97,9 +99,6 @@ KINDS = (
     "stale_reminder",
     "going_off",
     "unused",
-)
-AHEAD_KEEPS_DAYS = (
-    3  # what a session cooks for a later dish (pulses, a roast pepper) keeps this long
 )
 REMINDER_LEAD_DAYS = 3  # a reminder further ahead than this of its step is not about that dish
 SOAK_MAX_H = 24  # a dried pulse soaks at most this long before it is cooked, out of the fridge
@@ -386,12 +385,7 @@ def _linked(data: Data, db: DB, offered) -> dict[tuple[str, str], list[float]]:
 
 def _sessions_before(plans: Plans, d: dt.date) -> list[dt.date]:
     """The batch sessions in the AHEAD_KEEPS_DAYS before d, soonest first."""
-    out = []
-    for i in range(AHEAD_KEEPS_DAYS, 0, -1):
-        x = d - dt.timedelta(days=i)
-        if x not in plans.paused and plans.sessions_on(x):
-            out.append(x)
-    return out
+    return [x for x in ahead_session_dates(d) if x not in plans.paused and plans.sessions_on(x)]
 
 
 def _prep(data: Data, db: DB, plans: Plans, dates: list[dt.date], offered) -> list[Problem]:
