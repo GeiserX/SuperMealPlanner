@@ -585,9 +585,9 @@ def facts(
         f"\n## Weekly rules\nlegumes >= {r.legumes_min}, fish >= {r.fish_min} (oily >= {r.oily_fish_min}), "
         f"salad every day: {r.salad_daily}. Batch sessions on {', '.join(hh.batch.preferred_days)}"
         + (f", never on {', '.join(hh.batch.avoid_days)}" if hh.batch.avoid_days else "")
-        + ". A meal marked (eaten out or brought by guests) forgives the weekly minimum of the "
-        "dish it replaced."
+        + "."
     )
+    out += out_week_rules(data, today)
 
     out += equipment_now(data)
 
@@ -614,6 +614,37 @@ def facts(
     out += problems_now(data, db, today, viewer, verdict, problems)
     out.append(settings_now(data, viewer))
     return "\n".join(x for x in out if x is not None)
+
+
+def out_week_rules(data: Data, today: dt.date, plans: Plans | None = None) -> list[str]:
+    """Effective weekly minimums for this week and the next, only for weeks that have an `out`
+    lunch or dinner (matching planner.validate). Empty when neither week has one."""
+    plans = plans or Plans(data)
+    monday = today - dt.timedelta(days=today.weekday())
+    r = data.household.rules
+    lines: list[str] = []
+    for w in (0, 1):
+        start = monday + dt.timedelta(days=7 * w)
+        n_out = 0
+        for i in range(7):
+            d = plans.day(start + dt.timedelta(days=i))
+            if d is None:
+                continue
+            for meal in ("lunch", "dinner"):
+                rec = data.recipes.get(getattr(d, meal))
+                if rec is not None and rec.has("out"):
+                    n_out += 1
+        if not n_out:
+            continue
+        leg = max(0, r.legumes_min - n_out)
+        fish = max(0, r.fish_min - n_out)
+        oily = max(0, r.oily_fish_min - n_out)
+        label = "one meal eaten out" if n_out == 1 else f"{n_out} meals eaten out"
+        lines.append(
+            f"- week of {start.isoformat()}: legumes >= {leg}, fish >= {fish}, "
+            f"oily fish >= {oily} ({label})"
+        )
+    return lines
 
 
 def equipment_now(data: Data) -> list[str]:
