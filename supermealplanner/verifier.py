@@ -554,7 +554,7 @@ def guests_now(data: Data, plans: Plans, monday: dt.date) -> list[str]:
             continue
         for meal in ("breakfast", "lunch", "snack", "dinner"):
             if n := data.household.guests_at(d, meal):
-                out.append(f"{d.isoformat()} {meal}: {n:g} guest servings")
+                out.append(f"{d.isoformat()} {meal}: {n} guest servings")
     return out
 
 
