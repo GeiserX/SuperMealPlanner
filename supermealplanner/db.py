@@ -792,9 +792,12 @@ class DB:
                 (endpoint, p256dh, auth),
             )
 
-    def drop_push_subscription(self, subscription: int) -> None:
+    def drop_push_subscription(self, subscription: dict) -> None:
         with self.conn() as c:
-            c.execute("DELETE FROM push_subscription WHERE id=?", (subscription,))
+            c.execute(
+                "DELETE FROM push_subscription WHERE id=? AND endpoint=? AND p256dh=? AND auth=?",
+                tuple(subscription[k] for k in ("id", "endpoint", "p256dh", "auth")),
+            )
 
     def has_push_subscriptions(self) -> bool:
         with self.conn() as c:
@@ -810,15 +813,16 @@ class DB:
             )
             return [dict(r) for r in rows]
 
-    def claim_push(self, subscription: int, key: str, generation: str | None = None) -> bool:
-        """Reserve one attempt and check the guest grant just before sending."""
+    def claim_push(self, subscription: dict, key: str, generation: str | None = None) -> bool:
+        """Reserve one attempt while the subscription and its guest grant are still current."""
         now = dt.datetime.now(dt.UTC).timestamp()
+        address = tuple(subscription[k] for k in ("id", "endpoint", "p256dh", "auth"))
         with self.conn() as c:
             row = c.execute(
                 "INSERT INTO push_delivery(subscription, task_key) "
-                "SELECT id, ? FROM push_subscription WHERE id=? AND "
-                "(guest_generation IS NULL OR (guest_generation=? AND guest_until>?)) "
+                "SELECT id, ? FROM push_subscription WHERE id=? AND endpoint=? AND p256dh=? AND auth=? "
+                "AND (guest_generation IS NULL OR (guest_generation=? AND guest_until>?)) "
                 "ON CONFLICT(subscription, task_key) DO NOTHING",
-                (key, subscription, generation, now),
+                (key, *address, generation, now),
             )
             return row.rowcount == 1

@@ -284,7 +284,7 @@ def test_refreshed_subscription_replaces_its_endpoint_and_keeps_delivery_history
     db = web.state.smp.db
     assert c.post("/push/subscribe", json=subscription).status_code == 200
     [old] = db.pending_push("task", _now().timestamp())
-    assert db.claim_push(old["id"], "task")
+    assert db.claim_push(old, "task")
     refreshed = subscription | {
         "endpoint": PROVIDER + "refreshed",
         "keys": subscription["keys"] | {"auth": secrets.token_urlsafe(16)},
@@ -361,3 +361,33 @@ def test_delivery_rechecks_guest_access_after_a_worker_queues_the_subscription(
     monkeypatch.setenv("SMP_GUEST_PASSWORD", secrets.token_urlsafe())
     monkeypatch.setattr(push, "webpush", lambda **_: pytest.fail("revoked guest received a push"))
     push._deliver(db, push.load_vapid(db), "queued", row, "{}", 60)
+
+
+def test_expired_response_for_old_endpoint_keeps_a_concurrent_replacement(
+    web, subscription, monkeypatch
+):
+    db = web.state.smp.db
+    original = _add(db, subscription, "old")
+    now = _now()
+    [stale] = db.pending_push("first", now.timestamp())
+    replacement = PROVIDER + "renewed"
+
+    def send(**_):
+        assert db.add_push_subscription(
+            replacement,
+            **subscription["keys"],
+            limit=50,
+            previous=(original, subscription["keys"]["p256dh"], subscription["keys"]["auth"]),
+        )
+        response = Response()
+        response.status_code = 410
+        raise WebPushException("old endpoint expired", response=response)
+
+    vapid = push.load_vapid(db)
+    monkeypatch.setattr(push, "webpush", send)
+    push._deliver(db, vapid, "first", stale, "{}", 60)
+    [renewed] = db.pending_push("second", now.timestamp())
+    assert renewed["endpoint"] == replacement and renewed["id"] == stale["id"]
+    monkeypatch.setattr(push, "webpush", lambda **_: pytest.fail("used a stale browser snapshot"))
+    push._deliver(db, vapid, "second", stale, "{}", 60)
+    assert db.pending_push("second", now.timestamp()) == [renewed]

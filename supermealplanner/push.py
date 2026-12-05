@@ -130,7 +130,7 @@ class _PushSession(Session):
 
 
 def _deliver(db: DB, vapid: Vapid, key: str, row: dict, payload: str, ttl: int) -> None:
-    if not db.claim_push(row["id"], key, access.push_generation()):
+    if not db.claim_push(row, key, access.push_generation()):
         return
     try:
         with _PushSession() as session:
@@ -149,7 +149,7 @@ def _deliver(db: DB, vapid: Vapid, key: str, row: dict, payload: str, ttl: int) 
             )
     except WebPushException as exc:
         if exc.status_code in (404, 410):
-            db.drop_push_subscription(row["id"])
+            db.drop_push_subscription(row)
         else:
             log.warning("web push provider refused a notification (HTTP %s)", exc.status_code)
     except (RequestException, ValueError):
