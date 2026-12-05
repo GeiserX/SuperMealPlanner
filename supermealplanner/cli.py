@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         prev = plan_for(data, start - dt.timedelta(days=1))
         path = plans_dir(data) / f"{start.isoformat()}.yaml"
         cooked, out_days = None, None
-        if a.write and path.is_file():
+        if path.is_file():  # the preview shows what --write would save
             db = DB(data.state / "supermealplanner.db")
             saved = _load(data)
             cooked = _cooked_lunches(data, db, saved, start, end, today)
