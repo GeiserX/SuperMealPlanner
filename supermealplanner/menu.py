@@ -485,30 +485,24 @@ def _amount(data: Data, was: str, a: dict) -> None:
         raise MenuError(f"{use.id} and {was} are in different units: give qty, per serving")
 
 
-def _cooked_lunches(
-    data: Data, db: DB, plans: dict[Path, Plan], start: dt.date, end: dt.date, today: dt.date
-) -> list[tuple[Session, list[Day]]]:
-    """The sessions already cooked for days a new draw will replace, with their lunch days."""
-    # The task key uses the cook date the household saw, which a saved pause can move.
-    paused = paused_days(data)
-    plans = {path: without(plan, paused) for path, plan in plans.items()}
-    owners = {
+def _plan_days(
+    plans: dict[Path, Plan], start: dt.date, end: dt.date
+) -> dict[dt.date, tuple[Path, Day]]:
+    return {
         d.date: (path, d)
         for path, plan in sorted(plans.items())
         for d in plan.days
         if plan.start <= d.date < plan.end and start <= d.date < end
     }
-    cooked = []
+
+
+def _lunch_batches(
+    plans: dict[Path, Plan], owners: dict[dt.date, tuple[Path, Day]]
+) -> list[tuple[Session, list[Day]]]:
+    batches = []
     for path, plan in plans.items():
         days = {date: day for date, (owner, day) in owners.items() if owner == path}
         for session in plan.sessions:
-            if session.date >= start or session.date > today:
-                continue
-            answer = tasks.state(db, tasks.session_key(session.date, session.morning))
-            if answer != tasks.DONE and not (
-                answer == tasks.UNKNOWN and tasks.untracked(db, session.date)
-            ):
-                continue
             dishes = []
             for dish in session.dishes:
                 eat = [
@@ -520,13 +514,54 @@ def _cooked_lunches(
                 if eat:
                     dishes.append(replace(dish, eat=eat))
             if dishes:
-                cooked.append(
+                batches.append(
                     (
                         replace(session, dishes=dishes),
                         [days[e] for dish in dishes for e in dish.eat],
                     )
                 )
+    return batches
+
+
+def _cooked_lunches(
+    data: Data, db: DB, plans: dict[Path, Plan], start: dt.date, end: dt.date, today: dt.date
+) -> list[tuple[Session, list[Day]]]:
+    """The sessions already cooked for days a new draw will replace, with their lunch days."""
+    # The task key uses the cook date the household saw, which a saved pause can move.
+    paused = paused_days(data)
+    plans = {path: without(plan, paused) for path, plan in plans.items()}
+    cooked = []
+    for session, days in _lunch_batches(plans, _plan_days(plans, start, end)):
+        if session.date > today:
+            continue
+        answer = tasks.state(db, tasks.session_key(session.date, session.morning))
+        if answer == tasks.DONE or (answer == tasks.UNKNOWN and tasks.untracked(db, session.date)):
+            cooked.append((session, days))
     return cooked
+
+
+def _join_lunch_batches(
+    batches: list[tuple[Session, list[Day]]],
+) -> list[tuple[Session, list[Day]]]:
+    """A retained batch can feed both days already eaten and lunches still to come."""
+    joined: dict[tuple[dt.date, bool], tuple[Session, list[Day]]] = {}
+    for session, days in batches:
+        key = (session.date, session.morning)
+        if key not in joined:
+            joined[key] = (session, days)
+            continue
+        batch, eaters = joined[key]
+        eaters.extend(days)
+        for dish in session.dishes:
+            same = next(
+                (x for x in batch.dishes if (x.recipe, x.cook) == (dish.recipe, dish.cook)),
+                None,
+            )
+            if same is None:
+                batch.dishes.append(dish)
+            else:
+                same.eat = sorted({*same.eat, *dish.eat})
+    return list(joined.values())
 
 
 def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date) -> set[Path]:
@@ -535,7 +570,11 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
     path = plans_dir(data) / f"{start.isoformat()}.yaml"
     seed = plans[path].seed + 1000 if path in plans else None  # past every seed that draw tried
     db = DB(data.state / "supermealplanner.db")
-    cooked = _cooked_lunches(data, db, plans, start, end, today)
+    history = _plan_days(plans, start, min(today, end))
+    cooked = _join_lunch_batches(
+        _lunch_batches(plans, history)
+        + _cooked_lunches(data, db, plans, max(start, today), end, today)
+    )
     touched = {path}
     for p, plan in list(plans.items()):
         if plan.start >= start:  # replaced by the new draw
@@ -569,6 +608,7 @@ def _regenerate(data: Data, plans, op: Op, paused: set[dt.date], today: dt.date)
             paused=paused,
             today=today,
             cooked=cooked,
+            eaten={date: day for date, (_, day) in history.items()},
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None
