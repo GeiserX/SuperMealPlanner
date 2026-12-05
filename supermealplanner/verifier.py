@@ -74,7 +74,7 @@ from . import changes, doctor, llm, menu, tasks
 from .db import DB
 from .i18n import Translator
 from .model import WEEKDAYS, Data, DataError, load
-from .planner import MEALS, Plans, served
+from .planner import MEALS, Plans, live_swaps, served
 from .portions import MORNING, guests_at, session_at
 
 log = logging.getLogger(__name__)
@@ -418,6 +418,7 @@ def week(
         if d:
             dishes |= {getattr(d, m) for m in MEALS}
             served_ += [r for m in MEALS if (r := served(sim, d, m))]
+    dishes |= {rid for _, rid in later_lunches(plans, monday)}  # cooked in the two weeks
     edited: set[str] = set()  # the recipes the change edits or adds
     if change:
         edited |= set(
@@ -448,6 +449,8 @@ def week(
     }
     if guests := guests_now(sim, plans, monday):  # as the plan check sees them
         after["guests"] = guests
+    if swaps := later_swaps(sim, plans, monday):
+        after["later"] = swaps
     return after
 
 
@@ -536,6 +539,7 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
         if day:
             dishes |= {getattr(day, m) for m in MEALS}
             served_ += [r for m in MEALS if (r := served(data, day, m))]
+    dishes |= {rid for _, rid in later_lunches(plans, monday)}  # cooked in the two weeks
     after = {
         "menu": doctor_menu(data, t, today, plans),
         "sessions": sessions_now(data, plans, monday),
@@ -546,6 +550,8 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
     }
     if guests := guests_now(data, plans, monday):  # absent with no guests: the key stays the same
         after["guests"] = guests
+    if swaps := later_swaps(data, plans, monday):  # absent without them, as the guests
+        after["later"] = swaps
     text = brief(data, today, PLAN_ANSWER, problems, after, None)
     body = text.split("\n", 1)[1]
     return text, hashlib.sha256((PLAN_SYSTEM + body).encode()).hexdigest(), found
@@ -558,16 +564,7 @@ def guests_now(data: Data, plans: Plans, monday: dt.date) -> list[str]:
     may cook a lunch eaten after them (sessions_now shows it): that lunch's guests size its pot, so
     they are here too."""
     weeks = [monday + dt.timedelta(days=i) for i in range(14)]
-    later = sorted(
-        {
-            e
-            for d in weeks
-            for _, s in plans.sessions_on(d)
-            for x in s.dishes
-            for e in x.eat
-            if e > weeks[-1]
-        }
-    )
+    later = sorted({d for d, _ in later_lunches(plans, monday)})
     out = []
     for d in weeks + later:
         if (day := plans.day(d)) is None:  # paused, or no plan: nobody cooks
@@ -575,6 +572,42 @@ def guests_now(data: Data, plans: Plans, monday: dt.date) -> list[str]:
         for meal in ("breakfast", "lunch", "snack", "dinner") if d in weeks else ("lunch",):
             if n := guests_at(data, day, d, meal, getattr(day, meal)):
                 out.append(f"{d.isoformat()} {meal}: {n} guest servings")
+    return out
+
+
+def later_lunches(plans: Plans, monday: dt.date) -> list[tuple[dt.date, str]]:
+    """The lunches eaten after the two weeks that a session of the two weeks cooks (sessions_now
+    shows them), as (day, recipe) in day order. The menu stops at the two weeks, so their recipe
+    and their swaps reach the brief only through here."""
+    end = monday + dt.timedelta(days=13)
+    return sorted(
+        {
+            (e, x.recipe)
+            for i in range(14)
+            for _, s in plans.sessions_on(monday + dt.timedelta(days=i))
+            for x in s.dishes
+            for e in x.eat
+            if e > end
+        }
+    )
+
+
+def later_swaps(data: Data, plans: Plans, monday: dt.date) -> list[str]:
+    """The ingredient swaps on the lunches of later_lunches, as the menu says them for the two
+    weeks: they change what the session cooks and what the list buys for it."""
+
+    def name(iid: str) -> str:
+        return f"{data.ingredients[iid].name if iid in data.ingredients else '?'} [{iid}]"
+
+    out = []
+    for d in sorted({d for d, _ in later_lunches(plans, monday)}):
+        if (day := plans.day(d)) is None:  # paused, or no plan: nothing is eaten
+            continue
+        for x in live_swaps(data, day, "lunch"):
+            qty = "" if x.qty is None else f" {x.qty:g} per serving"
+            out.append(
+                f"{d.isoformat()} lunch {day.lunch}: {name(x.use)}{qty} instead of {name(x.out)}"
+            )
     return out
 
 
@@ -804,12 +837,21 @@ def brief(data: Data, today: dt.date, answer: str, problems: list[str], after: d
     )
     if after.get("guests"):
         out += ["Guests (reference servings on top of the household's):", *after["guests"]]
+    if after.get("later"):
+        out += ["Swaps at the lunches after the two weeks that a session below cooks:"]
+        out += after["later"]
     out += after.get("sessions", []) + after.get("reminders", []) + after.get("pantry", [])
     if after.get("standing"):
         out += ["", "## Problems already there before the answer (certain; the app's check)"]
         out += [f"- {p}" for p in after["standing"]]
     if after.get("recipes"):
-        out += ["", "## Recipes (every dish of the two weeks, and each one the change edits)"]
+        out += [
+            "",
+            (
+                "## Recipes (every dish of the two weeks, each lunch their sessions cook for after "
+                "them, and each one the change edits)"
+            ),
+        ]
         out += after["recipes"]
     return "\n".join(out)
 
