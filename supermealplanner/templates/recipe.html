@@ -10,7 +10,7 @@
 {% else %}
 {{ vote(r.id) }}
 {% if score %}<p class="sub">{{ t('vote_score_up', n=score) if score > 0 else t('vote_score_down', n=-score) }}</p>{% endif %}
-{% if plates | length > 1 %}{{ together(total) }}{% endif %}
+{% if show_total %}{{ together(total) }}{% endif %}
 <div class="people">
 {% for p, pl in plates %}
   <div class="who">

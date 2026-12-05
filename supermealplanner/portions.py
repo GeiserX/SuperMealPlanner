@@ -177,9 +177,17 @@ def plate(data: Data, r: Recipe, factor: float, swaps: dict[str, str] | None = N
     )
 
 
-def together(data: Data, r: Recipe, servings: dict[str, float]) -> Plate:
-    """The whole dish for everyone who eats it (person id -> servings), each with their swaps:
-    what the cook weighs out before splitting it into plates."""
+def meal_guests(data: Data, day: dt.date, meal: str | None) -> float:
+    """Guest servings for a planned dish. The side salad goes with lunch."""
+    if meal is None:
+        return 0
+    return data.household.guests_at(day, "lunch" if meal == "side" else meal)
+
+
+def together(data: Data, r: Recipe, servings: dict[str, float], *, guests: float = 0) -> Plate:
+    """The cook's total: each person's servings with their swaps, plus the guests' servings."""
+    if guests:
+        servings = {**servings, "guests": guests}
     n = sum(servings.values())
     return Plate(
         recipe=r,

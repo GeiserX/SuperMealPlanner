@@ -36,6 +36,7 @@ from .portions import (
     batch_for_text,
     batch_split_text,
     duration_text,
+    meal_guests,
     person_days,
     plate,
     session_at,
@@ -218,11 +219,14 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             if meal == "nibble"
         ]
         eaters = {pd.person_id: pd.factor for pd in people}  # the day's: nibbles
-        totals = {
-            meal: together(state.data, r, {pd.person_id: pd.plates[meal].factor for pd in people})
-            for meal, r in menu
-            if meal != "nibble"
-        }
+        totals = {}
+        for meal, r in menu:
+            if meal == "nibble":
+                continue
+            guests = meal_guests(state.data, day, meal)
+            if len(people) > 1 or guests:
+                servings = {pd.person_id: pd.plates[meal].factor for pd in people}
+                totals[meal] = together(state.data, r, servings, guests=guests)
         return tpl.TemplateResponse(
             request,
             "today.html",
@@ -252,9 +256,11 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     def week(request: Request, d: str | None = None):
         m = monday(parse_day(d))
         days = [m + dt.timedelta(days=i) for i in range(7)]
-        plan = plan_for(state.data, m) or plan_for(state.data, days[-1])
+        plans = Plans(state.data)
+        plan = plans.plan(m) or plans.plan(days[-1])
         rows = [(x, plan.day(x) if plan else None) for x in days]
         menus = {x: day_menu(state.data, pd) for x, pd in rows if pd}
+        batch_days = {day for day in days if plans.sessions_on(day)}
         return tpl.TemplateResponse(
             request,
             "week.html",
@@ -267,7 +273,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 icons=ICONS,
                 today=state.today(),
                 paused=paused_days(state.data),
-                plan=plan,
+                batch_days=batch_days,
                 recipes=state.data.recipes,
                 prev=m - dt.timedelta(days=7),
                 next=m + dt.timedelta(days=7),
@@ -409,13 +415,16 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         pday = plan.day(day) if plan else None
         r = served_as(state.data, pday, rid)  # as that day serves it
         meal = meal_of(pday, rid)  # sized for that meal; the day's factor when it is not planned
+        guests = meal_guests(state.data, day, meal)
         plates = []
         for p in state.data.household.people:
             f = day_factor(state.data.household, p, current_kcal(state.db, p), day, meal)
             plates.append((p, plate(state.data, r, f, p.swaps)))
-        total = together(state.data, r, {p.id: pl.factor for p, pl in plates})
+        servings = {p.id: pl.factor for p, pl in plates}
         if access.is_guest(request.headers):  # no one's swaps: they would show what a person avoids
-            total = plate(state.data, r, total.factor)
+            total = plate(state.data, r, sum(servings.values()) + guests)
+        else:
+            total = together(state.data, r, servings, guests=guests)
         return tpl.TemplateResponse(
             request,
             "recipe.html",
@@ -425,6 +434,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 day=day,
                 plates=plates,
                 total=total,
+                show_total=len(plates) > 1 or guests > 0,
                 votes=state.db.ratings(request.cookies.get("who") or "-"),
                 score=state.db.ratings().get(rid, 0),
             ),

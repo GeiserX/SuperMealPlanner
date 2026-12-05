@@ -1,14 +1,19 @@
 """A guest from outside the home sees the menu after a password, and nothing else (access.py)."""
 
+import datetime as dt
 import secrets
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from supermealplanner import access
-from supermealplanner.planner import generate, plans_dir
+from supermealplanner.i18n import Translator
+from supermealplanner.planner import Dish, Plan, Session, generate, plans_dir
+from supermealplanner.portions import person_days, plate
 
 from .conftest import MONDAY
+from .test_fields import edit, swapping
 
 GUEST = {"X-SMP-Access": "guest"}
 PW = secrets.token_urlsafe(12)  # made at run time, never a literal
@@ -159,40 +164,45 @@ def test_tries_leave_the_window_and_the_global_cap_holds():
     assert t.blocked("new", now=11)
 
 
-def test_a_guest_never_sees_a_persons_swapped_ingredient(data_dir, monkeypatch):
-    import yaml
-
-    for name, fn in (
-        (
-            "ingredients.yaml",
-            lambda ing: ing.update(
-                kefir={"name": "Kéfir", "section": "lacteos-huevos", "unit": "g"}
-            ),
-        ),
-        (
-            "household.yaml",
-            lambda hh: next(p for p in hh["people"] if p["id"] == "ana").update(
-                swaps={"yogur": "kefir"}
-            ),
-        ),
-    ):
-        path = data_dir / name
-        raw = yaml.safe_load(path.read_text())
-        fn(raw)
-        path.write_text(yaml.safe_dump(raw, allow_unicode=True))
-    from supermealplanner.model import load
-
-    data = load(data_dir)
+def test_a_guest_sees_the_total_with_guests_and_without_personal_swaps(data_dir, monkeypatch):
+    swapping(data_dir)
+    data = edit(data_dir, lambda hh: hh.update(guests={f"{MONDAY}_snack": 2}))
     monkeypatch.setenv("SMP_SCHEDULER", "0")
     monkeypatch.setenv("SMP_BOT", "0")
     monkeypatch.setenv("SMP_GUEST_PASSWORD", PW)
-    generate(data, MONDAY, 4).save(plans_dir(data) / f"{MONDAY}.yaml")
+    plan = generate(data, MONDAY, 4)
+    plan.save(plans_dir(data) / f"{MONDAY}.yaml")
     from supermealplanner.web import create_app
 
     app = create_app(data_dir)
     assert "Kéfir" in TestClient(app).get(f"/recipe/merienda-a?d={MONDAY}").text  # Ana's plate
     page = _guest(app).get(f"/recipe/merienda-a?d={MONDAY}").text
     assert "Yogur" in page and "Kéfir" not in page
+    assert all(p.name not in page for p in data.household.people)
+    people = person_days(data, app.state.smp.db, plan, MONDAY)
+    factor = sum(p.plates["snack"].factor for p in people) + 2
+    assert plate(data, data.recipes["merienda-a"], factor).lines[0] in page
+
+
+@pytest.mark.parametrize("guest", [False, True], ids=["household", "guest"])
+def test_the_week_tags_a_batch_session_from_the_next_plan(app, data, guest):
+    web, plan = app
+    start = plan.end
+    cook = start - dt.timedelta(days=1)
+    assert all(s.date != cook for s in plan.sessions)
+    first = replace(plan.days[0], date=start, lunch_cook=cook)
+    session = Session(cook, dishes=[Dish(first.lunch, cook, [start])])
+    Plan(start, 1, 0, [first], [session]).save(plans_dir(data) / f"{start}.yaml")
+
+    c = _guest(web) if guest else TestClient(web)
+    r = c.get("/week", params={"d": cook})
+    assert r.status_code == 200
+    t = Translator(data.locale)
+    day_label = t.date(cook).capitalize()
+    heading = r.text.split(day_label, 1)[1].split("</h2>", 1)[0]
+    assert f'<span class="tag">{t("tag_batch")}</span>' in heading
+    if guest:
+        assert 'href="/?d=' not in r.text
 
 
 @pytest.mark.parametrize("value", ["²³.abc", "9" * 400 + ".abc", ".abc", "12x.abc", ""])

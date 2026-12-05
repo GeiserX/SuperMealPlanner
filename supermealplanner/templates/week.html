@@ -8,7 +8,7 @@
 {% for d, pd in rows %}
 <section class="meal day{{ ' today' if d == today }}">
   <h2>{% if guest %}{{ t.date(d) | capitalize }}{% else %}<a href="/?d={{ d }}">{{ t.date(d) | capitalize }}</a>{% endif %}
-    {% if plan and plan.sessions | selectattr('date', 'equalto', d) | list %}<span class="tag">{{ t('tag_batch') }}</span>{% endif %}
+    {% if d in batch_days %}<span class="tag">{{ t('tag_batch') }}</span>{% endif %}
     {% if pd and pd.busy and not guest %}<span class="tag busy" title="{{ pd.busy | join(', ') }}">{{ t('tag_busy') }}</span>{% endif %}</h2>
   {% if pd %}
   {% set m = menus[d] %}

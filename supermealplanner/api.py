@@ -42,6 +42,7 @@ from .portions import (
     batch_for_text,
     batch_split_text,
     duration_text,
+    meal_guests,
     person_days,
     plate,
     session_at,
@@ -277,6 +278,7 @@ def router(state) -> APIRouter:
             if not dishes:
                 continue
             eaters = {pd.person_id: pd.plates[meal].factor for pd in people}
+            guests = meal_guests(state.data, date, meal)
             meals.append(
                 {
                     "meal": meal,
@@ -300,7 +302,7 @@ def router(state) -> APIRouter:
                                 }
                                 for pd in people
                             ],
-                            "total": _plate(together(state.data, r, eaters)),
+                            "total": _plate(together(state.data, r, eaters, guests=guests)),
                         }
                         for r in dishes
                     ],
@@ -470,6 +472,7 @@ def router(state) -> APIRouter:
         pday = day_plan.day(date) if day_plan else None
         r = served_as(state.data, pday, rid)
         meal = meal_of(pday, rid)  # sized for that meal; the day's factor when it is not planned
+        guests = meal_guests(state.data, date, meal)
         hh = state.data.household
         factor = {p.id: day_factor(hh, p, current_kcal(state.db, p), date, meal) for p in hh.people}
         mine = None
@@ -490,7 +493,7 @@ def router(state) -> APIRouter:
                 }
                 for p in hh.people
             ],
-            "total": _plate(together(state.data, r, factor)),
+            "total": _plate(together(state.data, r, factor, guests=guests)),
             "vote": state.db.ratings(who or "-").get(rid) if who else None,
         }
 
