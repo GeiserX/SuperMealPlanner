@@ -771,12 +771,19 @@ def brief(data: Data, today: dt.date, answer: str, problems: list[str], after: d
     if data.settings.llm.instructions:
         out += ["", "### The household's own instructions", data.settings.llm.instructions]
     r = hh.rules
+    has_out = any("(eaten out or brought by guests)" in line for line in after.get("menu", []))
     out.append(
         f"\nWeekly rules: legumes >= {r.legumes_min}, fish >= {r.fish_min} (oily >= "
         f"{r.oily_fish_min}), salad every day: {r.salad_daily}. Cooking sessions on "
         f"{', '.join(hh.batch.preferred_days)}"
         + (f", never on {', '.join(hh.batch.avoid_days)}" if hh.batch.avoid_days else "")
         + "."
+        + (
+            " A meal marked (eaten out or brought by guests) forgives the weekly minimum of the "
+            "dish it replaced: do not flag that shortfall."
+            if has_out
+            else ""
+        )
     )
     if hh.equipment:
         out += ["", "## Kitchen equipment (nothing else)", "- " + ", ".join(hh.equipment)]

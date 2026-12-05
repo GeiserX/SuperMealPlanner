@@ -303,18 +303,26 @@ def test_out_meal_lowers_weekly_minimums(data_dir):
     menu.apply(data, ops, MONDAY)
     updated = load_plan(p)
     assert updated.day(target.date).dinner == "eat-out"
-    assert validate(data, updated, repeats=False) == []
 
-    # Positive control: with 1 `out` meal in week 1, fish_min drops from 3 to 2 (not 0).
-    raw = updated.to_dict()
-    for d in raw["days"][:7]:
-        if data.recipes[d["lunch"]].has("fish"):
-            d["lunch"] = "pollo-1"
-        if data.recipes[d["dinner"]].has("fish"):
-            d["dinner"] = "ensalada-0"
-    errs = validate(data, type(updated).from_dict(raw), repeats=False)
-    assert any("week 1: fish 0 < 2" in e for e in errs)
-    assert any("week 1: oily fish 0 < 1" in e for e in errs)
+    # `validate` keeps the plain minimums; removing another fish meal (not `out`) is refused.
+    other_fish = next(
+        d
+        for d in updated.days[:7]
+        if data.recipes[d.dinner].has("fish") or data.recipes[d.lunch].has("fish")
+    )
+    if data.recipes[other_fish.dinner].has("fish"):
+        drop = {"set": {"date": str(other_fish.date), "meal": "dinner", "recipe": "ensalada-0"}}
+    else:
+        drop = {
+            "set": {
+                "date": str(other_fish.date),
+                "meal": "lunch",
+                "recipe": "pollo-1",
+                "cook": str(other_fish.lunch_cook),
+            }
+        }
+    with pytest.raises(menu.MenuError, match="fish"):
+        menu.apply(data, menu.parse([drop], data), MONDAY)
 
 
 def test_guests_at_out_dinner_add_nothing(data_dir):
@@ -528,3 +536,112 @@ def test_plan_brief_marks_out_meal(data_dir):
 
     brief, _key = verifier.plan_brief(data, db, MONDAY)
     assert "Eat out [eat-out] (eaten out or brought by guests)" in brief
+    assert "forgives the weekly minimum of the dish it replaced" in brief
+
+
+def test_an_out_meal_over_chicken_does_not_waive_a_legume(data_dir):
+    """An `out` dinner that took the place of an untagged dish displaced no legume, fish or
+    oily fish. Changes that then drop the legumes below the minimum must still be refused."""
+    _add_recipe(
+        data_dir,
+        recipe("eat-out", ["breakfast", "lunch", "dinner"], "quick", "mixed", ["out"]),
+    )
+    data = load(data_dir)
+    plan = generate(data, MONDAY, 4)
+    p = plans_dir(data) / f"{MONDAY.isoformat()}.yaml"
+    plan.save(p)
+
+    salad = next(d for d in plan.days[:7] if d.dinner.startswith("ensalada-"))
+    menu.apply(
+        data,
+        menu.parse(
+            [{"set": {"date": str(salad.date), "meal": "dinner", "recipe": "eat-out"}}], data
+        ),
+        MONDAY,
+    )
+    minimum = data.household.rules.legumes_min
+
+    def legs():
+        days = load_plan(p).days[:7]
+        return sum(
+            data.recipes[d.lunch].has("legume") + data.recipes[d.dinner].has("legume") for d in days
+        )
+
+    refused = False
+    while legs() >= minimum and not refused:
+        days = load_plan(p).days[:7]
+        d = next((d for d in days if data.recipes[d.dinner].has("legume")), None)
+        if d is not None:
+            op = {"set": {"date": str(d.date), "meal": "dinner", "recipe": "ensalada-1"}}
+        else:
+            d = next(d for d in days if data.recipes[d.lunch].has("legume"))
+            op = {
+                "set": {
+                    "date": str(d.date),
+                    "meal": "lunch",
+                    "recipe": "pollo-1",
+                    "cook": str(d.lunch_cook),
+                }
+            }
+        try:
+            menu.apply(data, menu.parse([op], data), MONDAY)
+        except menu.MenuError:
+            refused = True
+    assert refused, f"week 1 left with {legs()} legume meals < {minimum}, and nothing was refused"
+
+
+def test_an_out_meal_over_legume_forgives_the_legume_minimum(data_dir):
+    """Control: putting an `out` meal directly over a legume dish forgives that legume slot."""
+    _add_recipe(
+        data_dir,
+        recipe("eat-out", ["lunch", "dinner"], "quick", "mixed", ["out"]),
+    )
+    data = load(data_dir)
+    plan = generate(data, MONDAY, 4)
+    p = plans_dir(data) / f"{MONDAY.isoformat()}.yaml"
+    plan.save(p)
+
+    minimum = data.household.rules.legumes_min
+
+    def legs():
+        days = load_plan(p).days[:7]
+        return sum(
+            data.recipes[d.lunch].has("legume") + data.recipes[d.dinner].has("legume") for d in days
+        )
+
+    # First trim any extra legumes down to the exact minimum.
+    while legs() > minimum:
+        days = load_plan(p).days[:7]
+        d = next((d for d in days if data.recipes[d.dinner].has("legume")), None)
+        if d is not None:
+            op = {"set": {"date": str(d.date), "meal": "dinner", "recipe": "ensalada-1"}}
+        else:
+            d = next(d for d in days if data.recipes[d.lunch].has("legume"))
+            op = {
+                "set": {
+                    "date": str(d.date),
+                    "meal": "lunch",
+                    "recipe": "pollo-1",
+                    "cook": str(d.lunch_cook),
+                }
+            }
+        menu.apply(data, menu.parse([op], data), MONDAY)
+    assert legs() == minimum
+
+    # Now replace one of the remaining legume dishes with `eat-out`: must succeed.
+    days = load_plan(p).days[:7]
+    d = next((d for d in days if data.recipes[d.dinner].has("legume")), None)
+    if d is not None:
+        op = {"set": {"date": str(d.date), "meal": "dinner", "recipe": "eat-out"}}
+    else:
+        d = next(d for d in days if data.recipes[d.lunch].has("legume"))
+        op = {
+            "set": {
+                "date": str(d.date),
+                "meal": "lunch",
+                "recipe": "eat-out",
+                "cook": str(d.date),
+            }
+        }
+    menu.apply(data, menu.parse([op], data), MONDAY)
+    assert legs() == minimum - 1
