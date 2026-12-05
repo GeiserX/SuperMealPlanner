@@ -678,7 +678,8 @@ def _draft(data, start, weeks, busy, previous, seed, ratings) -> Plan:
                 score += 0.8 * r.has("light") - 0.8 * r.has("hearty")
             elif phase == "late":
                 score += 0.4 * r.has("hearty")
-            if any(x.weekday() == 6 for x in slot.dates):
+            # a guest dish on Sundays, and wherever the household has guests at this meal
+            if any(x.weekday() == 6 or hh.guests_at(x, slot.meal) for x in slot.dates):
                 score += 0.6 * r.has("guests")
             score += LIKED * min(ratings.get(r.id, 0), 2)
             cands.append((score, r.id))
