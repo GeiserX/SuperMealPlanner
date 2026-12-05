@@ -952,13 +952,19 @@ def repair(
             uses[rid] = uses.get(rid, 0) + 1
             last[rid] = max(last.get(rid, when), when)
 
-    def pick(meal, kinds, when, old=None, gap=0, tag=None, day=None):
+    def pick(meal, kinds, when, old=None, gap=0, tag=None, day=None, months=None):
         want = None
         if old in data.recipes:  # keep the protein of the dish it replaces
             want = data.recipes[old].protein
+        months = months or {when.month}
         cands = []
         for r in data.recipes.values():
-            if r.id == old or r.kind not in kinds or not _eligible(data, r, meal, when.month):
+            if (
+                r.id == old
+                or r.kind not in kinds
+                or not all(r.in_season(month) for month in months)
+                or not _eligible(data, r, meal, None)
+            ):
                 continue  # a substitute is never the dish it replaces
             wants_side = tag == "side"
             if r.has("side") != wants_side:  # side salads replace side salads only
@@ -1016,16 +1022,34 @@ def repair(
             if cook < today and _breaks_household(data, rid, "lunch") and days[-1].date >= today:
                 cooked_bad += 1
             continue
+        months = {d.date.month for d in days}
         gap = max((d.date - cook).days for d in days)
-        new = pick("lunch", {"batch", "quick"}, cook, rid, gap)
-        if not new:
+        new = pick("lunch", {"batch", "quick"}, cook, rid, gap, months=months)
+        replacements = dict.fromkeys((d.date for d in days), new) if new else {}
+        if not new and len(months) > 1:
+            # Keep one dish if it is in season for every container. Split only when necessary.
+            for month in sorted(months):
+                eat = [d.date for d in days if d.date.month == month]
+                gap = max((d - cook).days for d in eat)
+                if new := pick("lunch", {"batch", "quick"}, cook, rid, gap, months={month}):
+                    replacements.update(dict.fromkeys(eat, new))
+        if not replacements:
             continue
         for d in days:
-            d.lunch = new
+            d.lunch = replacements.get(d.date, rid)
         for s in plan.sessions:
+            dishes = []
             for x in s.dishes:
-                if x.recipe == rid and x.cook == cook:
-                    x.recipe = new
+                if x.recipe != rid or x.cook != cook:
+                    dishes.append(x)
+                    continue
+                containers: dict[str, list[dt.date]] = {}
+                for e in x.eat:
+                    containers.setdefault(replacements.get(e, rid), []).append(e)
+                dishes.extend(
+                    replace(x, recipe=recipe, eat=eat) for recipe, eat in containers.items()
+                )
+            s.dishes = dishes
         changed += 1
     for d in plan.days:
         for meal, kinds, tag in (

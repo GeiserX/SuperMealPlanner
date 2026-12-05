@@ -7,7 +7,10 @@ from supermealplanner.db import DB
 from supermealplanner.doctor import problems
 from supermealplanner.model import Ahead, DataError, load
 from supermealplanner.planner import (
+    Day,
+    Dish,
     Plan,
+    Session,
     ahead_session_dates,
     generate,
     load_plan,
@@ -287,6 +290,30 @@ def test_repair_drops_the_side_when_the_new_dinner_is_a_salad(data, manual_side)
     day = plan.day(date)
     assert data.recipes[day.dinner].has("salad")
     assert day.side == (side if manual_side else None)
+
+
+@pytest.mark.parametrize("straddles_month", [False, True])
+def test_repair_uses_the_lunch_eat_month_at_a_month_boundary(data, straddles_month):
+    cook = dt.date(2026, 10, 31)
+    november = dt.date(2026, 11, 1)
+    dates = [cook, november] if straddles_month else [november]
+    days = [Day(d, "", "pollo-0", cook, "", "") for d in dates]
+    session = Session(cook, morning=straddles_month, dishes=[Dish("pollo-0", cook, dates)])
+    plan = Plan(cook - dt.timedelta(days=5), 1, 0, days, [session])
+    for r in data.recipes.values():
+        if "lunch" in r.meals:
+            r.season = [1]
+    data.recipes["pollo-1"].season = [10]
+    data.recipes["pollo-2"].season = [11]
+
+    repair(data, plan, cook, retired={("pollo-0", "lunch")})
+
+    expected = {november: "pollo-2"}
+    if straddles_month:
+        expected[cook] = "pollo-1"
+    assert {d.date: d.lunch for d in plan.days} == expected
+    assert {e: x.recipe for x in session.dishes for e in x.eat} == expected
+    assert {x.cook for x in session.dishes} == {cook}
 
 
 def test_weekly_minimums(data):
