@@ -18,6 +18,7 @@ import logging
 import os
 import random
 import threading
+from bisect import bisect_left
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -754,18 +755,9 @@ def _draft(
                 date=redraw_from, morning=covered[0] == redraw_from, busy=busy.get(redraw_from, [])
             )
             sessions[i] = s
-        for j in range(0, len(covered), 2):
-            pair = covered[j : j + 2]
-            if len(pair) == 2 and pair[0].month != pair[1].month:
-                kinds = {"batch", "quick"} if s.morning else {"batch"}
-                gap = (pair[-1] - s.date).days
-                if not any(
-                    gap <= r.fridge_days or r.freezes for r in meal_recipes("lunch", kinds, pair)
-                ):
-                    # When no dish fits both months, cook separate dishes in the same session.
-                    slots.extend(_Slot("lunch", [d], s.date, s) for d in pair)
-                    continue
-            slots.append(_Slot("lunch", pair, s.date, s))
+        slots.extend(
+            _Slot("lunch", covered[j : j + 2], s.date, s) for j in range(0, len(covered), 2)
+        )
     # Count only sessions that cook a lunch. Pauses can move a cook to the first day back.
     session_dates = set()
     for slot in slots:
@@ -826,8 +818,26 @@ def _draft(
             return 0.0
         return 1.0 + missing / max(1, remaining)
 
-    for slot in slots:
-        if slot.recipe is not None:  # already cooked
+    def candidates(slot: _Slot, kinds: set[str]) -> tuple[list[Recipe], list[Recipe]]:
+        first, last = slot.dates[0], slot.dates[-1]
+        gap = (last - slot.cook).days
+        eligible = [
+            r
+            for r in meal_recipes(slot.meal, kinds, slot.dates)
+            if (slot.session is not None or can_prepare(r, first))
+            and (slot.meal != "lunch" or gap <= r.fridge_days or r.freezes)
+        ]
+        preferred = [
+            r
+            for r in eligible
+            if ratings.get(r.id, 0) >= 0
+            and count.get(r.id, 0) < rules.max_repeats_per_4_weeks
+            and (r.id not in last_cooked or (slot.cook - last_cooked[r.id]).days >= VARIETY_DAYS)
+        ]
+        return eligible, preferred
+
+    for i, slot in enumerate(slots):
+        if slot.recipe is not None:  # this meal is kept
             continue
         d0 = slot.dates[0]
         month = d0.month
@@ -835,23 +845,16 @@ def _draft(
         need_kind = {"batch"} if slot.meal == "lunch" else {"quick", "assemble"}
         if slot.meal == "lunch" and slot.session and slot.session.morning:
             need_kind = {"batch", "quick"}
-        gap_max = max((x - slot.cook).days for x in slot.dates)
-        eligible = [
-            r
-            for r in meal_recipes(slot.meal, need_kind, slot.dates)
-            if slot.session is not None or can_prepare(r, d0)
-        ]
+        eligible, preferred = candidates(slot, need_kind)
+        if not preferred and len(slot.dates) == 2 and slot.dates[1].month != month:
+            # Give each month its own dish before relaxing the rotation or picking a disliked one.
+            second = slot.dates[1]
+            slot.dates = [d0]
+            pos = bisect_left(slots, second, lo=i + 1, key=lambda s: s.dates[0])
+            slots.insert(pos, _Slot("lunch", [second], slot.cook, slot.session))
+            eligible, preferred = candidates(slot, need_kind)
         cands = []
-        for r in eligible:
-            if ratings.get(r.id, 0) < 0:
-                continue
-            if slot.meal == "lunch" and gap_max > r.fridge_days and not r.freezes:
-                continue
-            if count.get(r.id, 0) >= rules.max_repeats_per_4_weeks:
-                continue
-            lc = last_cooked.get(r.id)
-            if lc and (slot.cook - lc).days < VARIETY_DAYS:
-                continue
+        for r in preferred:
             score = rng.random()
             score += 3 * weekly_need(week, "legume", rules.legumes_min) * r.has("legume")
             score += 3 * weekly_need(week, "fish", rules.fish_min) * r.has("fish")
