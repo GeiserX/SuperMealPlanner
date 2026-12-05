@@ -969,13 +969,15 @@ def validate(data: Data, plan: Plan, repeats: bool = True) -> list[str]:
                 data.recipes[d.lunch].has(tag) + data.recipes[d.dinner].has(tag) for d in week
             )
 
+        out_meals = n("out")
         for tag, minimum, label in (
             ("legume", rules.legumes_min, "legumes"),
             ("fish", rules.fish_min, "fish"),
             ("oily-fish", rules.oily_fish_min, "oily fish"),
         ):
-            if n(tag) < minimum:
-                errs.append(f"week {w + 1}: {label} {n(tag)} < {minimum}")
+            need = max(0, minimum - out_meals)
+            if n(tag) < need:
+                errs.append(f"week {w + 1}: {label} {n(tag)} < {need}")
     if not repeats:
         return errs
     fresh: dict[str, int] = {}
