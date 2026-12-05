@@ -355,7 +355,7 @@ def servings_on(
     Every plan counts (Plans.cooking): a session before its own plan starts is bought in the week
     it is cooked, and a dish only for the days its plan still covers. A Plan given is read as
     given in place of the one on disk that starts the same day."""
-    plans = plan if isinstance(plan, Plans) else Plans(data, plan)
+    plans = Plans.of(data, plan)
     plan = plans.cooking(days)
     hh = data.household
     kcal = kcal or {p.id: current_kcal(db, p) for p in hh.people}  # read once, not per meal
@@ -407,7 +407,7 @@ def needs(data: Data, db: DB, plan: Plan | Plans, monday: dt.date) -> dict[str, 
 def last_use(data: Data, db: DB, plan: Plan | Plans, monday: dt.date) -> dict[str, dt.date]:
     """The last day of the week starting `monday` that uses each ingredient the week's list buys:
     the day a lunch is cooked, the day any other meal is eaten (servings_on, one day at a time)."""
-    plans = plan if isinstance(plan, Plans) else Plans(data, plan)
+    plans = Plans.of(data, plan)
     kcal = {p.id: current_kcal(db, p) for p in data.household.people}
     out: dict[str, dt.date] = {}
     for i in range(7):
@@ -432,7 +432,7 @@ def ingredients_of(data: Data, servings: dict[str, dict[str, float]]) -> dict[st
 def shopping_list(
     data: Data,
     db: DB,
-    plan: Plan,
+    plan: Plan | Plans,
     monday: dt.date,
     t=None,
     view: str | None = None,
@@ -460,14 +460,14 @@ def shopping_list(
     groups: dict[str, dict[str, list[ShopLine]]] = {}
     from .pantry import at_home as holding
 
-    plans = Plans(data, plan)
+    plans = Plans.of(data, plan)  # one reading of the plans for the list and the pantry
     at_home = holding(data, db, today or monday, last_use(data, db, plans, monday))
     have: list[Ingredient] = []
     stocked: list[Ingredient] = []
     if today is not None:
-        from .pantry import covered
+        from .pantry import Walk, covered
 
-        in_pantry = covered(data, db, monday, today)
+        in_pantry = covered(data, db, monday, today, Walk(data, db, plans))
     else:
         in_pantry = set()
     for iid, q in sorted(

@@ -250,3 +250,118 @@ def load_with_guests(data_dir, guests_at):
     hh["guests"] = guests_at
     path.write_text(yaml.safe_dump(hh, allow_unicode=True))
     return load(data_dir)
+
+
+# ---------------------------------------------------------------- one reading of the plans for
+# every reader: the day's warning, the app's list, the menu the AI sees, the stock check
+
+
+def chicken_tuesday_and_saturday(data_dir):
+    """Chicken that keeps two days, marked «I have it» on Monday, cooked on Tuesday and Saturday."""
+    data = fresh(data_dir, pollo=2)
+    days = [day(D(n)) for n in range(7)]
+    for n in (1, 5):
+        days[n] = day(D(n), "pollo-0")
+    sessions = [cooked(D(n), "pollo-0", D(n), morning=True) for n in (1, 5)]
+    write(data, Plan(MONDAY, 1, 0, days, sessions))
+    return data
+
+
+def test_a_fresh_mark_still_good_on_the_cook_day_is_no_missing_food(data_dir, db):
+    """The week's list asks for Saturday's chicken, but on Tuesday the mark still holds: Tuesday's
+    morning message must not say the shop came back without it."""
+    from supermealplanner.pantry import unbought
+
+    data = chicken_tuesday_and_saturday(data_dir)
+    db.set_have("pollo", True, D(0))
+    plan = plan_for(data, MONDAY)
+    assert "pollo" in on_list(shopping_list(data, db, plan, MONDAY, today=D(1)))
+    assert "pollo" not in {i.id for i, _ in unbought(data, db, plan, D(1))}
+    assert "pollo" in {i.id for i, _ in unbought(data, db, plan, D(5))}  # the mark ended
+
+
+def test_the_apps_list_shows_at_home_what_the_web_list_shows_at_home(data_dir, monkeypatch):
+    """Chicken on the shopping lines must not also come back in the app's «at home» part."""
+    from fastapi.testclient import TestClient
+
+    from supermealplanner import web
+
+    from .test_app_api import auth, pair
+
+    data = chicken_tuesday_and_saturday(data_dir)
+    DB(data.state / "supermealplanner.db").set_have("pollo", True, D(0))
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setenv("SMP_BOT", "0")
+    monkeypatch.setattr(web.App, "today", lambda self: D(0))
+    with TestClient(web.create_app(data_dir)) as client:
+        h = auth(pair(client, data_dir)["token"])
+        got = client.get(f"/api/v1/list?d={MONDAY}", headers=h).json()
+    lines = {x["ingredient"] for s in got["stores"] for sec in s["sections"] for x in sec["lines"]}
+    shop = shopping_list(
+        data, DB(data.state / "supermealplanner.db"), plan_for(data, MONDAY), MONDAY, today=D(0)
+    )
+    assert "pollo" in lines and "pollo" not in got["have"]
+    assert got["have"] == sorted(i.id for i in shop.have)
+
+
+def menu_lines(data, today):
+    from supermealplanner.context import menu_now
+    from supermealplanner.i18n import Translator
+
+    return [x for x in menu_now(data, Translator(data.locale), today) if x.startswith("- ")]
+
+
+def test_the_menu_the_ai_sees_reads_the_newest_plan_of_each_day(data, db):
+    """An older plan still covers next week, a newer one draws it again: the menu shows the newer
+    plan's lunch, as the list, the sheet and the plan check do."""
+    old = Plan(MONDAY, 2, 0, [day(D(n), "pollo-0") for n in range(14)], [])
+    new = Plan(D(7), 1, 0, [day(D(n), "pescado-batch") for n in range(7, 14)], [])
+    write(data, old, new)
+    lines = menu_lines(data, MONDAY)
+    nxt = [x for x in lines if f"({D(7).isoformat()})" in x]
+    assert len(nxt) == 1 and "[pescado-batch]" in nxt[0] and "[pollo-0]" not in nxt[0]
+
+
+def test_the_menu_the_ai_sees_keeps_a_week_drawn_again(data, db):
+    """A new draw from next Monday leaves the old plan covering that week without its days: the
+    menu must still show the seven days of the new draw."""
+    old = Plan(MONDAY, 2, 0, [day(D(n), "pollo-0") for n in range(7)], [])
+    new = Plan(D(7), 1, 0, [day(D(n), "pescado-batch") for n in range(7, 14)], [])
+    write(data, old, new)
+    lines = menu_lines(data, MONDAY)
+    assert all(any(f"({D(n).isoformat()})" in x for x in lines) for n in range(14))
+
+
+def test_the_list_checks_the_pantry_against_the_plan_it_was_given(data, db):
+    """A draft not saved yet cooks fish where the saved plan cooks chicken: with fish enough at
+    home, the draft's list leaves the fish off, as its own cooking would use it."""
+    import datetime as _dt
+    from zoneinfo import ZoneInfo
+
+    from supermealplanner import pantry
+
+    days = [day(D(n)) for n in range(7)]
+    days[1] = day(D(1), "pollo-0")
+    write(data, Plan(MONDAY, 1, 0, days, [cooked(D(1), "pollo-0", D(1), morning=True)]))
+    days[1] = day(D(1), "pescado-batch")
+    draft = Plan(MONDAY, 1, 0, days, [cooked(D(1), "pescado-batch", D(1), morning=True)])
+    morning = _dt.datetime(
+        MONDAY.year, MONDAY.month, MONDAY.day, 9, tzinfo=ZoneInfo("Europe/Madrid")
+    )
+    pantry.correct(data, db, {"merluza": 5000}, morning)
+    shop = shopping_list(data, db, draft, MONDAY, today=MONDAY)
+    assert "merluza" in {i.id for i in shop.stocked} and "merluza" not in on_list(shop)
+
+
+def test_the_morning_check_reads_no_plan_file_again_for_food_nobody_uses(data, db, monkeypatch):
+    from supermealplanner import doctor, planner
+
+    days = [day(D(n)) for n in range(7)]
+    days[1] = day(D(1), "pollo-0")
+    write(data, Plan(MONDAY, 1, 0, days, [cooked(D(1), "pollo-0", D(1), morning=True)]))
+    plans = Plans(data)
+    reads = []
+    real = planner.load_plan
+    monkeypatch.setattr(planner, "load_plan", lambda p: reads.append(p) or real(p))
+    assert doctor.unused_food(data, db, MONDAY, plans) == []
+    assert reads == []
