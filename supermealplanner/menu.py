@@ -609,9 +609,24 @@ def _regenerate(
         + _cooked_lunches(data, db, plans, max(start, today), end, today)
     )
     eaten = {date: day for date, (_, day) in history.items()}
-    # Only repeats and daily breaks already present in the kept meals are unavoidable.
+    # Only repeats and daily breaks already present in the kept meals are unavoidable: the days
+    # eaten, the lunches still to come from a pot already cooked, and the meals eaten out.
     kept = Plan(start, 4, 0, list(eaten.values()), [s for s, _ in cooked])
     known_errors = known_minimums + rule_breaks(data, kept, minimums=False)
+    ahead = {d.date: d for _, days in cooked for d in days if d.date not in eaten}
+    kept_meals = {f"{date} lunch" for date in ahead}
+    for date, day in out_days.items():
+        for meal in MEALS:
+            if (r := data.recipes.get(getattr(day, meal))) is not None and r.has("out"):
+                ahead.setdefault(date, day)
+                kept_meals.add(f"{date} {meal}")
+    known_errors += [
+        e
+        for e in rule_breaks(
+            data, Plan(start, 4, 0, list(ahead.values()), []), repeats=False, minimums=False
+        )
+        if e.message.startswith(tuple(kept_meals))
+    ]
     touched = {path}
     for p, plan in list(plans.items()):
         if plan.start >= start:  # replaced by the new draw
