@@ -477,3 +477,8 @@ change_task_done: "done"
 change_task_not_done: "not done"
 change_task_unknown: "answer taken back"
 change_part_tasks: what was done
+guest_intro: "Write the password you were given to see the menu."
+guest_password: Password
+guest_enter: See the menu
+guest_wrong: "That password is not right."
+guest_too_many: "Too many wrong passwords. Try again in 15 minutes."
