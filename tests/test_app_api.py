@@ -274,9 +274,9 @@ def test_i_have_it_at_home_keeps_an_ingredient_off_the_list(client, data_dir):
     h = auth(got["token"])
     shop = client.get(f"/api/v1/list?d={MONDAY}", headers=h).json()
     ing = shop["stores"][0]["sections"][0]["lines"][0]["ingredient"]
-    assert client.post("/api/v1/list/have", json={"ingredient": ing, "on": True}, headers=h).json()[
-        "have"
-    ] == [ing]
+    assert client.post(
+        "/api/v1/list/have", json={"ingredient": ing, "on": True, "d": str(MONDAY)}, headers=h
+    ).json()["have"] == [ing]
     assert ing in client.get(f"/api/v1/list?d={MONDAY}", headers=h).json()["have"]
     assert db_of(data_dir).have() == {ing}
 

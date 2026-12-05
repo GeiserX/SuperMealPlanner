@@ -14,7 +14,7 @@ from supermealplanner.planner import Plan, Plans, generate
 from supermealplanner.portions import needs
 
 from .test_app_api import auth, pair
-from .test_list_every_plan import D, cooked, day, write
+from .test_list_every_plan import D, chicken_tuesday_and_saturday, cooked, day, write
 from .test_menu import change
 
 
@@ -92,3 +92,15 @@ def test_every_list_shows_a_session_in_a_week_with_no_plan(opening_session, monk
     assert any("[merluza]" in x for x in list_now(data, db, D(0)))
     assert cli.main(["--data", str(data.root), "shopping", "--week", str(D(0))]) == 0
     assert "Merluza" in capsys.readouterr().out
+
+
+def test_list_have_write_and_read_agree_for_same_week(data_dir, monkeypatch):
+    data = chicken_tuesday_and_saturday(data_dir)
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setattr(web.App, "today", lambda self: D(0))
+    with TestClient(web.create_app(data.root)) as client:
+        h = auth(pair(client, data.root)["token"])
+        put = client.post("/api/v1/list/have", headers=h, json={"ingredient": "pollo", "on": True})
+        got = client.get(f"/api/v1/list?d={D(0)}", headers=h)
+    assert put.status_code == got.status_code == 200
+    assert put.json()["have"] == got.json()["have"]

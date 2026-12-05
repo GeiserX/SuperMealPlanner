@@ -572,14 +572,24 @@ def router(state) -> APIRouter:
 
     @api.post("/list/have")
     def have(body: dict, request: Request):
-        """«I have it at home»: off the lists until it is put back, or, fresh, for its keeps_days."""
+        """«I have it at home»: off the lists until it is put back, or, fresh, for its keeps_days.
+        Answers the `have` of the week's list (`d`, this week by default), as the list itself
+        gives it: a fresh mark that ends before the week's last use of it stays on that list."""
         device(request)
         ingredient = str(body.get("ingredient", "")).strip()
         if not ingredient:
             raise HTTPException(400, "ingredient is required")
         today = state.today()
         state.db.set_have(ingredient, bool(body.get("on", True)), today)
-        return {"ok": True, "have": sorted(pantry.at_home(state.data, state.db, today))}
+        return {"ok": True, "have": _week_have(_monday(_day(body.get("d"), today)))}
+
+    def _week_have(m: dt.date) -> list[str]:
+        """What a week's list keeps off as at home (shopping_list's `have`), by ingredient id."""
+        plans = Plans(state.data)
+        if not plans.shops(m):
+            return []
+        shop = shopping_list(state.data, state.db, plans, m, today=state.today())
+        return sorted(i.id for i in shop.have)
 
     # ---------------------------------------------------------------- the pantry
     @api.get("/pantry")
