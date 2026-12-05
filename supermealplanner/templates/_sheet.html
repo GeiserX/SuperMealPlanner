@@ -22,7 +22,10 @@
 
 {% macro vote(rid) %}
   {% set here = request.url.path ~ ('?' ~ request.url.query if request.url.query else '') %}
-  {% if who %}
+  {% if guest %}
+    {% set my_vote = votes.get(rid) %}
+    {% if who and my_vote %}<p class="sub">{{ (hh.people | selectattr('id', 'equalto', who) | first).name }} · {{ t('vote_like' if my_vote == 1 else 'vote_dislike') }}</p>{% endif %}
+  {% elif who %}
   <form method="post" action="/rate" class="vote">
     <input type="hidden" name="recipe" value="{{ rid }}">
     <input type="hidden" name="back" value="{{ here }}">

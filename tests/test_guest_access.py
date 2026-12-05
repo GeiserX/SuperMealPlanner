@@ -1,17 +1,54 @@
-"""A guest from outside the home sees the menu after a password, and nothing else (access.py)."""
+"""A guest can read the household pages after signing in."""
 
+import hashlib
 import secrets
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from fastapi.testclient import TestClient
 
 from supermealplanner import access
 from supermealplanner.planner import generate, plans_dir
+from supermealplanner.web import create_app
 
-from .conftest import MONDAY
+from .conftest import MONDAY, write_data
 
 GUEST = {"X-SMP-Access": "guest"}
 PW = secrets.token_urlsafe(12)  # made at run time, never a literal
+POST_EXCEPTIONS = {"/login", "/push/subscribe", "/push/unsubscribe"}
+ROUTE_PARAMS = {"rid": "merienda-a", "pid": "ana", "sid": "fictional", "device_id": 1}
+
+
+def _registered_routes():
+    with TemporaryDirectory() as root:
+        app = create_app(write_data(Path(root)))
+        return sorted(
+            (method, route.path)
+            for route in app.routes
+            for method in getattr(route, "methods", None) or ()
+        )
+
+
+ROUTES = _registered_routes()
+READS = [(method, path) for method, path in ROUTES if method in {"GET", "HEAD"}]
+WRITES = (
+    [
+        (method, path)
+        for method, path in ROUTES
+        if method not in {"GET", "HEAD"}
+        and not path.startswith("/api/")
+        and path not in POST_EXCEPTIONS
+    ]
+    + [(method, "/week") for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS")]
+    + [("POST", "/healthz"), ("POST", "/static/app.css"), ("POST", "/manifest.webmanifest")]
+)
+
+
+def _db_digest(db):
+    with db.conn() as conn:
+        dump = "\n".join(conn.iterdump()).encode()
+    return hashlib.sha256(dump).digest()
 
 
 @pytest.fixture
@@ -22,9 +59,9 @@ def app(data_dir, data, monkeypatch):
     monkeypatch.setattr(access, "WRONG_WAIT_S", 0)
     plan = generate(data, MONDAY, 4)
     plan.save(plans_dir(data) / f"{MONDAY}.yaml")
-    from supermealplanner.web import create_app
-
-    return create_app(data_dir), plan
+    app = create_app(data_dir)
+    monkeypatch.setattr(app.state.smp, "today", lambda: MONDAY)
+    return app, plan
 
 
 def _guest(app, signed=True):
@@ -53,49 +90,103 @@ def test_a_guest_without_the_password_sees_only_the_password_page(app):
     assert c.get(f"/week?d={MONDAY}", follow_redirects=False).status_code == 303
 
 
-def test_a_guest_sees_the_week_and_recipes_but_not_people_or_votes(app):
+@pytest.mark.parametrize(("method", "route"), READS)
+def test_guest_can_read_each_household_route(app, method, route):
+    web, _ = app
+    c = _guest(web)
+    path = route.format_map(ROUTE_PARAMS)
+    db = web.state.smp.db
+    before = _db_digest(db)
+    actual = c.request(method, path, params={"d": str(MONDAY)}, follow_redirects=False)
+    assert _db_digest(db) == before
+    if path.startswith("/api/") and path != "/api/v1/ping":
+        assert actual.status_code == 401  # a guest cookie grants no API access
+        return
+    expected = TestClient(web).request(
+        method, path, params={"d": str(MONDAY)}, follow_redirects=False
+    )
+    assert actual.status_code == expected.status_code
+    assert actual.status_code in {200, 301, 303}
+    if method == "HEAD":
+        assert not actual.content
+        assert "set-cookie" not in actual.headers
+    if actual.headers.get("content-type", "").startswith("text/html"):
+        assert actual.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(("method", "route"), WRITES)
+def test_signed_in_guest_cannot_write(app, method, route):
     c = _guest(app[0])
-    _, plan = app
-    week = c.get(f"/week?d={MONDAY}")
-    assert week.status_code == 200
+    path = route.format_map(ROUTE_PARAMS)
+    assert c.request(method, path, follow_redirects=False).status_code == 404
+
+
+def test_guest_sees_household_content_without_write_controls(app):
+    web, plan = app
+    db = web.state.smp.db
     rid = plan.days[0].lunch
-    assert f"/recipe/{rid}" in week.text
-    assert 'href="/list"' not in week.text and 'href="/log"' not in week.text
-    assert 'href="/?d=' not in week.text  # the day page has the people's portions
-    recipe = c.get(f"/recipe/{rid}?d={MONDAY}")
-    assert recipe.status_code == 200
-    assert "kcal ·" not in recipe.text  # no person's plate
-    assert 'action="/rate"' not in recipe.text
-    home = c.get(f"/?d={MONDAY}", follow_redirects=False)
-    assert home.status_code == 303 and home.headers["location"] == f"/week?d={MONDAY}"
+    db.rate(rid, "ana", 1, MONDAY)
+    db.set_daily("ana", MONDAY, water=2, note="Fictional log entry", binge=0)
+    db.add_weight("ana", MONDAY, 59.3)
+    db.tick(MONDAY, "aceite", True)
+    guest, household = _guest(web), TestClient(web)
+    for c in (guest, household):
+        select_person = c.get("/who/ana", follow_redirects=False)
+        assert select_person.headers["location"] == "/log"
+        assert c.cookies.get("who") == "ana"
+
+    pages = {
+        f"/recipe/{rid}?d={MONDAY}": ('action="/rate"', "kcal", "Ana", "👍 1"),
+        f"/?d={MONDAY}": ('action="/rate"', "kcal", "Ana"),
+        f"/list?d={MONDAY}": ('action="/list/have"', "AOVE"),
+        "/log": ('action="/log"', "Fictional log entry"),
+    }
+    for path, (form, *content) in pages.items():
+        home_page, guest_page = household.get(path).text, guest.get(path).text
+        assert form in home_page
+        assert (
+            "<form" not in guest_page and "<input" not in guest_page and "<button" not in guest_page
+        )
+        for value in content:
+            assert value in guest_page
+    assert 'href="/?d=' in guest.get(f"/week?d={MONDAY}").text
+    assert 'href="/list"' in guest.get(f"/week?d={MONDAY}").text
+    assert "59.3" in guest.get("/progress").text
+    assert "I like it" in guest.get(f"/recipe/{rid}?d={MONDAY}").text
+    assert 'aria-label="Bought"' in guest.get(f"/list?d={MONDAY}").text
 
 
-def test_a_guest_cannot_open_the_shopping_list_or_write_anything(app):
-    c = _guest(app[0])
-    for path in (
-        f"/list?d={MONDAY}",
-        "/tasks",
-        "/batch",
-        "/log",
-        "/progress",
-        "/who/ana",
-        "/sw.js",
-    ):
-        assert c.get(path, follow_redirects=False).status_code == 404, path
-    for path, form in (
-        ("/list/tick", {"week": str(MONDAY), "item": "aceite"}),
-        ("/list/have", {"item": "aceite"}),
-        ("/rate", {"recipe": "x", "v": "1"}),
-        ("/log", {"person": "ana"}),
-        ("/week", {}),
-    ):
-        assert c.post(path, data=form, follow_redirects=False).status_code == 404, path
+def test_guest_cookie_does_not_expose_pairing_or_device_management(app):
+    from supermealplanner import devices
+
+    web, _ = app
+    db = web.state.smp.db
+    bearer = secrets.token_urlsafe()
+    device_id = db.add_device(
+        "Fictional phone", "ana", devices.hash_secret(bearer), web.state.smp.now()
+    )
+    guest = _guest(web)
+    assert guest.get("/api/v1/devices").status_code == 401
+    assert guest.delete(f"/api/v1/devices/{device_id}").status_code == 401
+    assert guest.post("/api/v1/pair", json={"code": "invalid"}).status_code == 401
+    assert guest.get("/devices").status_code == 404
+    with_bearer = guest.get("/api/v1/devices", headers={"Authorization": f"Bearer {bearer}"})
+    assert with_bearer.status_code == 200
+    assert with_bearer.json()["devices"][0]["name"] == "Fictional phone"
+    assert bearer not in with_bearer.text
 
 
-def test_the_phone_api_keeps_its_own_tokens_for_a_guest(app):
+def test_public_routes_and_logout_still_work(app):
     c = _guest(app[0], signed=False)
     assert c.get("/api/v1/ping").status_code == 200
-    assert c.get("/api/v1/meta").status_code == 401  # a bearer, never the guest cookie
+    assert c.get("/healthz").status_code == 200
+    assert c.get("/manifest.webmanifest").status_code == 200
+    assert c.get("/static/pwa.js").status_code == 200
+    assert c.get("/sw.js", follow_redirects=False).headers["location"] == "/login"
+    signed = _guest(app[0])
+    assert signed.get("/sw.js").status_code == 200
+    assert signed.get("/logout", follow_redirects=False).headers["location"] == "/login"
+    assert signed.get("/tasks", follow_redirects=False).headers["location"] == "/login"
 
 
 def test_no_password_set_lets_no_guest_in(app, monkeypatch):
@@ -113,13 +204,13 @@ def test_a_new_password_signs_every_guest_out(app, monkeypatch):
     assert c.get(f"/week?d={MONDAY}", follow_redirects=False).status_code == 303
 
 
-def test_a_guest_never_sees_the_calendar_events(app, data):
+def test_a_guest_sees_the_calendar_events(app, data):
     c = _guest(app[0])
     plan = app[1]
-    plan.days[0].busy = ["Cita con la oncóloga"]
+    plan.days[0].busy = ["Ensayo de música"]
     plan.save(plans_dir(data) / f"{MONDAY}.yaml")
-    assert "oncóloga" in TestClient(app[0]).get(f"/week?d={MONDAY}").text  # the household does
-    assert "oncóloga" not in c.get(f"/week?d={MONDAY}").text
+    assert "Ensayo de música" in c.get(f"/week?d={MONDAY}").text
+    assert "Ensayo de música" in c.get(f"/?d={MONDAY}").text
 
 
 def test_a_kept_cookie_stops_working_after_30_days(app):
@@ -159,7 +250,7 @@ def test_tries_leave_the_window_and_the_global_cap_holds():
     assert t.blocked("new", now=11)
 
 
-def test_a_guest_never_sees_a_persons_swapped_ingredient(data_dir, monkeypatch):
+def test_a_guest_sees_the_swapped_ingredient_in_the_household_total(data_dir, monkeypatch):
     import yaml
 
     for name, fn in (
@@ -187,12 +278,10 @@ def test_a_guest_never_sees_a_persons_swapped_ingredient(data_dir, monkeypatch):
     monkeypatch.setenv("SMP_BOT", "0")
     monkeypatch.setenv("SMP_GUEST_PASSWORD", PW)
     generate(data, MONDAY, 4).save(plans_dir(data) / f"{MONDAY}.yaml")
-    from supermealplanner.web import create_app
-
     app = create_app(data_dir)
-    assert "Kéfir" in TestClient(app).get(f"/recipe/merienda-a?d={MONDAY}").text  # Ana's plate
-    page = _guest(app).get(f"/recipe/merienda-a?d={MONDAY}").text
-    assert "Yogur" in page and "Kéfir" not in page
+    path = f"/recipe/merienda-a?d={MONDAY}"
+    total = _guest(app).get(path).text.split('class="who all"', 1)[1].split("</div>", 1)[0]
+    assert "Yogur" in total and "Kéfir" in total
 
 
 @pytest.mark.parametrize("value", ["²³.abc", "9" * 400 + ".abc", ".abc", "12x.abc", ""])
@@ -201,9 +290,3 @@ def test_a_malformed_guest_cookie_goes_to_the_password_page(app, value):
     raw = f"{access.COOKIE}={value}".encode("latin-1")  # a browser may send any byte
     r = c.get(f"/week?d={MONDAY}", headers={"cookie": raw}, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/login"
-
-
-def test_a_guest_does_not_see_the_recipes_calories(app):
-    rid = app[1].days[0].lunch
-    assert "kcal" in TestClient(app[0]).get(f"/recipe/{rid}?d={MONDAY}").text
-    assert "kcal" not in _guest(app[0]).get(f"/recipe/{rid}?d={MONDAY}").text

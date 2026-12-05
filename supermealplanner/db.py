@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS pair_code (
   code_hash TEXT PRIMARY KEY, person TEXT, created TEXT NOT NULL, expires REAL NOT NULL,
   used INTEGER DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS push_subscription (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL, auth TEXT NOT NULL, created REAL NOT NULL,
+  guest_generation TEXT, guest_until REAL
+);
+CREATE TABLE IF NOT EXISTS push_delivery (
+  subscription INTEGER NOT NULL REFERENCES push_subscription(id) ON DELETE CASCADE,
+  task_key TEXT NOT NULL, PRIMARY KEY (subscription, task_key)
+);
 """
 
 HAVE = "shop.have"  # «I have it»: ingredient id -> the day it was marked (pantry.at_home)
@@ -111,6 +120,7 @@ class DB:
     def conn(self):
         c = sqlite3.connect(self.path)
         c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys = ON")
         try:
             yield c
             c.commit()
@@ -696,3 +706,123 @@ class DB:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, json.dumps(value)),
             )
+
+    def init_kv(self, key: str, value):
+        """Set a value once, even when two app workers start together."""
+        with self.conn() as c:
+            c.execute("INSERT OR IGNORE INTO kv(key, value) VALUES (?,?)", (key, json.dumps(value)))
+            return json.loads(c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()[0])
+
+    def add_push_subscription(
+        self,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+        limit: int,
+        *,
+        guest_limit: int = 20,
+        grant: tuple[str, float] | None = None,
+        previous: tuple[str, str, str] | None = None,
+    ) -> bool:
+        now = dt.datetime.now(dt.UTC).timestamp()
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")  # keep the quota check and any replacement atomic
+            row = c.execute(
+                "SELECT * FROM push_subscription WHERE endpoint=?", (endpoint,)
+            ).fetchone()
+            old = (
+                c.execute(
+                    "SELECT * FROM push_subscription WHERE endpoint=? AND p256dh=? AND auth=?",
+                    previous,
+                ).fetchone()
+                if previous
+                else None
+            )
+            generation, until = grant or (None, None)
+            if (
+                row
+                and (row["p256dh"], row["auth"]) != (p256dh, auth)
+                and (not old or old["id"] != row["id"])
+            ):
+                return False
+            existing = row or old
+            if existing:
+                if existing["guest_generation"] is None or (
+                    old and old["guest_generation"] is None
+                ):
+                    generation, until = None, None  # keep a grant given by the household
+                c.execute(
+                    "UPDATE push_subscription SET endpoint=?, p256dh=?, auth=?, "
+                    "guest_generation=?, guest_until=? WHERE id=?",
+                    (endpoint, p256dh, auth, generation, until, existing["id"]),
+                )
+                if row and old and row["id"] != old["id"]:
+                    c.execute(
+                        "INSERT OR IGNORE INTO push_delivery(subscription, task_key) "
+                        "SELECT ?, task_key FROM push_delivery WHERE subscription=?",
+                        (row["id"], old["id"]),
+                    )
+                    c.execute("DELETE FROM push_subscription WHERE id=?", (old["id"],))
+                return True
+
+            count, guests = c.execute(
+                "SELECT COUNT(*), COUNT(guest_generation) FROM push_subscription"
+            ).fetchone()
+            if count >= limit or (grant and guests >= guest_limit):
+                return False
+            c.execute(
+                "INSERT INTO push_subscription(endpoint, p256dh, auth, created, "
+                "guest_generation, guest_until) VALUES (?, ?, ?, ?, ?, ?)",
+                (endpoint, p256dh, auth, now, generation, until),
+            )
+            return True
+
+    def expire_guest_push(self, generation: str | None, now: float) -> None:
+        with self.conn() as c:
+            c.execute(
+                "DELETE FROM push_subscription WHERE guest_generation IS NOT NULL "
+                "AND (guest_generation IS NOT ? OR guest_until <= ?)",
+                (generation, now),
+            )
+
+    def remove_push_subscription(self, endpoint: str, p256dh: str, auth: str) -> None:
+        with self.conn() as c:
+            c.execute(
+                "DELETE FROM push_subscription WHERE endpoint=? AND p256dh=? AND auth=?",
+                (endpoint, p256dh, auth),
+            )
+
+    def drop_push_subscription(self, subscription: dict) -> None:
+        with self.conn() as c:
+            c.execute(
+                "DELETE FROM push_subscription WHERE id=? AND endpoint=? AND p256dh=? AND auth=?",
+                tuple(subscription[k] for k in ("id", "endpoint", "p256dh", "auth")),
+            )
+
+    def has_push_subscriptions(self) -> bool:
+        with self.conn() as c:
+            return c.execute("SELECT 1 FROM push_subscription LIMIT 1").fetchone() is not None
+
+    def pending_push(self, key: str, at: float) -> list[dict]:
+        with self.conn() as c:
+            rows = c.execute(
+                "SELECT id, endpoint, p256dh, auth FROM push_subscription s WHERE created <= ? "
+                "AND NOT EXISTS (SELECT 1 FROM push_delivery d "
+                "WHERE d.subscription=s.id AND d.task_key=?)",
+                (at, key),
+            )
+            return [dict(r) for r in rows]
+
+    def claim_push(self, subscription: dict, key: str, generation: str | None = None) -> bool:
+        """Reserve one attempt while the subscription and its guest grant are still current."""
+        now = dt.datetime.now(dt.UTC).timestamp()
+        address = tuple(subscription[k] for k in ("id", "endpoint", "p256dh", "auth"))
+        with self.conn() as c:
+            row = c.execute(
+                "INSERT INTO push_delivery(subscription, task_key) "
+                "SELECT id, ? FROM push_subscription WHERE id=? AND endpoint=? AND p256dh=? AND auth=? "
+                "AND (guest_generation IS NULL OR (guest_generation=? AND guest_until>?)) "
+                "ON CONFLICT(subscription, task_key) DO NOTHING",
+                (key, *address, generation, now),
+            )
+            return row.rowcount == 1

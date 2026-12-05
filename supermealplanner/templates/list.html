@@ -21,11 +21,13 @@
     <summary><h3>{{ section_label(section) }}</h3></summary>
     <ul class="check">
     {% for line in ticked_last(lines, ticked) %}
-      <li data-pos="{{ lines.index(line) }}"><label><input type="checkbox" data-item="{{ line.ingredient.id }}"{{ ' checked' if line.ingredient.id in ticked }}>
+      <li data-pos="{{ lines.index(line) }}"><{{ 'div' if guest else 'label' }} class="check-row{{ ' bought' if guest and line.ingredient.id in ticked }}">
+        {% if guest %}{% if line.ingredient.id in ticked %}<span aria-label="{{ t('shopping_bought') }}">✓</span>{% endif %}
+        {% else %}<input type="checkbox" data-item="{{ line.ingredient.id }}"{{ ' checked' if line.ingredient.id in ticked }}>{% endif %}
         <span class="name">{% if line.pick %}{% if line.pick.product.url %}<a href="{{ line.pick.product.url }}" target="_blank" rel="noopener">{{ line.pick.text(t) }}</a>{% else %}{{ line.pick.text(t) }}{% endif %}<br><small>{{ line.ingredient.name }} · {{ line.amount }}</small>{% else %}{{ line.ingredient.name }}{% endif %}
         {% if line.alternative %}<br><small class="alt">{{ t('shopping_alt', store=shop.labels.get(line.alternative.store, line.alternative.store), product=line.alternative.text(t)) }}</small>{% endif %}</span>
-        {% if not line.pick %}<span class="qty">{{ line.amount }}</span>{% endif %}</label>
-        <form method="post" action="/list/have" class="have"><input type="hidden" name="item" value="{{ line.ingredient.id }}"><input type="hidden" name="back" value="{{ here }}"><button>{{ t('shopping_have') }}</button></form></li>
+        {% if not line.pick %}<span class="qty">{{ line.amount }}</span>{% endif %}</{{ 'div' if guest else 'label' }}>
+        {% if not guest %}<form method="post" action="/list/have" class="have"><input type="hidden" name="item" value="{{ line.ingredient.id }}"><input type="hidden" name="back" value="{{ here }}"><button>{{ t('shopping_have') }}</button></form>{% endif %}</li>
     {% endfor %}
     </ul>
     </details>
@@ -38,7 +40,7 @@
   <ul class="check">
   {% for ing in shop.have %}
     <li><span class="name">{{ ing.name }}</span>
-      <form method="post" action="/list/have" class="have"><input type="hidden" name="item" value="{{ ing.id }}"><input type="hidden" name="on" value="0"><input type="hidden" name="back" value="{{ here }}"><button>{{ t('shopping_have_back') }}</button></form></li>
+      {% if not guest %}<form method="post" action="/list/have" class="have"><input type="hidden" name="item" value="{{ ing.id }}"><input type="hidden" name="on" value="0"><input type="hidden" name="back" value="{{ here }}"><button>{{ t('shopping_have_back') }}</button></form>{% endif %}</li>
   {% endfor %}
   </ul>
 </section>
@@ -58,6 +60,7 @@
   {% else %}<p class="empty">{{ t('pantry_empty') }}</p>{% endif %}
   <p class="sub">{{ t('pantry_note') }}</p>
 </section>
+{% if not guest %}
 <script>
 (function () {
   var folds = document.querySelectorAll('details[data-fold]');
@@ -99,4 +102,5 @@ document.querySelectorAll('input[data-item]').forEach(function (b) {
   });
 });
 </script>
+{% endif %}
 {% endblock %}

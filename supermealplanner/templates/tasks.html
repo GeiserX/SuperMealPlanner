@@ -5,6 +5,10 @@
   <h1>{{ t('tasks_title', date=t.date(monday, False)) }}</h1>
   <a href="/tasks?d={{ next }}" aria-label="next week">›</a>
 </header>
+<button type="button" id="task-push" aria-pressed="false" aria-describedby="push-status" hidden
+  data-key="{{ push_key }}" data-denied="{{ t('push_denied') }}" data-error="{{ t('push_error') }}">{{ t('push_toggle') }}</button>
+<p class="sub" id="push-status" role="status" hidden></p>
+<p class="sub" id="push-ios" hidden>{{ t('push_ios', app=t('app_short')) }}</p>
 {% for day, items in rows %}
 <section class="meal{{ ' today' if day == today }}">
   <h2><a href="/?d={{ day }}">{{ t.date(day) | capitalize }}</a></h2>

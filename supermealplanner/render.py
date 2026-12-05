@@ -108,6 +108,11 @@ def to_html(md):
     return s.strip()
 
 
+def link_labels(text):
+    """The text of the same links that links_html makes clickable."""
+    return _LINK.sub(lambda m: m.group(1), text)
+
+
 def links_html(text):
     """Plain `text` as Telegram HTML where only `[text](https://...)` becomes a link: everything else
     is escaped and stays as written, so a reminder's names never turn bold or italic."""

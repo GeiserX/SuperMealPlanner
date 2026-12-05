@@ -476,8 +476,16 @@ change_task_done: "hecho"
 change_task_not_done: "no hecho"
 change_task_unknown: "respuesta retirada"
 change_part_tasks: lo que se ha hecho
-guest_intro: "Escribe la contraseña que te han dado para ver el menú."
+guest_intro: "Escribe la contraseña que te han dado para abrir el plan de la casa."
 guest_password: Contraseña
-guest_enter: Ver el menú
+guest_enter: Abrir el plan
 guest_wrong: "Esa contraseña no es correcta."
 guest_too_many: "Demasiadas contraseñas incorrectas. Vuelve a intentarlo dentro de 15 minutos."
+guest_logout: Cerrar sesión
+shopping_bought: Comprado
+log_choose_person: Elige a una persona para ver su registro.
+log_no_entry: No hay ninguna anotación para hoy.
+push_toggle: Avisarme
+push_denied: Permite las notificaciones para este sitio en los ajustes del navegador.
+push_error: No se han podido cambiar las notificaciones. Inténtalo de nuevo.
+push_ios: Con iOS o iPadOS 16.4 o posterior, añade {app} a la pantalla de inicio y ábrela desde allí para activar las notificaciones.

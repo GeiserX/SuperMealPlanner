@@ -4,8 +4,25 @@
 <p class="whoami">
 {% for p in hh.people %}<a class="{{ 'on' if who == p.id }}" href="/who/{{ p.id }}">{{ p.name }}</a>{% endfor %}
 </p>
-{% if ok %}<p class="note">{{ t('saved') }}</p>{% endif %}
-{% if not who %}<p class="empty">{{ t('who_are_you') }}</p>{% else %}
+{% if ok and not guest %}<p class="note">{{ t('saved') }}</p>{% endif %}
+{% if not who %}<p class="empty">{{ t('log_choose_person' if guest else 'who_are_you') }}</p>
+{% elif guest %}
+  {% if today_row %}
+  <section class="meal">
+    <h2>{{ t.date(day) | capitalize }}</h2>
+    <dl class="log-values">
+    {% for k in ['hunger', 'craving', 'nausea', 'water', 'binge', 'stool', 'pills_lunch', 'note'] %}
+      {% set value = today_row[k] %}
+      {% if value is not none and value != '' %}
+      <dt>{{ t('field_' + k) }}</dt>
+      <dd>{{ t('yes' if value else 'no') if k in ['binge', 'stool', 'pills_lunch'] else value }}</dd>
+      {% endif %}
+    {% endfor %}
+    </dl>
+  </section>
+  {% else %}<p class="empty">{{ t('log_no_entry') }}</p>{% endif %}
+  <p class="sub">{{ t('log_binge_note') }}</p>
+{% else %}
 <form method="post" action="/log" class="log">
   <input type="hidden" name="person" value="{{ who }}">
   <label>{{ t('field_day') }} <input type="date" name="day" value="{{ day }}"></label>
