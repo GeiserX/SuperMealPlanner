@@ -47,6 +47,27 @@ def test_plan_is_deterministic(data):
     assert a == b
 
 
+@pytest.mark.parametrize("shared_recipe", [False, True])
+def test_draw_uses_season_of_every_batch_lunch_serving(data, shared_recipe):
+    start = dt.date(2026, 10, 26)
+    saturday = dt.date(2026, 10, 31)
+    sunday = dt.date(2026, 11, 1)
+    data.household.batch.preferred_days = ["wednesday", "friday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    for r in data.recipes.values():
+        if "lunch" in r.meals and r.kind == "batch":
+            r.season = [10]
+    data.recipes["pollo-2"].season = [10, 11] if shared_recipe else [11]
+
+    plan = generate(data, start, weeks=1)
+
+    for d in plan.days:
+        assert data.recipes[d.lunch].in_season(d.date.month), (d.date, d.lunch)
+    assert plan.day(sunday).lunch_cook == plan.day(saturday).lunch_cook
+    assert (plan.day(sunday).lunch == plan.day(saturday).lunch) == shared_recipe
+
+
 def test_plan_roundtrips_yaml(data, tmp_path):
     from supermealplanner.planner import load_plan
 

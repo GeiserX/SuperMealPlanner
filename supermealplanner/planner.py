@@ -676,6 +676,17 @@ def _draft(
     if redraw_from is not None:
         dates = [d for d in dates if d >= redraw_from or d in eaten]
 
+    def meal_recipes(meal: str, kinds: set[str], serving_dates: list[dt.date]) -> list[Recipe]:
+        months = {d.month for d in serving_dates}
+        return [
+            r
+            for r in data.recipes.values()
+            if r.kind in kinds
+            and not r.has("side")
+            and all(r.in_season(month) for month in months)
+            and _eligible(data, r, meal, None)
+        ]
+
     # sessions and the lunches each covers
     sessions: list[Session] = []
     for w in range(weeks):
@@ -720,7 +731,17 @@ def _draft(
             )
             sessions[i] = s
         for j in range(0, len(covered), 2):
-            slots.append(_Slot("lunch", covered[j : j + 2], s.date, s))
+            pair = covered[j : j + 2]
+            if len(pair) == 2 and pair[0].month != pair[1].month:
+                kinds = {"batch", "quick"} if s.morning else {"batch"}
+                gap = (pair[-1] - s.date).days
+                if not any(
+                    gap <= r.fridge_days or r.freezes for r in meal_recipes("lunch", kinds, pair)
+                ):
+                    # When no dish fits both months, cook separate dishes in the same session.
+                    slots.extend(_Slot("lunch", [d], s.date, s) for d in pair)
+                    continue
+            slots.append(_Slot("lunch", pair, s.date, s))
     # Count only sessions that cook a lunch. Pauses can move a cook to the first day back.
     session_dates = set()
     for slot in slots:
@@ -787,11 +808,8 @@ def _draft(
         gap_max = max((x - slot.cook).days for x in slot.dates)
         eligible = [
             r
-            for r in data.recipes.values()
-            if r.kind in need_kind
-            and not r.has("side")
-            and _eligible(data, r, slot.meal, month)
-            and (slot.session is not None or can_prepare(r, d0))
+            for r in meal_recipes(slot.meal, need_kind, slot.dates)
+            if slot.session is not None or can_prepare(r, d0)
         ]
         cands = []
         for r in eligible:
