@@ -344,8 +344,13 @@ def _put_lunch(plan: Plan, day: Day, recipe: str, cook: dt.date) -> None:
 
 
 def _salad(data: Data, day: Day) -> None:
-    """Keep the daily salad when a main dish changed: add a side salad if neither main is one."""
-    if not data.household.rules.salad_daily or day.side or has_main_salad(data, day):
+    """Keep an automatic side only when the main dishes still need a salad."""
+    if has_main_salad(data, day):
+        if day.side and day.side == day.auto_side:
+            day.side = day.auto_side = None
+            day.swaps = [x for x in day.swaps if x.meal != "side"]
+        return
+    if not data.household.rules.salad_daily or day.side:
         return
     sides = sorted(
         r.id

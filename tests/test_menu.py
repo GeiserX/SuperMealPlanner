@@ -13,6 +13,7 @@ from supermealplanner.i18n import Translator
 from supermealplanner.model import Ahead, load
 from supermealplanner.planner import (
     Plans,
+    Swap,
     ahead_session_dates,
     generate,
     load_plan,
@@ -166,6 +167,48 @@ def test_a_menu_change_that_breaks_a_hard_rule_is_refused_and_nothing_is_written
     ):
         with pytest.raises(menu.MenuError, match=why):
             menu.parse(raw, data)
+
+
+def _plan_with_side_swap(data, manual):
+    plan = generate(data, MONDAY)
+    day = next(d for d in plan.days if d.side and d.side == d.auto_side)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    plan.save(path)
+    if manual:
+        menu.apply(
+            data, [menu.Op("set", {"date": day.date, "meal": "side", "recipe": day.side})], MONDAY
+        )
+        plan = load_plan(path)
+        day = plan.day(day.date)
+    day.swaps.append(Swap("side", data.recipes[day.side].ingredients[0].id, "tomate"))
+    plan.save(path)
+    return plan, day, path
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_set_dinner_to_a_salad_drops_the_automatic_side(data, manual):
+    _, day, path = _plan_with_side_swap(data, manual)
+    menu.apply(
+        data,
+        [menu.Op("set", {"date": day.date, "meal": "dinner", "recipe": "ensalada-3"})],
+        MONDAY,
+    )
+    result = load_plan(path).day(day.date)
+    assert result.side == (day.side if manual else None)
+    assert result.auto_side is None
+    assert result.swaps == (day.swaps if manual else [])
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_swap_dinner_onto_a_salad_day_drops_the_automatic_side(data, manual):
+    plan, day, path = _plan_with_side_swap(data, manual)
+    salad = next(d for d in plan.days if data.recipes[d.dinner].has("salad") and not d.side)
+    menu.apply(data, [menu.Op("swap", {"a": day.date, "b": salad.date, "meal": "dinner"})], MONDAY)
+    result = load_plan(path).day(day.date)
+    assert result.dinner == salad.dinner
+    assert result.side == (day.side if manual else None)
+    assert result.auto_side is None
+    assert result.swaps == (day.swaps if manual else [])
 
 
 # ---------------------------------------------------------------- pause
