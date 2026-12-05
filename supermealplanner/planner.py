@@ -252,11 +252,18 @@ def _cook_after_pause(cook: dt.date, eat: dt.date, hidden: set[dt.date]) -> dt.d
 class Plans:
     """The plans on disk, read once, and each day as the household sees it (paused days hidden)."""
 
-    def __init__(self, data: Data):
+    def __init__(self, data: Data, plan: Plan | None = None):
+        """plan: a caller's own copy of one plan (as on disk, paused days hidden, or not saved
+        yet), read as given in place of the plan on disk that starts the same day."""
         self.data = data
         self.paused = paused_days(data)
         self.raw = [load_plan(p) for p in sorted(plans_dir(data).glob("*.yaml"))]
         self._seen: dict[int, Plan] = {}
+        if plan is not None:
+            self.raw = sorted(
+                [p for p in self.raw if p.start != plan.start] + [plan], key=lambda p: p.start
+            )
+            self._seen[next(i for i, p in enumerate(self.raw) if p is plan)] = plan
 
     def _best(self, day: dt.date) -> int | None:
         best = None
@@ -315,6 +322,23 @@ class Plans:
         cooking for days their plan still covers), earliest first: what a dish's session step
         can count on."""
         return [x for x in ahead_session_dates(day) if x not in self.paused and self.sessions_on(x)]
+
+    def cooking(self, days: set[dt.date]) -> Plan:
+        """What some days cook and eat, from every plan, as one plan: every session on them
+        (sessions_on: one before its own plan starts too, each dish only for the days its plan
+        still covers) and each day they cook for or eat on as the newest plan covering it has it,
+        so each dish keeps its own plan's swaps. The shopping list and the pantry read this
+        (portions.servings_on). Its start and weeks only frame those days."""
+        sessions = [s for d in sorted(days) for _, s in self.sessions_on(d)]
+        dates = sorted(set(days) | {e for s in sessions for x in s.dishes for e in x.eat})
+        start = dates[0] if dates else dt.date.min
+        return Plan(
+            start=start,
+            weeks=(dates[-1] - start).days // 7 + 1 if dates else 0,
+            seed=0,
+            days=[d for x in dates if (d := self.day(x))],
+            sessions=sessions,
+        )
 
 
 MEALS = ("breakfast", "lunch", "side", "snack", "dinner")  # in eating order
@@ -724,7 +748,8 @@ def _draft(
                 score += 0.8 * r.has("light") - 0.8 * r.has("hearty")
             elif phase == "late":
                 score += 0.4 * r.has("hearty")
-            if any(x.weekday() == 6 for x in slot.dates):
+            # a guest dish on Sundays, and wherever the household has guests at this meal
+            if any(x.weekday() == 6 or hh.guests_at(x, slot.meal) for x in slot.dates):
                 score += 0.6 * r.has("guests")
             score += LIKED * min(ratings.get(r.id, 0), 2)
             cands.append((score, r.id))
