@@ -20,8 +20,9 @@ Everything else follows from the plan and the data, the same way every time:
 
 «I have it» (db.have) is at home in an amount nobody counted, never used up, and off the lists
 while it holds (at_home): for good on an ingredient that keeps, for its `keeps_days` from the day
-it was marked on a fresh one. Fresh food marked once must not stay off every list after it was
-eaten: the list asks for it again, and marking it again keeps it off again.
+it was marked on a fresh one, and off a week's list only if it still holds on the last day that
+week uses it. Fresh food marked once must not stay off every list after it was eaten: the list
+asks for it again, and marking it again keeps it off again.
 """
 
 from __future__ import annotations
@@ -77,21 +78,25 @@ class Item:
     frozen_amount: str = ""  # the same, as the page writes it
 
 
-def at_home(data: Data, db: DB, today: dt.date) -> set[str]:
+def at_home(data: Data, db: DB, today: dt.date, last: dict[str, dt.date] | None = None) -> set[str]:
     """What «I have it» keeps off the lists today. An ingredient without `keeps_days` stays until
     someone puts it back; a fresh one, `keeps_days` from the day it was marked. A fresh mark with
-    no day (kept from before the day was stored) no longer holds."""
+    no day (kept from before the day was stored) no longer holds.
+
+    last: the last day a week's list uses each ingredient (portions.last_use). A fresh mark then
+    keeps it off that list only if it still holds on that day: a mark that goes off on Wednesday
+    does not cover Saturday's dish."""
     out = set()
     for iid, day in db.have_marks().items():
         ing = data.ingredients.get(iid)
         if ing is None:
             continue
-        if (
-            ing.keeps_days is None
-            or day
-            and today < dt.date.fromisoformat(day) + dt.timedelta(days=ing.keeps_days)
-        ):
+        if ing.keeps_days is None:
             out.add(iid)
+        elif day:
+            ends = dt.date.fromisoformat(day) + dt.timedelta(days=ing.keeps_days)
+            if today < ends and (last or {}).get(iid, today) < ends:
+                out.add(iid)
     return out
 
 
@@ -148,12 +153,9 @@ class Walk:
 
     def uses(self, d: dt.date) -> dict[str, float]:
         if d not in self._uses:
-            plan = self.plans.plan(d)
-            self._uses[d] = (
-                ingredients_of(self.data, servings_on(self.data, self.db, plan, {d}, self.kcal))
-                if plan
-                else {}
-            )
+            # every plan's sessions that day, one before its own plan starts too
+            servings = servings_on(self.data, self.db, self.plans, {d}, self.kcal)
+            self._uses[d] = ingredients_of(self.data, servings)
         return self._uses[d]
 
     def run(

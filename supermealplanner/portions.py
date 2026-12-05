@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 
 from .db import DB
 from .model import WEEKDAYS, Data, Ingredient, Recipe
-from .planner import MEALS, Plan, Session, served
+from .planner import MEALS, Plan, Plans, Session, served
 from .targets import current_kcal, day_factor
 
 MEAL_ORDER = MEALS
@@ -296,7 +296,7 @@ class Shopping:
 
 
 def servings_by_eater(
-    data: Data, db: DB, plan: Plan, monday: dt.date
+    data: Data, db: DB, plan: Plan | Plans, monday: dt.date
 ) -> dict[str, dict[str, float]]:
     """Reference servings to buy per recipe and eater (person id, or "guests") for the week
     starting `monday`.
@@ -330,11 +330,21 @@ def recipe_of(data: Data, key: str) -> Recipe | None:
 
 
 def servings_on(
-    data: Data, db: DB, plan: Plan, days: set[dt.date], kcal: dict[str, float] | None = None
+    data: Data,
+    db: DB,
+    plan: Plan | Plans,
+    days: set[dt.date],
+    kcal: dict[str, float] | None = None,
 ) -> dict[str, dict[str, float]]:
     """servings_by_eater for any set of days: the lunch dishes cooked on them, every other meal
     eaten on them. One day's is what is cooked that day, which the pantry takes its food from. A
-    meal with ingredient swaps counts under its own key (Served; recipe_of reads it)."""
+    meal with ingredient swaps counts under its own key (Served; recipe_of reads it).
+
+    Every plan counts (Plans.cooking): a session before its own plan starts is bought in the week
+    it is cooked, and a dish only for the days its plan still covers. A Plan given is read as
+    given in place of the one on disk that starts the same day."""
+    plans = plan if isinstance(plan, Plans) else Plans(data, plan)
+    plan = plans.cooking(days)
     hh = data.household
     kcal = kcal or {p.id: current_kcal(db, p) for p in hh.people}  # read once, not per meal
     total: dict[str, dict[str, float]] = {}
@@ -376,9 +386,22 @@ def servings_for_week(data: Data, db: DB, plan: Plan, monday: dt.date) -> dict[s
     }
 
 
-def needs(data: Data, db: DB, plan: Plan, monday: dt.date) -> dict[str, float]:
+def needs(data: Data, db: DB, plan: Plan | Plans, monday: dt.date) -> dict[str, float]:
     """Ingredient quantities for the week, in each ingredient's unit, with each person's swaps."""
     return ingredients_of(data, servings_by_eater(data, db, plan, monday))
+
+
+def last_use(data: Data, db: DB, plan: Plan | Plans, monday: dt.date) -> dict[str, dt.date]:
+    """The last day of the week starting `monday` that uses each ingredient the week's list buys:
+    the day a lunch is cooked, the day any other meal is eaten (servings_on, one day at a time)."""
+    plans = plan if isinstance(plan, Plans) else Plans(data, plan)
+    kcal = {p.id: current_kcal(db, p) for p in data.household.people}
+    out: dict[str, dt.date] = {}
+    for i in range(7):
+        d = monday + dt.timedelta(days=i)
+        for iid in ingredients_of(data, servings_on(data, db, plans, {d}, kcal)):
+            out[iid] = d
+    return out
 
 
 def ingredients_of(data: Data, servings: dict[str, dict[str, float]]) -> dict[str, float]:
@@ -424,7 +447,8 @@ def shopping_list(
     groups: dict[str, dict[str, list[ShopLine]]] = {}
     from .pantry import at_home as holding
 
-    at_home = holding(data, db, today or monday)
+    plans = Plans(data, plan)
+    at_home = holding(data, db, today or monday, last_use(data, db, plans, monday))
     have: list[Ingredient] = []
     stocked: list[Ingredient] = []
     if today is not None:
@@ -434,7 +458,7 @@ def shopping_list(
     else:
         in_pantry = set()
     for iid, q in sorted(
-        needs(data, db, plan, monday).items(), key=lambda kv: data.ingredients[kv[0]].name
+        needs(data, db, plans, monday).items(), key=lambda kv: data.ingredients[kv[0]].name
     ):
         ing = data.ingredients[iid]
         if iid in at_home:
