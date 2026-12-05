@@ -193,3 +193,17 @@ def test_a_guest_never_sees_a_persons_swapped_ingredient(data_dir, monkeypatch):
     assert "Kéfir" in TestClient(app).get(f"/recipe/merienda-a?d={MONDAY}").text  # Ana's plate
     page = _guest(app).get(f"/recipe/merienda-a?d={MONDAY}").text
     assert "Yogur" in page and "Kéfir" not in page
+
+
+@pytest.mark.parametrize("value", ["²³.abc", "9" * 400 + ".abc", ".abc", "12x.abc", ""])
+def test_a_malformed_guest_cookie_goes_to_the_password_page(app, value):
+    c = _guest(app[0], signed=False)
+    raw = f"{access.COOKIE}={value}".encode("latin-1")  # a browser may send any byte
+    r = c.get(f"/week?d={MONDAY}", headers={"cookie": raw}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+
+
+def test_a_guest_does_not_see_the_recipes_calories(app):
+    rid = app[1].days[0].lunch
+    assert "kcal" in TestClient(app[0]).get(f"/recipe/{rid}?d={MONDAY}").text
+    assert "kcal" not in _guest(app[0]).get(f"/recipe/{rid}?d={MONDAY}").text

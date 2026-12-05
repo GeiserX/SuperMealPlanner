@@ -4,7 +4,7 @@
 {% block main %}
 <header class="bar"><a href="javascript:history.back()">‹</a><h1>{{ r.name }}</h1><span></span></header>
 <p class="sub">{{ t('recipe_minutes', n=r.minutes) }} · {% if r.kind == 'batch' %}{{ t('recipe_batch', n=r.fridge_days) }}{% if r.freezes %}{{ t('recipe_freezes') }}{% endif %}{% else %}{{ t('recipe_' + r.kind) }}{% endif %}
- · {{ t('recipe_reference', kcal=r.nutrition.kcal | int, protein=r.nutrition.protein_g | int) }}</p>
+{% if not guest %} · {{ t('recipe_reference', kcal=r.nutrition.kcal | int, protein=r.nutrition.protein_g | int) }}{% endif %}</p>
 {% if guest %}
 {{ together(total) }}
 {% else %}

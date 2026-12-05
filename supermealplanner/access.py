@@ -32,6 +32,7 @@ WRONG_WAIT_S = 1.0  # each wrong password costs a second, so guessing is slow
 
 # what a signed-in guest may open (GET and HEAD only)
 _GUEST_PAGES = re.compile(r"^/(week|recipe/[^/]+|receta/[^/]+)$")
+_ISSUED = re.compile(r"[0-9]{1,12}")
 _OPEN = re.compile(r"^/(static/.*|healthz|manifest\.webmanifest|login|logout)$")
 
 
@@ -56,7 +57,7 @@ def signed_in(cookies, now: float | None = None) -> bool:
     pw = password()
     got = cookies.get(COOKIE, "")
     issued, _, _ = got.partition(".")
-    if not pw or not issued.isdigit():
+    if not pw or not _ISSUED.fullmatch(issued):  # ASCII digits, a sane length: never a 500
         return False
     age = (time.time() if now is None else now) - int(issued)
     if not -60 <= age <= COOKIE_DAYS * 86400:
