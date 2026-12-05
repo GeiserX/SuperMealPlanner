@@ -22,6 +22,8 @@ import hashlib
 import hmac
 import os
 import re
+import time
+from collections import deque
 
 HEADER = "x-smp-access"
 COOKIE = "smp_guest"
@@ -41,14 +43,62 @@ def password() -> str:
     return os.environ.get("SMP_GUEST_PASSWORD", "")
 
 
-def token(pw: str) -> str:
-    return hmac.new(pw.encode(), b"smp-guest-v1", hashlib.sha256).hexdigest()
+def token(pw: str, issued: int | None = None) -> str:
+    """The cookie: when it was issued and an HMAC of that time under the password."""
+    issued = int(time.time()) if issued is None else issued
+    mac = hmac.new(pw.encode(), f"smp-guest-v1.{issued}".encode(), hashlib.sha256).hexdigest()
+    return f"{issued}.{mac}"
 
 
-def signed_in(cookies) -> bool:
+def signed_in(cookies, now: float | None = None) -> bool:
+    """A cookie from this password, issued in the last COOKIE_DAYS: the server checks the age,
+    so a kept cookie value stops working even if the browser never drops it."""
     pw = password()
     got = cookies.get(COOKIE, "")
-    return bool(pw) and bool(got) and hmac.compare_digest(token(pw), got)
+    issued, _, _ = got.partition(".")
+    if not pw or not issued.isdigit():
+        return False
+    age = (time.time() if now is None else now) - int(issued)
+    if not -60 <= age <= COOKIE_DAYS * 86400:
+        return False
+    return hmac.compare_digest(token(pw, int(issued)), got)
+
+
+class Tries:
+    """Wrong passwords in the last WINDOW_S: at most PER_CLIENT from one address and GLOBAL from
+    everyone, then the password page refuses until the oldest try leaves the window. A guest
+    already signed in is not affected."""
+
+    WINDOW_S = 15 * 60
+    PER_CLIENT = 10
+    GLOBAL = 50
+
+    def __init__(self) -> None:
+        self.wrong: dict[str, deque[float]] = {}
+        self.all: deque[float] = deque()
+
+    def _trim(self, q: deque[float], now: float) -> deque[float]:
+        while q and q[0] <= now - self.WINDOW_S:
+            q.popleft()
+        return q
+
+    def blocked(self, client: str, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        mine = self._trim(self.wrong.get(client, deque()), now)
+        return len(mine) >= self.PER_CLIENT or len(self._trim(self.all, now)) >= self.GLOBAL
+
+    def fail(self, client: str, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        self.wrong.setdefault(client, deque()).append(now)
+        self.all.append(now)
+        for k in [k for k, q in self.wrong.items() if not self._trim(q, now)]:
+            del self.wrong[k]
+
+
+def client(headers, fallback: str) -> str:
+    """The guest's address: the last X-Forwarded-For entry, the one our proxy added."""
+    xff = headers.get("x-forwarded-for", "")
+    return xff.rsplit(",", 1)[-1].strip() or fallback
 
 
 def right_password(given: str) -> bool:

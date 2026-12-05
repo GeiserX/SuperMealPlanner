@@ -481,3 +481,4 @@ guest_intro: "Write the password you were given to see the menu."
 guest_password: Password
 guest_enter: See the menu
 guest_wrong: "That password is not right."
+guest_too_many: "Too many wrong passwords. Try again in 15 minutes."

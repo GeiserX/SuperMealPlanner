@@ -480,3 +480,4 @@ guest_intro: "Escribe la contraseña que te han dado para ver el menú."
 guest_password: Contraseña
 guest_enter: Ver el menú
 guest_wrong: "Esa contraseña no es correcta."
+guest_too_many: "Demasiadas contraseñas incorrectas. Vuelve a intentarlo dentro de 15 minutos."

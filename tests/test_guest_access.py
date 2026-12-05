@@ -120,3 +120,76 @@ def test_a_guest_never_sees_the_calendar_events(app, data):
     plan.save(plans_dir(data) / f"{MONDAY}.yaml")
     assert "oncóloga" in TestClient(app[0]).get(f"/week?d={MONDAY}").text  # the household does
     assert "oncóloga" not in c.get(f"/week?d={MONDAY}").text
+
+
+def test_a_kept_cookie_stops_working_after_30_days(app):
+    import time
+
+    c = _guest(app[0], signed=False)
+    old = access.token(PW, int(time.time()) - (access.COOKIE_DAYS * 86400 + 60))
+    c.cookies.set(access.COOKIE, old)
+    assert c.get(f"/week?d={MONDAY}", follow_redirects=False).status_code == 303
+    fresh = access.token(PW, int(time.time()) - 86400)
+    c.cookies.set(access.COOKIE, fresh)
+    assert c.get(f"/week?d={MONDAY}", follow_redirects=False).status_code == 200
+
+
+def test_too_many_wrong_passwords_lock_the_page_even_for_the_right_one(app):
+    c = _guest(app[0], signed=False)
+    c.headers["X-Forwarded-For"] = "203.0.113.7"
+    for _ in range(access.Tries.PER_CLIENT):
+        r = c.post("/login", data={"password": PW[::-1]}, follow_redirects=False)
+        assert r.headers["location"] == "/login?wrong=1"
+    r = c.post("/login", data={"password": PW}, follow_redirects=False)
+    assert r.headers["location"] == "/login?wrong=2" and access.COOKIE not in r.cookies
+    other = _guest(app[0], signed=False)
+    other.headers["X-Forwarded-For"] = "198.51.100.9"
+    r = other.post("/login", data={"password": PW}, follow_redirects=False)
+    assert r.headers["location"] == "/week"  # another address still gets in
+
+
+def test_tries_leave_the_window_and_the_global_cap_holds():
+    t = access.Tries()
+    for i in range(t.PER_CLIENT):
+        t.fail("a", now=0)
+    assert t.blocked("a", now=1) and not t.blocked("b", now=1)
+    assert not t.blocked("a", now=t.WINDOW_S + 1)
+    for i in range(t.GLOBAL):
+        t.fail(f"x{i}", now=10)
+    assert t.blocked("new", now=11)
+
+
+def test_a_guest_never_sees_a_persons_swapped_ingredient(data_dir, monkeypatch):
+    import yaml
+
+    for name, fn in (
+        (
+            "ingredients.yaml",
+            lambda ing: ing.update(
+                kefir={"name": "Kéfir", "section": "lacteos-huevos", "unit": "g"}
+            ),
+        ),
+        (
+            "household.yaml",
+            lambda hh: next(p for p in hh["people"] if p["id"] == "ana").update(
+                swaps={"yogur": "kefir"}
+            ),
+        ),
+    ):
+        path = data_dir / name
+        raw = yaml.safe_load(path.read_text())
+        fn(raw)
+        path.write_text(yaml.safe_dump(raw, allow_unicode=True))
+    from supermealplanner.model import load
+
+    data = load(data_dir)
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setenv("SMP_BOT", "0")
+    monkeypatch.setenv("SMP_GUEST_PASSWORD", PW)
+    generate(data, MONDAY, 4).save(plans_dir(data) / f"{MONDAY}.yaml")
+    from supermealplanner.web import create_app
+
+    app = create_app(data_dir)
+    assert "Kéfir" in TestClient(app).get(f"/recipe/merienda-a?d={MONDAY}").text  # Ana's plate
+    page = _guest(app).get(f"/recipe/merienda-a?d={MONDAY}").text
+    assert "Yogur" in page and "Kéfir" not in page
