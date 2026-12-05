@@ -330,3 +330,29 @@ def test_draw_reads_the_calendar_before_the_plan_starts(
     assert earlier_dates == [FRIDAY]
     first = plan_for(data, START).sessions[0]
     assert (first.date, first.morning) == (START if busy_saturday else SATURDAY, busy_saturday)
+
+
+def test_resume_then_regenerate_does_not_keep_a_never_cooked_batch(data):
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    generate(data, START, 1).save(plans_dir(data) / f"{START}.yaml")
+    menu.apply(
+        data,
+        [
+            menu.Op(
+                "set", {"date": START, "meal": "lunch", "recipe": "pescado-batch", "cook": SATURDAY}
+            )
+        ],
+        MONDAY,
+    )
+    save_paused(data, {SATURDAY, SUNDAY})
+    assert Plans(data).day(START).lunch_cook == START
+    menu.apply(
+        data,
+        [
+            menu.Op("resume", {"from": SATURDAY, "to": SUNDAY}),
+            menu.Op("regenerate", {"from": START}),
+        ],
+        SUNDAY,
+    )
+    assert Plans(data).day(START).lunch_cook >= SUNDAY
