@@ -34,3 +34,13 @@ def test_redraw_on_the_last_day_is_not_refused_for_improving_a_kept_week(data_di
     menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], D(27))
 
     assert load_plan(path).days[:27] == before.days[:27]
+
+
+def test_redraw_does_not_keep_an_old_break_in_a_week_it_draws_anew(data_dir):
+    data, path = drawn_then_rule_raised(data_dir, fish_min=5)
+    assert "week 4: fish 4 < 5" in validate(data, load_plan(path))
+
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], D(9))
+
+    after = load_plan(path)
+    assert not [e for e in validate(data, after) if e.startswith("week 4")], validate(data, after)

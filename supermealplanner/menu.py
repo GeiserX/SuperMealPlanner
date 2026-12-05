@@ -51,6 +51,7 @@ from .planner import (
     Session,
     Swap,
     _eligible,
+    _week_of,
     generate,
     has_main_salad,
     load_plan,
@@ -60,6 +61,7 @@ from .planner import (
     repair,
     rule_breaks,
     save_paused,
+    weekly_minimum_breaks,
     without,
 )
 
@@ -572,12 +574,14 @@ def _join_lunch_batches(
     return list(joined.values())
 
 
-def _redraw_errors(data: Data, plans: dict[Path, Plan], start: dt.date) -> list[RuleBreak]:
-    """Existing rule breaks in the redraw's four weeks, even across old plan files."""
+def _redraw_minimums(
+    data: Data, plans: dict[Path, Plan], start: dt.date, today: dt.date
+) -> list[RuleBreak]:
+    """Before any edits, measure the weekly shortfalls where a redraw must keep eaten days."""
     owners = _plan_days(plans, start, start + dt.timedelta(weeks=4))
-    days = [day for _, day in owners.values()]
-    sessions = [s for s, _ in _lunch_batches(plans, owners)]
-    return rule_breaks(data, Plan(start, 4, 0, days, sessions))
+    kept_weeks = {_week_of(date, start) for date in owners if date < today}
+    days = [day for date, (_, day) in owners.items() if _week_of(date, start) in kept_weeks]
+    return weekly_minimum_breaks(data, Plan(start, 4, 0, days, []))
 
 
 def _regenerate(
@@ -586,7 +590,7 @@ def _regenerate(
     op: Op,
     paused: set[dt.date],
     today: dt.date,
-    known: dict[Path, list[RuleBreak]],
+    known_minimums: list[RuleBreak],
 ) -> set[Path]:
     start = op.args["from"]
     end = start + dt.timedelta(weeks=4)
@@ -599,9 +603,9 @@ def _regenerate(
         + _cooked_lunches(data, db, plans, max(start, today), end, today)
     )
     eaten = {date: day for date, (_, day) in history.items()}
-    # Keeping three repeats can improve on the old plan's four and still exceed the limit.
+    # Only repeats and daily breaks already present in the kept meals are unavoidable.
     kept = Plan(start, 4, 0, list(eaten.values()), [s for s, _ in cooked])
-    known_errors = known[path] + rule_breaks(data, kept)
+    known_errors = known_minimums + rule_breaks(data, kept, minimums=False)
     touched = {path}
     for p, plan in list(plans.items()):
         if plan.start >= start:  # replaced by the new draw
@@ -812,11 +816,14 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             return
         plans = _load(data)
         known = {p: rule_breaks(data, plan, repeats=False) for p, plan in plans.items()}
-        for op in ops:
-            if op.kind == "regenerate":
-                start = op.args["from"]
-                path = plans_dir(data) / f"{start.isoformat()}.yaml"
-                known.setdefault(path, []).extend(_redraw_errors(data, plans, start))
+        redraw_minimums = {
+            op.args["from"]: _redraw_minimums(data, plans, op.args["from"], today)
+            for op in ops
+            if op.kind == "regenerate"
+        }
+        daily = [
+            error for errors in known.values() for error in errors if isinstance(error.key, str)
+        ]
         was = paused_days(data)
         # every pause of the block first: a new draw in it must see them, wherever they come
         paused = _paused_after(ops, was)
@@ -829,13 +836,16 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             elif op.kind in ("use", "restore"):
                 touched |= _use(data, plans, op, today)
             elif op.kind == "regenerate":
+                start = op.args["from"]
+                minimums = redraw_minimums[start]
                 touched |= _regenerate(
-                    data, plans, op, _unshifted(paused, ops[i + 1 :]), today, known
+                    data, plans, op, _unshifted(paused, ops[i + 1 :]), today, minimums
                 )
+                known[plans_dir(data) / f"{start.isoformat()}.yaml"] = minimums + daily
             elif op.kind == "shift":
                 touched |= _shift(data, plans, op)
         shifted = any(op.kind == "shift" for op in ops)
-        before = _undated(e for errs in known.values() for e in errs)
+        before = _undated(e for errs in known.values() for e in errs) if shifted else []
         for p in sorted(touched & set(plans)):
             errs = rule_breaks(data, plans[p], repeats=False)
             new = (

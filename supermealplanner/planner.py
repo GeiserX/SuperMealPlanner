@@ -1175,9 +1175,12 @@ def validate(data: Data, plan: Plan, repeats: bool = True) -> list[str]:
     return [error.message for error in rule_breaks(data, plan, repeats)]
 
 
-def rule_breaks(data: Data, plan: Plan, repeats: bool = True) -> list[RuleBreak]:
+def rule_breaks(
+    data: Data, plan: Plan, repeats: bool = True, *, minimums: bool = True
+) -> list[RuleBreak]:
     errors = [RuleBreak(e, e) for e in _daily_breaks(data, plan.days)]
-    errors.extend(weekly_minimum_breaks(data, plan))
+    if minimums:
+        errors.extend(weekly_minimum_breaks(data, plan))
     if repeats:
         errors.extend(_repeat_breaks(data, plan))
     return errors
