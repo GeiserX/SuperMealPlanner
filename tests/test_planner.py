@@ -2,8 +2,17 @@ import datetime as dt
 
 import pytest
 
-from supermealplanner.model import DataError, load
-from supermealplanner.planner import Plan, generate, validate
+from supermealplanner.db import DB
+from supermealplanner.doctor import problems
+from supermealplanner.model import Ahead, DataError, load
+from supermealplanner.planner import (
+    Plan,
+    ahead_session_dates,
+    generate,
+    plans_dir,
+    repair,
+    validate,
+)
 
 from .conftest import MONDAY
 
@@ -81,6 +90,140 @@ def test_only_fixed_snack_with_avoided_ingredient_still_plans(data_dir, caplog):
     assert "merienda-a" not in {d.snack for d in plan.days}
     assert {d.snack for d in plan.days if d.date.weekday() == 5} == {"treat"}
     assert "fixed snack merienda-a uses avoided espinaca" in caplog.text
+
+
+def test_fixed_meals_and_sides_follow_the_serving_month(data, caplog):
+    data.recipes["merienda-b"] = data.recipes["merienda-a"].model_copy(update={"id": "merienda-b"})
+    data.recipes["treat-b"] = data.recipes["treat"].model_copy(update={"id": "treat-b"})
+    recipes_by_month = {
+        10: ("desayuno-a", "merienda-a", "treat", "guarnicion-0"),
+        11: ("desayuno-b", "merienda-b", "treat-b", "guarnicion-1"),
+    }
+    for month, recipes in recipes_by_month.items():
+        for rid in recipes:
+            data.recipes[rid].season = [month]
+
+    plan = generate(data, MONDAY, 4)
+    for day in plan.days:
+        breakfast, snack, treat, side = recipes_by_month[day.date.month]
+        assert day.breakfast == breakfast, day.date
+        assert day.snack == (treat if day.date.weekday() == 5 else snack), day.date
+        if day.side:
+            assert day.side == side, day.date
+    assert {d.side for d in plan.days if d.side} == {"guarnicion-0", "guarnicion-1"}
+    assert plan == generate(data, MONDAY, 4)
+    assert not caplog.records
+
+    for rid in recipes_by_month[11]:
+        data.recipes[rid].season = [10]
+
+    plan = generate(data, MONDAY, 4)
+    november = [d for d in plan.days if d.date.month == 11]
+    assert all(d.breakfast and d.snack for d in november)
+    assert any(d.side for d in november)
+    for meal in ("breakfast", "snack", "treat", "side salad"):
+        assert f"no eligible {meal} recipes in season for month 11" in caplog.text
+
+
+def test_session_prep_uses_only_recent_sessions_before_the_meal(data):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = 14
+    previous = generate(data, MONDAY, 1)
+
+    fallback = "ensalada-0"
+    for r in data.recipes.values():
+        if "dinner" in r.meals and r.id != fallback:
+            r.ahead = [Ahead(step="Roast a pepper.", session=True)]
+
+    start = previous.end
+    ratings = {fallback: -1}  # only relax ratings when the other dinners cannot be drawn
+    first_plan = generate(data, start, 2, ratings=ratings)
+    assert first_plan.day(start).dinner == fallback
+
+    plan = generate(data, start, 2, previous=previous, ratings=ratings)
+    assert plan.day(start).dinner != fallback  # the previous Saturday counts
+    wednesday = start + dt.timedelta(days=9)
+    assert plan.day(wednesday).dinner == fallback  # the same day is too late, Saturday too old
+    session_dates = {s.date for s in previous.sessions + plan.sessions}
+    for day in plan.days:
+        if day.dinner != fallback:
+            assert any(1 <= (day.date - s).days <= 3 for s in session_dates), day.date
+
+
+def test_repair_gives_session_prep_only_to_days_after_a_session(data, tmp_path):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = 14
+    ready = {"ensalada-0", "merluza-cena-0"}  # need nothing from a session
+    for r in data.recipes.values():
+        if "dinner" in r.meals and r.id not in ready:
+            r.ahead = [Ahead(step="Roast a pepper.", session=True)]
+    plan = generate(data, MONDAY, 2, ratings={"merluza-cena-0": -1})
+    gone = [d.date for d in plan.days if d.dinner == "ensalada-0"]
+    assert gone  # drawn on a day no session comes before
+    # the other salads keep its protein but need a session, so they may not take its place there
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    plan.save(path)
+
+    changed, _ = repair(data, plan, MONDAY, retired={("ensalada-0", "dinner")})
+    assert changed == len(gone)
+    plan.save(path)
+    sessions = {s.date for s in plan.sessions}
+    for day in plan.days:
+        assert day.dinner != "ensalada-0", day.date
+        if any(step.session for step in data.recipes[day.dinner].ahead):
+            assert sessions.intersection(ahead_session_dates(day.date)), (day.date, day.dinner)
+    # the consistency check reads the sessions the same way: nothing it calls late
+    late = [p.text for p in problems(data, DB(tmp_path / "d.db"), MONDAY) if p.kind == "prep_late"]
+    assert not late
+
+
+def test_repair_counts_only_sessions_the_check_counts(data, tmp_path):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = 14
+    for r in data.recipes.values():
+        if "dinner" in r.meals and r.id not in ("ensalada-0", "merluza-cena-0"):
+            r.ahead = [Ahead(step="Roast a pepper.", session=True)]
+    old = generate(data, MONDAY, 2)
+    saturday, sunday, monday = (MONDAY + dt.timedelta(days=i) for i in (5, 6, 7))
+    # Sunday's lunch is cooked that day, so the Saturday session cooks only for next week
+    session = next(s for s in old.sessions if s.date == saturday and not s.morning)
+    for x in session.dishes:
+        x.eat = [e for e in x.eat if e != sunday]
+    session.dishes = [x for x in session.dishes if x.eat]
+    assert session.dishes
+    old.day(sunday).lunch_cook = sunday
+    old.day(sunday).dinner = "ensalada-0"
+    old.save(plans_dir(data) / f"{MONDAY}.yaml")
+    # a newer plan takes those days over, so the Saturday session is gone
+    generate(data, monday, 2, previous=old).save(plans_dir(data) / f"{monday}.yaml")
+
+    repair(data, old, MONDAY, retired={("ensalada-0", "dinner")})
+    assert old.day(sunday).dinner == "merluza-cena-0"
+
+
+def test_a_side_salad_taken_out_of_lunch_leaves_the_planned_days(data):
+    plan = generate(data, MONDAY, 2)
+    side = next(d.side for d in plan.days if d.side)
+    repair(data, plan, MONDAY, retired={(side, "lunch")})
+    assert side not in {d.side for d in plan.days}
+
+
+def test_a_side_salad_with_no_substitute_goes(data):
+    plan = generate(data, MONDAY, 2)
+    side = next(d.side for d in plan.days if d.side)
+    for r in data.recipes.values():
+        if r.has("side") and r.id != side:
+            r.season = [1]  # no other side salad in October
+    had = [d.date for d in plan.days if d.side == side]
+    changed, _ = repair(data, plan, MONDAY, retired={(side, "lunch")})
+    assert changed == len(had)
+    assert all(plan.day(x).side is None for x in had)
 
 
 def test_weekly_minimums(data):
