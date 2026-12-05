@@ -320,7 +320,7 @@ def bought(data: Data, db: DB, monday: dt.date, iid: str) -> float | None:
     from .stores import catalogs, pick
 
     plans = Plans(data)
-    need = needs(data, db, plans, monday).get(iid) if plans.plan(monday) else None
+    need = needs(data, db, plans, monday).get(iid)  # every plan's cooking that week
     if not need:
         return None
     ing = data.ingredients[iid]

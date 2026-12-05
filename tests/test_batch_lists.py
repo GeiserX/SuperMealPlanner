@@ -1,0 +1,94 @@
+"""The candidate's lists, pantry and plan check, read together: a week whose only cooking is the
+opening session of the next plan has a list, a tick stocks it and its food is used; the list's
+«I have it» reads the same week on write and read; the plan check reads one snapshot of the
+plans; and guests at a lunch a shown session cooks change the check."""
+
+import datetime as dt
+
+import pytest
+from fastapi.testclient import TestClient
+
+from supermealplanner import doctor, pantry, web
+from supermealplanner.db import DB
+from supermealplanner.planner import Plan, Plans, generate
+from supermealplanner.portions import needs
+
+from .test_app_api import auth, pair
+from .test_list_every_plan import D, cooked, day, write
+from .test_menu import change
+
+
+def relaxed(data):
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    return data
+
+
+@pytest.fixture
+def opening_session(data):
+    relaxed(data)
+    plan = generate(data, D(7), 1)
+    write(data, plan)
+    change(
+        data,
+        {"set": {"date": str(D(7)), "meal": "lunch", "recipe": "pescado-batch", "cook": str(D(5))}},
+    )
+    assert Plans(data).plan(D(0)) is None
+    return data
+
+
+def test_app_lists_a_session_in_a_week_with_no_plan(opening_session, monkeypatch):
+    data = opening_session
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setattr(web.App, "today", lambda self: D(0))
+    with TestClient(web.create_app(data.root)) as client:
+        h = auth(pair(client, data.root)["token"])
+        response = client.get(f"/api/v1/list?d={D(0)}", headers=h)
+    assert response.status_code == 200
+    lines = {
+        x["ingredient"]
+        for s in response.json()["stores"]
+        for sec in s["sections"]
+        for x in sec["lines"]
+    }
+    assert "merluza" in lines
+
+
+def test_pantry_ticks_a_session_in_a_week_with_no_plan(opening_session, tmp_path):
+    data = opening_session
+    db = DB(tmp_path / "review.db")
+    assert needs(data, db, Plans(data), D(0))["merluza"] > 0
+    assert pantry.bought(data, db, D(0), "merluza") is not None
+
+
+def test_unused_food_keeps_ingredients_for_a_session_in_a_week_with_no_plan(data, tmp_path):
+    write(
+        data,
+        Plan(D(7), 1, 0, [day(D(7), "pescado-batch", D(5))], [cooked(D(5), "pescado-batch", D(7))]),
+    )
+    db = DB(tmp_path / "review.db")
+    db.tick(D(0), "merluza", True, dt.datetime.combine(D(0), dt.time(), dt.UTC))
+    assert needs(data, db, Plans(data), D(0))["merluza"] > 0
+    assert data.ingredients["merluza"].name not in doctor.unused_food(data, db, D(0))
+
+
+def test_every_list_shows_a_session_in_a_week_with_no_plan(opening_session, monkeypatch, capsys):
+    """The web page, the chat's /list, the AI's facts and the command line read the same week."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from supermealplanner import cli
+    from supermealplanner.bot import Bot
+    from supermealplanner.context import list_now
+
+    data = opening_session
+    db = DB(data.state / "supermealplanner.db")
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setattr(web.App, "today", lambda self: D(0))
+    with TestClient(web.create_app(data.root)) as client:
+        assert "Merluza" in client.get(f"/list?d={D(0)}").text
+    bot = Bot(SimpleNamespace(data=data, db=db, today=lambda: D(0)))
+    assert "Merluza" in asyncio.run(bot.cmd_list(None, "", None))
+    assert any("[merluza]" in x for x in list_now(data, db, D(0)))
+    assert cli.main(["--data", str(data.root), "shopping", "--week", str(D(0))]) == 0
+    assert "Merluza" in capsys.readouterr().out

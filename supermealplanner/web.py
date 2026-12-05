@@ -325,11 +325,13 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     @page("/list", response_class=HTMLResponse)
     def shopping(request: Request, d: str | None = None, store: str | None = None):
         m = monday(parse_day(d))
-        plan = plan_for(state.data, m)
+        plans = Plans(
+            state.data
+        )  # every plan: an opening session may cook in a week before its own
         t = Translator(state.data.locale)
         shop = (
-            shopping_list(state.data, state.db, plan, m, t, view=store, today=state.today())
-            if plan
+            shopping_list(state.data, state.db, plans, m, t, view=store, today=state.today())
+            if plans.shops(m)
             else None
         )
         return tpl.TemplateResponse(

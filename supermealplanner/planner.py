@@ -330,6 +330,14 @@ class Plans:
         can count on."""
         return [x for x in ahead_session_dates(day) if x not in self.paused and self.sessions_on(x)]
 
+    def shops(self, monday: dt.date) -> bool:
+        """Whether the week starting `monday` has anything to buy: a day on the menu, or a session
+        that cooks that week. A plan's opening session on the Saturday before its Monday makes a
+        list of its own week even when no plan covers that week's Monday."""
+        week = {monday + dt.timedelta(days=i) for i in range(7)}
+        cooked = self.cooking(week)
+        return bool(cooked.sessions) or any(d.date in week for d in cooked.days)
+
     def cooking(self, days: set[dt.date]) -> Plan:
         """What some days cook and eat, from every plan, as one plan: every session on them
         (sessions_on: one before its own plan starts too, each dish only for the days its plan

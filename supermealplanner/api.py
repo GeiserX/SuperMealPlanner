@@ -510,10 +510,12 @@ def router(state) -> APIRouter:
         device(request)
         t = Translator(state.data.locale)
         m = _monday(_day(d, state.today()))
-        plan = plan_for(state.data, m)
+        plans = Plans(
+            state.data
+        )  # every plan: an opening session may cook in a week before its own
         shop = (
-            shopping_list(state.data, state.db, plan, m, t, view=store, today=state.today())
-            if plan
+            shopping_list(state.data, state.db, plans, m, t, view=store, today=state.today())
+            if plans.shops(m)
             else None
         )
         ticks = _ticks(state.db, m)
