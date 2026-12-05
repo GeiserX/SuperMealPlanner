@@ -264,6 +264,11 @@ class Plans:
             )
             self._seen[next(i for i, p in enumerate(self.raw) if p is plan)] = plan
 
+    @classmethod
+    def of(cls, data: Data, plan: Plan | Plans | None) -> Plans:
+        """A view already in hand as it is, else the plans on disk with `plan` read as given."""
+        return plan if isinstance(plan, Plans) else cls(data, plan)
+
     def _best(self, day: dt.date) -> int | None:
         best = None
         for i, p in enumerate(self.raw):
