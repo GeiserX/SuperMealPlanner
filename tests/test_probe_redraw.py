@@ -281,3 +281,52 @@ def test_a_swap_after_the_redraw_cannot_take_away_the_salad_it_drew(data_dir):
         _change(data, saturday, _redraw(), swap)
 
     assert path.read_bytes() == before
+
+
+def _salad_household(data_dir):
+    """Every ordinary dinner is a salad, so only the meals eaten out can leave a day without."""
+    for f in (data_dir / "recipes").glob("*.yaml"):
+        spec = yaml.safe_load(f.read_text())
+        if "dinner" in spec["meals"] and "salad" not in spec["tags"]:
+            spec["tags"].append("salad")
+            f.write_text(yaml.safe_dump(spec, allow_unicode=True))
+    _write_recipe(data_dir, "eat-out", ["lunch", "dinner"], ["out"], "fixed")
+    _write_recipe(data_dir, "out-with-salad", ["lunch", "dinner"], ["out", "salad"], "fixed")
+    _write_recipe(data_dir, "side-out", ["lunch"], ["out", "side", "salad"], "fixed")
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    return data, path
+
+
+@pytest.mark.parametrize("edit", ["set", "swap"])
+def test_a_change_before_the_redraw_cannot_take_away_a_kept_days_salad(data_dir, edit):
+    """Both mains are eaten out and no side salad fits. The redraw may keep a day like that with
+    no salad, but not one that a change of the same block left without."""
+    data, path = _salad_household(data_dir)
+    day, other = D(26), D(27)
+    setup = [
+        {"set": {"date": str(day), "meal": "lunch", "recipe": "eat-out"}},
+        {"set": {"date": str(day), "meal": "dinner", "recipe": "out-with-salad"}},
+    ]
+    if edit == "set":
+        update = {"set": {"date": str(day), "meal": "dinner", "recipe": "eat-out"}}
+    else:
+        setup[1] = {"set": {"date": str(day), "meal": "dinner", "recipe": "eat-out"}}
+        setup += [
+            {"set": {"date": str(day), "meal": "side", "recipe": "side-out"}},
+            {"set": {"date": str(other), "meal": "dinner", "recipe": "out-with-salad"}},
+        ]
+        update = {"swap": {"a": str(day), "b": str(other), "meal": "side"}}
+    _change(data, MONDAY, *setup)
+    _avoid_a_new_food_in(data, "guarnicion-0")
+    _avoid_a_new_food_in(data, "guarnicion-1", food="comino")
+    before = path.read_bytes()
+    assert f"{day}: no salad" not in validate(data, load_plan(path))
+    with pytest.raises(menu.MenuError, match=f"{day}: no salad"):
+        _change(data, day, update)
+
+    with pytest.raises(menu.MenuError, match=f"{day}: no salad"):
+        _change(data, day, update, _redraw())
+
+    assert path.read_bytes() == before
