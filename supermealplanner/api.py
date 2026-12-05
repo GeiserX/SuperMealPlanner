@@ -532,7 +532,9 @@ def router(state) -> APIRouter:
             "ticked": ticks["ticked"],
             "ticked_order": ticks["ticked_order"],
             "ticked_at": ticks["ticked_at"],
-            "have": sorted(pantry.at_home(state.data, state.db, state.today())),
+            # needed this week and at home by «I have it» (still good on the last day the week
+            # uses it), as the web list shows it
+            "have": sorted(i.id for i in (shop.have if shop else [])),
             # needed this week, but the pantry already holds enough: left off the list
             "stocked": sorted(i.id for i in (shop.stocked if shop else [])),
         }
