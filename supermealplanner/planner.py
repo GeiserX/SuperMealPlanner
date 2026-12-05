@@ -601,18 +601,27 @@ def generate(
     today: dt.date | None = None,
     cooked: list[tuple[Session, list[Day]]] | None = None,
     eaten: dict[dt.date, Day] | None = None,
+    known_errors: set[str] | None = None,
 ) -> Plan:
     """ratings: recipe -> the household's summed 👍/👎 votes. A liked dish comes up more often; a
     disliked one only fills a slot nothing else can. paused: the paused days, when a change not
     yet saved has new ones (read from disk otherwise). With a preceding plan and a household date,
     the first session can use a batch afternoon that is still ahead of today.
-    cooked: sessions and their lunches to keep when redrawing a plan. eaten: days to keep as served."""
+    cooked: sessions and their lunches to keep when redrawing a plan. eaten: days to keep as served.
+    known_errors: rule breaks already present when the redraw was requested."""
     if start.weekday() != 0:
         raise ValueError(f"{start} is not a Monday")
     busy = busy or {}
     paused = paused_days(data) if paused is None else paused
     cooked = cooked or []
-    missing = {x.recipe for s, _ in cooked for x in s.dishes if x.recipe not in data.recipes}
+    eaten_dates = eaten or {}
+    known_errors = known_errors or set()
+    missing = {
+        x.recipe
+        for s, _ in cooked
+        for x in s.dishes
+        if x.recipe not in data.recipes and any(e not in eaten_dates for e in x.eat)
+    }
     if missing:
         raise PlanError(f"unknown cooked lunch recipes: {', '.join(sorted(missing))}")
     base_seed = seed if seed is not None else int(start.strftime("%Y%m%d"))
@@ -635,7 +644,7 @@ def generate(
             cooked,
             eaten,
         )
-        errs = validate(data, plan)
+        errs = [error for error in validate(data, plan) if error not in known_errors]
         if not errs:
             for meal, month in sorted(season_fallbacks):
                 log.warning(
@@ -784,10 +793,13 @@ def _draft(
     def weekly_need(week: int, tag: str, minimum: int) -> float:
         have = 0
         for s in slots:
-            if s.recipe and _week_of(s.dates[0], start) == week:
-                r = data.recipes[s.recipe]
-                if r.has(tag):
-                    have += sum(1 for x in s.dates if _week_of(x, start) == week)
+            if (
+                s.recipe
+                and _week_of(s.dates[0], start) == week
+                and (r := data.recipes.get(s.recipe))
+                and r.has(tag)
+            ):
+                have += sum(1 for x in s.dates if _week_of(x, start) == week)
         remaining = sum(
             1 for s in slots if s.recipe is None and _week_of(s.dates[0], start) == week
         )
