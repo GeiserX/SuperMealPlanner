@@ -863,9 +863,14 @@ def _draft(
             need_kind = {"batch", "quick"}
         eligible, preferred = candidates(slot, need_kind)
         if not preferred and len(slot.dates) == 2 and slot.dates[1].month != month:
-            eligible = [r for r in eligible if count.get(r.id, 0) < repeat_limit]
-            if not eligible:
-                # Split only when no single dish fits both months within the repeat limit.
+            # Split when the first day alone has a dish the household does not mind, or when no
+            # single dish fits both months within the repeat limit. Otherwise one shared dish,
+            # even a disliked one, is cooked once rather than twice.
+            alone = _Slot(slot.meal, [d0], slot.cook, slot.session)
+            shared = [r for r in eligible if count.get(r.id, 0) < repeat_limit]
+            if shared and not candidates(alone, need_kind)[1]:
+                eligible = shared
+            else:
                 second = slot.dates[1]
                 slot.dates = [d0]
                 pos = bisect_left(slots, second, lo=i + 1, key=lambda s: s.dates[0])
