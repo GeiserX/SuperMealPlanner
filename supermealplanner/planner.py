@@ -595,6 +595,11 @@ def _repeat_limit(data: Data, weeks: int) -> int:
     return data.household.rules.max_repeats_per_4_weeks * max(1, weeks // 4)
 
 
+def _soaks(data: Data, r: Recipe) -> bool:
+    """Whether a recipe has a food that soaks the evening before its pot is cooked."""
+    return any((ing := data.ingredients.get(i.id)) is not None and ing.soak for i in r.ingredients)
+
+
 def generate(
     data: Data,
     start: dt.date,
@@ -851,6 +856,19 @@ def _draft(
             return 0.0
         return 1.0 + missing / max(1, remaining)
 
+    minimums = (
+        ("legume", rules.legumes_min),
+        ("fish", rules.fish_min),
+        ("oily-fish", rules.oily_fish_min),
+    )
+    pots: dict[int, set[str]] = {}  # the dishes each new session already cooks, by id(session)
+
+    def fits(r: Recipe, slot: _Slot) -> bool:
+        """Whether r stays within the repeat limit here. A dish already in the slot's session
+        joins that pot and adds no cook."""
+        joins = slot.session is not None and r.id in pots.get(id(slot.session), set())
+        return joins or count.get(r.id, 0) < repeat_limit
+
     def candidates(slot: _Slot, kinds: set[str]) -> tuple[list[Recipe], list[Recipe]]:
         eligible = [
             r
@@ -859,14 +877,14 @@ def _draft(
         ]
         if slot.session is not None and slot.cook == redraw_from:
             # The evening before a redraw is gone, so a pot cooked that day skips a dish that
-            # needed soaking then, when another dish fits.
+            # needed soaking then. It keeps one that brings what the week still lacks, and it
+            # skips nothing when no other dish fits the repeat limit.
+            week = _week_of(slot.dates[0], start)
+            lacks = [tag for tag, minimum in minimums if weekly_need(week, tag, minimum)]
             unsoaked = [
                 r
                 for r in eligible
-                if not any(
-                    (ing := data.ingredients.get(i.id)) is not None and ing.soak
-                    for i in r.ingredients
-                )
+                if fits(r, slot) and (not _soaks(data, r) or any(r.has(t) for t in lacks))
             ]
             eligible = unsoaked or eligible
         preferred = [
@@ -892,12 +910,10 @@ def _draft(
             # Give each month its own dish when either day has one that nobody dislikes and that
             # fits the repeat limit. Otherwise one shared dish within the limit, even a disliked
             # one, is cooked once rather than twice.
-            shared = [r for r in eligible if count.get(r.id, 0) < repeat_limit]
+            shared = [r for r in eligible if fits(r, slot)]
             spans = {r.id for r in eligible}
             own_dish = any(
-                r.id not in spans
-                and ratings.get(r.id, 0) >= 0
-                and count.get(r.id, 0) < repeat_limit
+                r.id not in spans and ratings.get(r.id, 0) >= 0 and fits(r, slot)
                 for day in slot.dates
                 for r in candidates(_Slot(slot.meal, [day], slot.cook, slot.session), need_kind)[0]
             )
@@ -933,7 +949,7 @@ def _draft(
         else:
             # relax variety for this slot rather than fail the whole plan: within the repeat limit
             # when a dish can be, and a disliked dish last
-            within = [r for r in eligible if count.get(r.id, 0) < repeat_limit] or eligible
+            within = [r for r in eligible if fits(r, slot)] or eligible
             cands = [(rng.random() - (ratings.get(r.id, 0) < 0), r.id) for r in within]
         if not cands:
             raise PlanError(
@@ -943,7 +959,10 @@ def _draft(
         cands.sort(reverse=True)
         pick = cands[0][1]
         slot.recipe = pick
-        count[pick] = count.get(pick, 0) + 1
+        pot = pots.setdefault(id(slot.session), set()) if slot.session is not None else set()
+        if pick not in pot:  # a dish that joins its session's pot is cooked once
+            count[pick] = count.get(pick, 0) + 1
+        pot.add(pick)
         last_cooked[pick] = slot.cook
 
     # fixed meals
