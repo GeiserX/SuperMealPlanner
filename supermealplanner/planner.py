@@ -765,14 +765,15 @@ def _draft(
             s = sessions[i] = Session(date=start, morning=True)
         if covered and redraw_from is not None and s.date < redraw_from:
             first_lunch = covered[0]
-            cook_dates = [
+            allowed = [
                 d
                 for d in dates
                 if redraw_from <= d <= first_lunch
                 and WEEKDAYS[d.weekday()] not in hh.batch.avoid_days
             ]
-            if not cook_dates:
-                raise PlanError(f"no allowed batch day for lunch on {first_lunch}")
+            # Nobody cooks on a paused day. With no allowed day left, the first lunch is cooked
+            # that morning, as an opening session is.
+            cook_dates = [d for d in allowed if d not in paused] or [first_lunch]
             cook = next((d for d in cook_dates if d == first_lunch or d not in busy), cook_dates[0])
             morning = cook == first_lunch
             s = sessions[i] = Session(
@@ -863,12 +864,19 @@ def _draft(
             need_kind = {"batch", "quick"}
         eligible, preferred = candidates(slot, need_kind)
         if not preferred and len(slot.dates) == 2 and slot.dates[1].month != month:
-            # Split when the first day alone has a dish the household does not mind, or when no
-            # single dish fits both months within the repeat limit. Otherwise one shared dish,
-            # even a disliked one, is cooked once rather than twice.
-            alone = _Slot(slot.meal, [d0], slot.cook, slot.session)
+            # Give each month its own dish when either day has one that nobody dislikes and that
+            # fits the repeat limit. Otherwise one shared dish within the limit, even a disliked
+            # one, is cooked once rather than twice.
             shared = [r for r in eligible if count.get(r.id, 0) < repeat_limit]
-            if shared and not candidates(alone, need_kind)[1]:
+            spans = {r.id for r in eligible}
+            own_dish = any(
+                r.id not in spans
+                and ratings.get(r.id, 0) >= 0
+                and count.get(r.id, 0) < repeat_limit
+                for day in slot.dates
+                for r in candidates(_Slot(slot.meal, [day], slot.cook, slot.session), need_kind)[0]
+            )
+            if shared and not own_dish:
                 eligible = shared
             else:
                 second = slot.dates[1]
@@ -1178,7 +1186,12 @@ def repair(
             rid = getattr(d, meal)
             if not rid:
                 continue
-            if meal == "side" and rid == d.auto_side and has_main_salad(data, d):
+            if (
+                meal == "side"
+                and d.date >= today
+                and rid == d.auto_side
+                and has_main_salad(data, d)
+            ):
                 d.side = d.auto_side = None
                 d.swaps = [x for x in d.swaps if x.meal != "side"]
                 changed += 1
