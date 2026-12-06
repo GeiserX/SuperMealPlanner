@@ -2,6 +2,8 @@ import datetime as dt
 
 import pytest
 
+from supermealplanner import tasks
+from supermealplanner.db import DB
 from supermealplanner.planner import (
     Day,
     Dish,
@@ -16,6 +18,7 @@ from supermealplanner.planner import (
     validate,
     without,
 )
+from supermealplanner.portions import servings_on
 
 from .conftest import MONDAY
 
@@ -138,9 +141,7 @@ def test_month_boundary_uses_one_shared_dish_to_stay_within_repeat_limit(data):
 
     plan = generate(data, start, weeks=1, ratings={shared.id: -1})
 
-    dishes = [dish for s in plan.sessions for dish in s.dishes]
-    assert len(dishes) == 4
-    assert dishes[-1].eat == [saturday, sunday]
+    assert [dish.eat for dish in plan.sessions[-1].dishes] == [[saturday, sunday]]
     assert validate(data, plan) == []
 
 
@@ -342,7 +343,7 @@ def test_repair_keeps_the_automatic_side_of_a_day_already_eaten(data):
     assert day.swaps == [swap]
 
 
-def test_month_boundary_cooks_a_shared_dish_nobody_dislikes_once_not_twice(data):
+def test_month_boundary_cooks_one_pot_of_a_shared_dish_nobody_dislikes(data):
     start = dt.date(2026, 10, 26)
     saturday, sunday = dt.date(2026, 10, 31), dt.date(2026, 11, 1)
     data.household.batch.preferred_days = ["wednesday", "friday"]
@@ -352,13 +353,130 @@ def test_month_boundary_cooks_a_shared_dish_nobody_dislikes_once_not_twice(data)
     for r in data.recipes.values():
         if r.kind == "batch":
             r.meals = []
-    shared = data.recipes["pollo-0"]
-    shared.meals = ["lunch"]
-    shared.season = [10, 11]
+    for rid in ("pollo-0", "pollo-1"):
+        data.recipes[rid].meals = ["lunch"]
+        data.recipes[rid].season = [10, 11]
+
+    for seed in range(10):
+        plan = generate(data, start, weeks=1, seed=seed)
+        assert [dish.eat for dish in plan.sessions[-1].dishes] == [[saturday, sunday]], seed
+        assert validate(data, plan) == []
+
+
+def _batch_rules(data, preferred, avoid=(), limit=4):
+    data.household.batch.preferred_days = list(preferred)
+    data.household.batch.avoid_days = list(avoid)
+    rules = data.household.rules
+    rules.legumes_min = rules.fish_min = rules.oily_fish_min = 0
+    rules.max_repeats_per_4_weeks = limit
+
+
+def _only_batch_lunches(data, seasons):
+    for r in data.recipes.values():
+        if r.kind == "batch":
+            r.meals = ["lunch"] if r.id in seasons else []
+            if r.id in seasons:
+                r.season = seasons[r.id]
+
+
+def _redraw(data, original, today, **options):
+    eaten = {d.date: d for d in original.days if d.date < today}
+    return generate(data, MONDAY, weeks=1, today=today, eaten=eaten, **options)
+
+
+def test_a_month_split_keeps_a_dish_at_the_repeat_limit_out_of_both_halves(data):
+    _batch_rules(data, ["wednesday", "friday"], limit=3)
+    capped, disliked, november = "pollo-0", "pollo-1", "pollo-2"
+    _only_batch_lunches(data, {capped: [10, 11], disliked: [10, 11], november: [11]})
+
+    plan = generate(data, dt.date(2026, 10, 26), weeks=1, ratings={disliked: -1})
+
+    assert plan.day(dt.date(2026, 10, 31)).lunch == disliked
+    assert validate(data, plan) == []
+
+
+def test_a_session_cooks_one_pot_when_two_of_its_lunches_get_the_same_dish(data, tmp_path):
+    start = dt.date(2026, 10, 26)
+    _batch_rules(data, ["wednesday", "friday"], limit=6)
+    shared = "pollo-0"
+    _only_batch_lunches(data, {shared: [10, 11]})
+    data.ingredients["garbanzo"].soak = True
+    data.recipes[shared].ingredients.append(data.recipes["legumbre-0"].ingredients[0])
 
     plan = generate(data, start, weeks=1)
+    plan.save(plans_dir(data) / f"{start}.yaml")
+    eve = start - dt.timedelta(days=1)
+    soaks = [x.key for x in tasks.tasks_for(data, DB(tmp_path / "t.db"), eve, eve)]
 
-    dishes = [dish for s in plan.sessions for dish in s.dishes]
-    assert len(dishes) == 4
-    assert dishes[-1].eat == [saturday, sunday]
+    assert [[x.recipe for x in s.dishes] for s in plan.sessions] == [[shared]] * 3
+    assert plan.sessions[0].dishes[0].eat == [start + dt.timedelta(days=i) for i in range(3)]
+    assert soaks.count(f"soak:{start}:{shared}:garbanzo") == 1, soaks
     assert validate(data, plan) == []
+
+
+def test_a_redraw_never_cooks_today_a_dish_that_needed_soaking_last_night(data, tmp_path):
+    _batch_rules(data, ["wednesday", "saturday"], ["friday"], limit=8)
+    thursday, friday = MONDAY + dt.timedelta(days=3), MONDAY + dt.timedelta(days=4)
+    dry, ready = "legumbre-0", "pollo-1"
+    data.ingredients["garbanzo"].soak = True
+    original = generate(data, MONDAY, weeks=1)
+    db = DB(tmp_path / "t.db")
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    original.save(path)
+    assert not [x for x in tasks.tasks_for(data, db, thursday, thursday) if x.kind == "soak"]
+    _only_batch_lunches(data, {dry: [10], ready: [10]})
+
+    plan = _redraw(data, original, friday, ratings={dry: 2})
+    plan.save(path)
+
+    assert validate(data, plan) == []
+    assert not [x.key for x in tasks.tasks_for(data, db, thursday, thursday) if x.kind == "soak"]
+    assert plan.day(friday).lunch == ready
+
+
+def test_the_morning_fallback_shops_and_defrosts_for_its_own_cook_day(data, tmp_path):
+    _batch_rules(data, ["wednesday", "saturday"], ["friday"])
+    friday, saturday = MONDAY + dt.timedelta(days=4), MONDAY + dt.timedelta(days=5)
+    original = generate(data, MONDAY, weeks=1)
+    for r in data.recipes.values():
+        if r.kind == "batch":
+            r.fridge_days = 0
+            r.freezes = True
+    plan = _redraw(data, original, friday, busy={friday: ["Afternoon appointment"]})
+    plan.save(plans_dir(data) / f"{MONDAY}.yaml")
+    db = DB(tmp_path / "t.db")
+    cook = next(s for s in plan.sessions if s.date == friday)
+
+    assert cook.morning and not cook.busy
+    assert plan.day(friday).storage(data) == "fresh"
+    assert plan.day(saturday).storage(data) == "freezer"
+    assert plan.day(saturday).lunch == plan.day(friday).lunch
+    assert plan.day(friday).lunch in servings_on(data, db, plan, {friday})
+    assert plan.day(friday).lunch not in servings_on(data, db, plan, {saturday})
+    assert any(
+        x.kind == "defrost" and x.eat == saturday for x in tasks.tasks_for(data, db, friday, friday)
+    )
+    assert validate(data, plan) == []
+
+
+def test_repair_drops_the_automatic_side_from_today_on_and_keeps_manual_sides(data):
+    _batch_rules(data, ["wednesday", "saturday"])
+    plan = generate(data, MONDAY, weeks=1)
+    past, current, future, manual = plan.days[:4]
+    dinner, side = "merluza-cena-0", "guarnicion-0"
+    swap = Swap(meal="side", out="lechuga", use="tomate")
+    for day in (past, current, future, manual):
+        day.dinner, day.side, day.swaps = dinner, side, [swap]
+        day.auto_side = side if day is not manual else None
+    data.recipes[dinner].tags.append("salad")
+    plan.save(plans_dir(data) / f"{MONDAY}.yaml")
+    plan = plan_for(data, MONDAY, raw=True)
+
+    repair(data, plan, current.date)
+
+    assert (plan.day(past.date).side, plan.day(past.date).auto_side) == (side, side)
+    assert plan.day(past.date).swaps == [swap]
+    for date in (current.date, future.date):
+        day = plan.day(date)
+        assert (day.side, day.auto_side, day.swaps) == (None, None, [])
+    assert (plan.day(manual.date).side, plan.day(manual.date).swaps) == (side, [swap])
