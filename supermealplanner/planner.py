@@ -745,6 +745,7 @@ def _draft(
         for session, _ in cooked
         for dish in session.dishes
     ]
+    away_sessions: list[Session] = []
     for i, s in enumerate(sessions):
         nxt = sessions[i + 1].date if i + 1 < len(sessions) else end - dt.timedelta(days=1)
         if s.morning:
@@ -764,6 +765,17 @@ def _draft(
             # Test each serving because a pot can split at a month boundary.
             s = sessions[i] = Session(date=start, morning=True)
         if covered and redraw_from is not None and s.date < redraw_from:
+            # The lunches on paused days before the first one at home get their own pot, cooked
+            # that first morning. The plan on disk needs it, and the paused view hides it.
+            back = next((k for k, d in enumerate(covered) if d not in paused), len(covered))
+            if 0 < back < len(covered):
+                away = Session(date=covered[0], morning=True)
+                away_sessions.append(away)
+                slots.extend(
+                    _Slot("lunch", covered[j : min(j + 2, back)], away.date, away)
+                    for j in range(0, back, 2)
+                )
+                covered = covered[back:]
             first_lunch = covered[0]
             allowed = [
                 d
@@ -771,8 +783,8 @@ def _draft(
                 if redraw_from <= d <= first_lunch
                 and WEEKDAYS[d.weekday()] not in hh.batch.avoid_days
             ]
-            # Nobody cooks on a paused day. With no allowed day left, the first lunch is cooked
-            # that morning, as an opening session is.
+            # Skip paused days. With no allowed day left, the first lunch is cooked that morning,
+            # as an opening session is.
             cook_dates = [d for d in allowed if d not in paused] or [first_lunch]
             cook = next((d for d in cook_dates if d == first_lunch or d not in busy), cook_dates[0])
             morning = cook == first_lunch
@@ -782,6 +794,7 @@ def _draft(
         slots.extend(
             _Slot("lunch", covered[j : j + 2], s.date, s) for j in range(0, len(covered), 2)
         )
+    sessions += away_sessions
     # Count only sessions that cook a lunch. Pauses can move a cook to the first day back.
     session_dates = set()
     for slot in slots:
