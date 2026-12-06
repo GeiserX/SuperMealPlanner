@@ -52,7 +52,6 @@ from .planner import (
     Swap,
     _eligible,
     _week_of,
-    cooked_on,
     generate,
     has_main_salad,
     load_plan,
@@ -62,6 +61,7 @@ from .planner import (
     repair,
     rule_breaks,
     save_paused,
+    served_as,
     weekly_minimum_breaks,
     without,
 )
@@ -590,17 +590,28 @@ def _redraw_minimums(
     return weekly_minimum_breaks(data, Plan(start, 4, 0, days, []))
 
 
-def _soaked_today(data: Data, plans: dict[Path, Plan], today: dt.date) -> set[str]:
-    """The dried foods that the plans in place cook today. Their soak was due the evening before,
-    so a redraw today may still cook them."""
-    return {
-        i.id
-        for plan in plans.values()
-        for rid in cooked_on(data, plan, today)
-        if (r := data.recipes.get(rid)) is not None
-        for i in r.ingredients
-        if (food := data.ingredients.get(i.id)) is not None and food.soak
+def _soaked_today(data: Data, today: dt.date) -> set[str]:
+    """The dried foods soaked for today, as the saved plans and reminders have them: the app's own
+    soak the evening before a session today, and a soak reminder from the chat for a dish eaten
+    today. A redraw today may still cook them."""
+    db = DB(data.state / "supermealplanner.db")
+    view = Plans(data)
+    evening = today - dt.timedelta(days=1)
+    soaked = {
+        x.ingredient
+        for x in tasks.tasks_for(data, db, evening, evening, plans=view)
+        if x.kind == "soak" and x.source == "auto" and x.ingredient
     }
+    day = view.day(today)
+    for x in tasks.chat_tasks(data, db):
+        if x.kind in ("soak", "soak-fridge") and x.recipe and x.eat == today:
+            r = served_as(data, day, x.recipe)
+            soaked |= {
+                i.id
+                for i in (r.ingredients if r else [])
+                if (food := data.ingredients.get(i.id)) is not None and food.soak
+            }
+    return soaked
 
 
 def _redraw_kept_breaks(
@@ -900,7 +911,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         redraws = [op.args["from"] for op in ops if op.kind == "regenerate"]
         redraw_minimums = {start: _redraw_minimums(data, plans, start, today) for start in redraws}
         redraw_kept = {start: _redraw_kept_breaks(data, plans, start, today) for start in redraws}
-        soaked = _soaked_today(data, plans, today)
+        soaked = _soaked_today(data, today) if redraws else set()
         daily = [
             error for errors in known.values() for error in errors if isinstance(error.key, str)
         ]

@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from supermealplanner import doctor, menu, planner, tasks
+from supermealplanner import doctor, planner, tasks
 from supermealplanner.db import DB
 from supermealplanner.model import Ahead
 from supermealplanner.planner import (
@@ -14,7 +14,6 @@ from supermealplanner.planner import (
     RuleBreak,
     Session,
     generate,
-    load_plan,
     plans_dir,
     validate,
 )
@@ -415,10 +414,10 @@ def test_a_redraw_dinner_prefers_a_ready_legume_to_one_that_needed_soaking(data,
     assert f"no_soak:{dry}:{sunday}" not in problems, (plan.day(sunday).dinner, problems)
 
 
-def _search(data, monkeypatch, accept, missed=lambda seed: 1, **options):
+def _search(data, monkeypatch, accept, missed=lambda plan: 0, **options):
     """generate with a stand-in draw that records each seed and chance of a soak skip it is
     asked for. The draws that `accept` passes meet the rules, and `missed` counts the missed
-    soaks of a draw by its seed."""
+    soaks of a draw."""
     asked = []
 
     def draft(*args, soak_skip=0.0, **kwargs):
@@ -431,7 +430,7 @@ def _search(data, monkeypatch, accept, missed=lambda seed: 1, **options):
         "rule_breaks",
         lambda data, plan: [] if accept(plan) else [RuleBreak("broken", "broken")],
     )
-    monkeypatch.setattr(planner, "_missed_soaks", lambda data, plan, day, soaked: missed(plan[0]))
+    monkeypatch.setattr(planner, "_missed_soaks", lambda data, plan, day, soaked: missed(plan))
     try:
         return generate(data, MONDAY, weeks=1, seed=0, **options), asked
     except planner.PlanError:
@@ -457,9 +456,9 @@ def test_a_redraw_that_allows_a_soaked_food_tries_every_seed_again(data, monkeyp
     assert asked == [(seed, 1.0) for seed in range(planner.ATTEMPTS)] + [(0, 0.5)]
 
 
-def test_the_second_pass_stops_at_the_first_plan_with_one_missed_soak(data, monkeypatch):
+def test_the_second_pass_stops_at_the_first_plan_with_no_missed_soak(data, monkeypatch):
     plan, asked = _search(
-        data, monkeypatch, lambda p: p[1] == 0.5, lambda seed: 1 if seed == 5 else 2, **REDRAW
+        data, monkeypatch, lambda p: p[1] == 0.5, lambda p: 0 if p[0] == 5 else 1, **REDRAW
     )
 
     assert plan == (5, 0.5)
@@ -468,15 +467,33 @@ def test_the_second_pass_stops_at_the_first_plan_with_one_missed_soak(data, monk
 
 def test_the_second_pass_keeps_the_plan_with_the_fewest_missed_soaks(data, monkeypatch):
     plan, asked = _search(
-        data, monkeypatch, lambda p: p[1] == 0.5, lambda seed: 2 if seed == 7 else 3, **REDRAW
+        data, monkeypatch, lambda p: p[1] == 0.5, lambda p: 2 if p[0] == 7 else 3, **REDRAW
     )
 
     assert plan == (7, 0.5)
     assert len(asked) == 2 * planner.ATTEMPTS
 
 
+def test_a_first_pass_plan_that_still_misses_a_soak_does_not_end_the_search(data, monkeypatch):
+    plan, asked = _search(
+        data, monkeypatch, lambda p: True, lambda p: 0 if p == (3, 0.5) else 1, **REDRAW
+    )
+
+    assert plan == (3, 0.5)
+    assert len(asked) == planner.ATTEMPTS + 4
+
+
+def test_a_redraw_keeps_the_first_pass_plan_when_no_later_one_misses_fewer(data, monkeypatch):
+    plan, asked = _search(
+        data, monkeypatch, lambda p: True, lambda p: 1 if p == (2, 1.0) else 2, **REDRAW
+    )
+
+    assert plan == (2, 1.0)
+    assert len(asked) == 2 * planner.ATTEMPTS
+
+
 def test_a_fresh_draw_keeps_its_first_plan_whatever_it_cooks_today(data, monkeypatch):
-    plan, asked = _search(data, monkeypatch, lambda p: True, lambda seed: 2, today=MONDAY)
+    plan, asked = _search(data, monkeypatch, lambda p: True, lambda p: 2, today=MONDAY)
 
     assert plan == (0, 0.0)
     assert asked == [(0, 0.0)]
@@ -487,6 +504,10 @@ def test_a_fresh_draw_tries_each_seed_once(data, monkeypatch):
 
     assert plan is None
     assert asked == [(seed, 0.0) for seed in range(planner.ATTEMPTS)]
+
+
+def _pots_on(plan, day):
+    return {x.recipe for s in plan.sessions if s.date == day for x in s.dishes}
 
 
 def test_a_redraw_day_pot_that_must_soak_leaves_the_dinner_ready(data):
@@ -517,7 +538,7 @@ def test_a_redraw_day_pot_that_must_soak_leaves_the_dinner_ready(data):
     plan = generate(data, MONDAY, weeks=1, today=wednesday, eaten=eaten, ratings={dried: 2})
 
     assert validate(data, plan) == []
-    assert "legumbre-0" in planner.cooked_on(data, plan, wednesday)
+    assert "legumbre-0" in _pots_on(plan, wednesday)
     assert plan.day(wednesday).dinner == ready
 
 
@@ -551,83 +572,28 @@ def test_a_redraw_day_dinner_that_must_soak_leaves_the_pot_ready(data):
 
     assert validate(data, plan) == []
     assert plan.day(SATURDAY).dinner == dried
-    assert "dried-pot" not in planner.cooked_on(data, plan, SATURDAY)
+    assert "dried-pot" not in _pots_on(plan, SATURDAY)
 
 
-@pytest.mark.parametrize("in_place", ["dried", "ready"])
-def test_a_redraw_may_cook_tonight_the_dried_food_the_plan_in_place_had_soaked(data, in_place):
-    _rules(data, limit=20)
-    data.household.rules.salad_daily = False
-    dinners = [r for r in data.recipes.values() if "dinner" in r.meals and not r.has("side")]
-    for r in dinners:
-        r.season = [10, 11]
-    start = SUNDAY - dt.timedelta(days=27)
-    original = generate(data, start, weeks=4)
-    for r in dinners:
-        r.season = [10]
-    dried = _dinner(data, "liked-dried-dinner", months=[11], ingredients=[_add_dry_pulse(data)])
-    ready = _dinner(
-        data, "disliked-ready-dinner", months=[11], ingredients=data.recipes["pollo-0"].ingredients
-    )
-    original.day(SUNDAY).dinner = dried if in_place == "dried" else ready
-    path = plans_dir(data) / f"{start}.yaml"
-    original.save(path)
-    db = DB(data.state / "supermealplanner.db")
-    db.rate(dried, "ana", 1, SUNDAY)
-    db.rate(ready, "ana", -1, SUNDAY)
-
-    menu.apply(data, [menu.Op("regenerate", {"from": start})], SUNDAY)
-
-    plan = load_plan(path)
-    assert plan.days[:-1] == original.days[:-1]
-    assert plan.day(SUNDAY).dinner == (dried if in_place == "dried" else ready)
-    assert validate(data, plan) == []
-
-
-def test_the_foods_found_soaked_are_those_the_plan_in_place_cooks_that_day(data):
+def test_a_missed_soak_is_each_cook_that_day_whose_dried_food_nobody_soaked(data):
     plan = generate(data, MONDAY, weeks=1)
     today, tomorrow = MONDAY + dt.timedelta(days=2), MONDAY + dt.timedelta(days=3)
-    pulse = _add_dry_pulse(data)
-    foods = {}
-    for name in ("pot", "lunch", "dinner", "tomorrow"):
-        foods[name] = f"review-{name}-pulse"
-        data.ingredients[foods[name]] = data.ingredients["review-dry-pulse"]
-        data.recipes[f"review-{name}"] = data.recipes["legumbre-0"].model_copy(
-            update={
-                "id": f"review-{name}",
-                "ingredients": [pulse.model_copy(update={"id": foods[name]})],
-            }
-        )
-    plan.sessions.append(
-        Session(
-            today, dishes=[Dish("review-pot", today, [tomorrow, tomorrow + dt.timedelta(days=1)])]
-        )
-    )
-    day = plan.day(today)
-    day.lunch, day.lunch_cook, day.dinner = "review-lunch", today, "review-dinner"
-    plan.day(tomorrow).dinner = "review-tomorrow"
-    plan.sessions.append(Session(tomorrow, dishes=[Dish("review-tomorrow", tomorrow, [tomorrow])]))
-
-    assert menu._soaked_today(data, {"plan": plan}, today) == {
-        foods["pot"],
-        foods["lunch"],
-        foods["dinner"],
-    }
-    day.lunch_cook = today - dt.timedelta(days=1)  # a pot cooked yesterday had its soak before
-    assert foods["lunch"] not in menu._soaked_today(data, {"plan": plan}, today)
-
-
-def test_a_missed_soak_is_a_dish_cooked_that_day_whose_dried_food_nobody_soaked(data):
-    plan = generate(data, MONDAY, weeks=1)
-    today = MONDAY + dt.timedelta(days=2)
     pulse = _add_dry_pulse(data)
     for name in ("pot", "dinner", "later"):
         data.recipes[f"review-{name}"] = data.recipes["legumbre-0"].model_copy(
             update={"id": f"review-{name}", "ingredients": [pulse]}
         )
-    plan.sessions.append(Session(today, dishes=[Dish("review-pot", today, [today])]))
-    plan.day(today).dinner = "review-dinner"
-    plan.day(today + dt.timedelta(days=1)).dinner = "review-later"
+    morning = Session(today, morning=True, dishes=[Dish("review-pot", today, [today])])
+    afternoon = Session(today, dishes=[Dish("review-pot", today, [tomorrow])])
+    plan.sessions += [morning, afternoon]
+    day = plan.day(today)
+    day.lunch, day.lunch_cook, day.dinner = "review-pot", today, "review-dinner"
+    plan.day(tomorrow).dinner = "review-later"
 
-    assert planner._missed_soaks(data, plan, today, set()) == 2
+    # two pots of one dish are two cooks, and the morning pot is today's lunch
+    assert planner._missed_soaks(data, plan, today, set()) == 3
     assert planner._missed_soaks(data, plan, today, {pulse.id}) == 0
+    plan.sessions.remove(morning)  # a lunch cooked that morning outside a session is a cook too
+    assert planner._missed_soaks(data, plan, today, set()) == 3
+    day.lunch_cook = today - dt.timedelta(days=1)  # cooked yesterday: not today's
+    assert planner._missed_soaks(data, plan, today, set()) == 2
