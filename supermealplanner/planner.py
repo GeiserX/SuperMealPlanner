@@ -595,24 +595,19 @@ def _repeat_limit(data: Data, weeks: int) -> int:
     return data.household.rules.max_repeats_per_4_weeks * max(1, weeks // 4)
 
 
-def cooked_on(data: Data, plan: Plan, day: dt.date) -> set[str]:
-    """The dishes a plan cooks on a day: in a session, as a lunch cooked that morning, or as the
-    dinner."""
-    cooked = {x.recipe for s in plan.sessions if s.date == day for x in s.dishes}
-    if (d := plan.day(day)) is not None:
-        for meal in ("lunch", "dinner"):
-            if (meal == "dinner" or d.lunch_cook == day) and (r := served(data, d, meal)):
-                cooked.add(r.id)
-    return cooked
-
-
 def _missed_soaks(data: Data, plan: Plan, day: dt.date, soaked: set[str]) -> int:
-    """How many dishes cooked on a redraw's first day have a food that needed soaking the evening
-    before and was not soaked."""
+    """How many cooks on a redraw's first day use a food that needed soaking the evening before
+    and was not soaked: each dish of that day's sessions, a lunch cooked that morning outside them,
+    and the dinner."""
+    cooks = [x for s in plan.sessions if s.date == day for x in s.dishes]
+    recipes = [x.recipe for x in cooks]
+    d = plan.day(day)
+    if d is not None:
+        if d.lunch_cook == day and not any(day in x.eat for x in cooks):
+            recipes.append(d.lunch)
+        recipes.append(d.dinner)
     return sum(
-        1
-        for rid in cooked_on(data, plan, day)
-        if (r := data.recipes.get(rid)) is not None and _soaks(data, r, soaked)
+        1 for rid in recipes if (r := data.recipes.get(rid)) is not None and _soaks(data, r, soaked)
     )
 
 
@@ -669,9 +664,9 @@ def generate(
     last_err: list[str] = []
     best: tuple[int, Plan, set[tuple[str, int]]] | None = None
     # A redraw first tries every seed with no food that needed soaking the evening before its
-    # first day. When none meets the rules, it tries every seed again with each pot and dinner of
-    # that day skipping such a food by chance, and keeps the plan with the fewest of them. A
-    # fresh draw has no such evening.
+    # first day, where another dish fits. Unless a plan then misses no soak, it tries every seed
+    # again with each pot and dinner of that day skipping such a food by chance. It keeps the plan
+    # with the fewest missed soaks. A fresh draw has no such evening and keeps its first plan.
     for soak_skip in (1.0, 0.5) if eaten is not None else (0.0,):
         for attempt in range(ATTEMPTS):
             season_fallbacks: set[tuple[str, int]] = set()
@@ -696,12 +691,12 @@ def generate(
             if errs:
                 last_err = errs
                 continue
-            missed = _missed_soaks(data, plan, today, soaked or set()) if 0 < soak_skip < 1 else 0
+            missed = _missed_soaks(data, plan, today, soaked or set()) if eaten is not None else 0
             if best is None or missed < best[0]:
                 best = (missed, plan, season_fallbacks)
-            if missed <= 1:  # the first pass found no plan without one
+            if missed == 0:
                 break
-        if best is not None:
+        if best is not None and best[0] == 0:
             break
     if best is None:
         raise PlanError("no plan satisfies the rules:\n" + "\n".join(last_err))
