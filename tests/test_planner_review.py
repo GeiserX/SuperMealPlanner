@@ -480,3 +480,43 @@ def test_repair_drops_the_automatic_side_from_today_on_and_keeps_manual_sides(da
         day = plan.day(date)
         assert (day.side, day.auto_side, day.swaps) == (None, None, [])
     assert (plan.day(manual.date).side, plan.day(manual.date).swaps) == (side, [swap])
+
+
+def test_a_paused_redraw_day_never_moves_a_missed_batch_onto_an_avoided_afternoon(data, tmp_path):
+    _batch_rules(data, ["wednesday", "saturday"], ["thursday", "friday"])
+    thursday, friday, saturday = (MONDAY + dt.timedelta(days=i) for i in (3, 4, 5))
+    original = generate(data, MONDAY, weeks=1)
+
+    plan = _redraw(
+        data, original, thursday, paused={thursday}, busy={friday: ["Afternoon appointment"]}
+    )
+    visible = without(plan, {thursday})
+    save_paused(data, {thursday})
+    plan.save(plans_dir(data) / f"{MONDAY}.yaml")
+    db = DB(tmp_path / "t.db")
+
+    assert validate(data, plan) == [] and validate(data, visible) == []
+    assert [(s.date, s.morning) for s in visible.sessions if s.date < saturday] == [(friday, True)]
+    keys = [x.key for x in tasks.tasks_for(data, db, friday, saturday)]
+    assert tasks.session_key(friday, False) not in keys, keys
+
+
+def test_a_paused_redraw_day_cooks_the_first_lunch_back_that_morning(data):
+    _batch_rules(data, ["wednesday", "saturday"], ["friday"])
+    thursday, friday, saturday = (MONDAY + dt.timedelta(days=i) for i in (3, 4, 5))
+    original = generate(data, MONDAY, weeks=1)
+    out = data.recipes["pollo-0"].model_copy(update={"id": "eat-out", "tags": ["out"]})
+    data.recipes[out.id] = out
+
+    plan = _redraw(
+        data,
+        original,
+        thursday,
+        paused={thursday},
+        out_days={friday: Day(friday, "", out.id, friday, "", "")},
+    )
+    visible = without(plan, {thursday})
+
+    assert not any(s.date == friday for s in visible.sessions)
+    assert visible.day(saturday).lunch_cook == saturday
+    assert validate(data, plan) == [] and validate(data, visible) == []
