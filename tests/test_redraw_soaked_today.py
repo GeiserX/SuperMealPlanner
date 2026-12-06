@@ -1,5 +1,6 @@
-"""A redraw today and the dried foods already soaked for today: what the saved task list had the
-household soak the evening before, and the chat's soak reminders."""
+"""A redraw today and the dishes it may cook today though they need a soak: the ones the saved
+plans, as the household sees them, already cook today. Soaks count by dish, as the doctor reads
+them, and come from the plans alone, so a preview on a copy of the plans agrees."""
 
 import datetime as dt
 from zoneinfo import ZoneInfo
@@ -70,191 +71,177 @@ def _dry_pot(data):
     )
 
 
-def _remind_soak(data, db, recipe, date):
-    evening = dt.datetime.combine(date - DAY, dt.time(21), ZoneInfo(data.household.timezone))
-    rid = db.add_reminder(
-        1, "ana", evening.timestamp(), "Soak it.", recipe=recipe, date=str(date), kind="soak"
-    )
-    assert db.settle_reminder(rid, "sent")
-
-
 def _redraw(start=START):
     return menu.Op("regenerate", {"from": start})
 
 
-@pytest.mark.parametrize("reminded", [True, False])
-def test_a_soak_reminder_for_tonights_dinner_lets_the_redraw_keep_it(data, reminded):
-    original, path, db = _case(data)
-    original.day(TODAY).dinner = FAVORITE
+def _apply(data, monkeypatch, ops, today=TODAY):
+    """menu.apply, and the dishes that each redraw got as cooked today."""
+    real = menu.generate
+    passed = []
+
+    def record(*args, **kwargs):
+        passed.append(kwargs.get("soaked"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(menu, "generate", record)
+    menu.apply(data, ops, today)
+    return passed
+
+
+@pytest.mark.parametrize("saved", [FAVORITE, READY])
+def test_a_redraw_keeps_tonights_dinner_only_when_the_saved_plan_had_it(data, saved):
+    original, path, _ = _case(data)
+    original.day(TODAY).dinner = saved
     _save(data, original)
-    if reminded:
-        _remind_soak(data, db, FAVORITE, TODAY)
 
     menu.apply(data, [_redraw()], TODAY)
 
     result = planner.load_plan(path)
     assert result.days[:-1] == original.days[:-1]
-    assert result.day(TODAY).dinner == (FAVORITE if reminded else READY)
+    assert result.day(TODAY).dinner == saved
     assert planner.validate(data, result) == []
 
 
-def test_a_soak_reminder_for_a_dinner_swapped_to_the_dried_pulse_counts_that_pulse(data):
+def test_the_saved_dinner_counts_for_its_own_dish_only(data):
     original, path, db = _case(data)
-    original.day(TODAY).swaps = [planner.Swap("dinner", "garbanzo", DRY)]
-    _save(data, original)
-    _remind_soak(data, db, READY, TODAY)
-
-    menu.apply(data, [_redraw()], TODAY)
-
-    assert planner.load_plan(path).day(TODAY).dinner == FAVORITE
-
-
-def test_a_soak_reminder_for_another_day_does_not_count_today(data):
-    _, path, db = _case(data)
-    _remind_soak(data, db, FAVORITE, TODAY + DAY)
-
-    menu.apply(data, [_redraw()], TODAY)
-
-    assert planner.load_plan(path).day(TODAY).dinner == READY
-
-
-def test_the_soak_before_a_pot_today_counts_for_any_dish_with_that_food(data):
-    original, path, _ = _case(data)
-    menu._put_lunch(original, original.day(TODAY), _dry_pot(data), TODAY)
-    _save(data, original)
-
-    menu.apply(data, [_redraw()], TODAY)
-
-    assert planner.load_plan(path).day(TODAY).dinner == FAVORITE
-
-
-def test_a_pot_tomorrow_soaks_this_evening_and_does_not_count_today(data):
-    original, path, _ = _case(data)
-    later = planner.generate(data, TODAY + DAY, 4, previous=original)
-    menu._put_lunch(later, later.day(TODAY + DAY), _dry_pot(data), TODAY + DAY)
-    _save(data, later)
-
-    menu.apply(data, [_redraw()], TODAY)
-
-    assert planner.load_plan(path).day(TODAY).dinner == READY
-
-
-def test_a_pot_today_swapped_to_the_dried_pulse_counts(data):
-    original, path, db = _case(data)
-    ready_pot = _recipe(
-        data, "review-ready-pot", base="legumbre-0", ingredients=data.recipes[READY].ingredients
+    other = _recipe(
+        data, "review-other-favorite", season=[11], ingredients=data.recipes[FAVORITE].ingredients
     )
-    day = original.day(TODAY)
-    menu._put_lunch(original, day, ready_pot, TODAY)
-    day.swaps = [planner.Swap("lunch", "garbanzo", DRY)]
+    db.rate(other, "ana", 1, TODAY)
+    db.rate(other, "luis", 1, TODAY)
+    db.rate(FAVORITE, "ana", 0, TODAY)  # neutral: the liked dish would win if its food counted
+    original.day(TODAY).dinner = FAVORITE
+    _save(data, original)
+
+    menu.apply(data, [_redraw()], TODAY)
+
+    assert planner.load_plan(path).day(TODAY).dinner == FAVORITE
+
+
+def test_a_soak_reminder_does_not_count_without_the_saved_dish(data, monkeypatch):
+    _, path, db = _case(data)
+    evening = dt.datetime.combine(TODAY - DAY, dt.time(21), ZoneInfo(data.household.timezone))
+    rid = db.add_reminder(
+        1, "ana", evening.timestamp(), "Soak it.", recipe=FAVORITE, date=str(TODAY), kind="soak"
+    )
+    assert db.settle_reminder(rid, "sent")
+
+    passed = _apply(data, monkeypatch, [_redraw()])
+
+    assert FAVORITE not in passed[0]
+    assert planner.load_plan(path).day(TODAY).dinner == READY
+
+
+def test_a_pot_today_counts_and_its_food_does_not_count_for_tonights_dinner(data, monkeypatch):
+    original, path, _ = _case(data)
+    dry_pot = _dry_pot(data)
+    menu._put_lunch(original, original.day(TODAY), dry_pot, TODAY)
+    _save(data, original)
+
+    passed = _apply(data, monkeypatch, [_redraw()])
+
+    assert passed == [{dry_pot, READY}]
+    assert planner.load_plan(path).day(TODAY).dinner == READY
+
+
+def test_a_pot_cooked_this_morning_leaves_no_soak_for_tonights_dinner(data):
+    original, path, db = _case(data)
+    menu._put_lunch(original, original.day(TODAY), _dry_pot(data), TODAY)
     db.mark_task(tasks.session_key(TODAY, True), tasks.DONE, "ana")
     _save(data, original)
 
     menu.apply(data, [_redraw()], TODAY)
 
-    result = planner.load_plan(path).day(TODAY)
-    assert (result.lunch, result.swaps) == (ready_pot, day.swaps)
-    assert result.dinner == FAVORITE
+    assert planner.load_plan(path).day(TODAY).dinner == READY
 
 
-def test_tomorrows_lunch_swapped_to_the_dried_pulse_counts_for_its_pot_today(data):
-    original, path, _ = _case(data)
-    saturday = TODAY - DAY
-    ready_pot = _recipe(
-        data, "review-ready-pot", base="legumbre-0", ingredients=data.recipes[READY].ingredients
-    )
-    menu._put_lunch(original, original.day(TODAY), ready_pot, saturday)
-    original.day(TODAY).swaps = [planner.Swap("lunch", "garbanzo", DRY)]
-    data.recipes[FAVORITE].season = [10, 11]
+def test_a_pot_tomorrow_does_not_count_today(data, monkeypatch):
+    original, _, _ = _case(data)
+    later = planner.generate(data, TODAY + DAY, 4, previous=original)
+    dry_pot = _dry_pot(data)
+    menu._put_lunch(later, later.day(TODAY + DAY), dry_pot, TODAY + DAY)
+    _save(data, later)
+
+    assert dry_pot not in _apply(data, monkeypatch, [_redraw()])[0]
+
+
+def test_a_lunch_cooked_this_morning_outside_a_session_counts(data, monkeypatch):
+    original, _, _ = _case(data)
+    dry_pot = _dry_pot(data)
+    day = original.day(TODAY)
+    day.lunch, day.lunch_cook = dry_pot, TODAY
     _save(data, original)
 
-    menu.apply(data, [_redraw()], saturday)
-
-    assert planner.load_plan(path).day(saturday).dinner == FAVORITE
+    assert dry_pot in _apply(data, monkeypatch, [_redraw()])[0]
 
 
-def test_a_pot_that_a_saved_pause_moved_to_today_counts(data):
-    original, path, db = _case(data)
+def test_a_lunch_cooked_earlier_does_not_count_today(data, monkeypatch):
+    original, _, _ = _case(data)
     dry_pot = _dry_pot(data)
     menu._put_lunch(original, original.day(TODAY), dry_pot, TODAY - DAY)
     _save(data, original)
-    planner.save_paused(data, {TODAY - DAY})
-    assert planner.Plans(data).day(TODAY).lunch_cook == TODAY
-    db.mark_task(tasks.session_key(TODAY, True), tasks.DONE, "ana")
 
-    menu.apply(data, [_redraw()], TODAY)
-
-    result = planner.load_plan(path).day(TODAY)
-    assert (result.lunch, result.lunch_cook) == (dry_pot, TODAY)
-    assert result.dinner == FAVORITE
+    assert dry_pot not in _apply(data, monkeypatch, [_redraw()])[0]
 
 
-def test_a_dinner_a_saved_pause_hid_does_not_count_after_a_resume(data):
-    original, path, db = _case(data)
-    original.day(TODAY).dinner = FAVORITE
+@pytest.mark.parametrize("paused", ["yesterday", "today"])
+def test_a_pot_counts_on_the_day_the_saved_pause_cooks_it(data, monkeypatch, paused):
+    original, _, _ = _case(data)
+    dry_pot = _dry_pot(data)
+    if paused == "yesterday":  # the pause moved yesterday's pot to today
+        menu._put_lunch(original, original.day(TODAY), dry_pot, TODAY - DAY)
+        planner.save_paused(data, {TODAY - DAY})
+        assert planner.Plans(data).day(TODAY).lunch_cook == TODAY
+    else:  # the pause hides today and its pot
+        menu._put_lunch(original, original.day(TODAY), dry_pot, TODAY)
+        planner.save_paused(data, {TODAY})
     _save(data, original)
-    _remind_soak(data, db, FAVORITE, TODAY + DAY)  # a reminder for another day: no soak today
-    planner.save_paused(data, {TODAY})
 
-    menu.apply(data, [menu.Op("resume", {"from": TODAY, "to": TODAY}), _redraw()], TODAY)
+    passed = _apply(data, monkeypatch, [_redraw()])
 
-    assert planner.load_plan(path).day(TODAY).dinner == READY
+    assert (dry_pot in passed[0]) == (paused == "yesterday")
 
 
 @pytest.mark.parametrize("shadow", ["dinner", "pot"])
-def test_a_meal_of_a_plan_a_newer_plan_replaces_does_not_count(data, shadow):
-    _, path, _ = _case(data, overlap=True)
+def test_a_meal_of_a_plan_a_newer_plan_replaces_does_not_count(data, monkeypatch, shadow):
+    _case(data, overlap=True)
     older = planner.load_plan(planner.plans_dir(data) / f"{START - DAY * 7}.yaml")
     if shadow == "dinner":
         older.day(TODAY).dinner = FAVORITE
+        shadowed = FAVORITE
     else:
-        menu._put_lunch(older, older.day(TODAY), _dry_pot(data), TODAY)
+        shadowed = _dry_pot(data)
+        menu._put_lunch(older, older.day(TODAY), shadowed, TODAY)
     _save(data, older)
-    assert planner.Plans(data).day(TODAY).dinner == READY
 
-    menu.apply(data, [_redraw()], TODAY)
-
-    assert planner.load_plan(path).day(TODAY).dinner == READY
+    assert shadowed not in _apply(data, monkeypatch, [_redraw()])[0]
 
 
 @pytest.mark.parametrize("kind", ["pause", "shift"])
 @pytest.mark.parametrize("edit_first", [True, False])
-def test_the_soaked_foods_are_read_before_the_blocks_edits(data, monkeypatch, kind, edit_first):
+def test_the_cooked_dishes_are_read_before_the_blocks_edits(data, monkeypatch, kind, edit_first):
     original, _, _ = _case(data)
-    menu._put_lunch(original, original.day(TODAY), _dry_pot(data), TODAY)
+    dry_pot = _dry_pot(data)
+    menu._put_lunch(original, original.day(TODAY), dry_pot, TODAY)
     _save(data, original)
-    real_generate = menu.generate
-    passed = []
-
-    def record(*args, **kwargs):
-        passed.append(kwargs.get("soaked"))
-        return real_generate(*args, **kwargs)
-
-    monkeypatch.setattr(menu, "generate", record)
     edit = (
         menu.Op("pause", {"from": TODAY, "to": TODAY})
         if kind == "pause"
         else menu.Op("shift", {"from": TODAY, "weeks": 1})
     )
-    menu.apply(data, [edit, _redraw()] if edit_first else [_redraw(), edit], TODAY)
 
-    assert passed == [{DRY}]
+    passed = _apply(data, monkeypatch, [edit, _redraw()] if edit_first else [_redraw(), edit])
+
+    assert passed == [{dry_pot, READY}]
 
 
 def test_the_opening_pot_of_a_later_plan_counts_before_that_plan_starts(data, monkeypatch):
     original, _, _ = _case(data)
     later_start = TODAY + DAY
     later = planner.generate(data, later_start, 4, today=TODAY - DAY * 3, previous=original)
-    menu._put_lunch(later, later.day(later_start), _dry_pot(data), TODAY)
+    dry_pot = _dry_pot(data)
+    menu._put_lunch(later, later.day(later_start), dry_pot, TODAY)
     _save(data, later)
-    real_generate = menu.generate
-    passed = []
 
-    def record(*args, **kwargs):
-        passed.append(kwargs.get("soaked"))
-        return real_generate(*args, **kwargs)
-
-    monkeypatch.setattr(menu, "generate", record)
-    menu.apply(data, [_redraw(later_start)], TODAY)
-
-    assert passed == [{DRY}]
+    assert dry_pot in _apply(data, monkeypatch, [_redraw(later_start)])[0]
