@@ -601,3 +601,26 @@ def test_a_pot_shared_by_two_lunches_counts_as_one_cook(data):
     assert plan.sessions[0].dishes[0].eat == [dt.date(2026, 10, 26 + i) for i in range(3)]
     assert plan.day(dt.date(2026, 10, 31)).lunch == neutral
     assert validate(data, plan) == []
+
+
+def test_a_redraw_never_serves_tonight_a_dinner_that_needed_soaking_last_night(data):
+    _batch_rules(data, ["wednesday", "saturday"])
+    start, sunday = dt.date(2026, 10, 26), dt.date(2026, 11, 1)
+    original = generate(data, start, weeks=1)
+    dry, ready = "dry-dinner", "ready-dinner"
+    data.recipes[dry] = data.recipes["crema-legumbre-0"].model_copy(
+        update={"id": dry, "season": [11], "ingredients": data.recipes["legumbre-0"].ingredients}
+    )
+    data.recipes[ready] = data.recipes["crema-legumbre-1"].model_copy(
+        update={"id": ready, "season": [11], "ingredients": data.recipes["pollo-0"].ingredients}
+    )
+    data.ingredients["garbanzo"].soak = True
+    for r in data.recipes.values():
+        if r.id not in (dry, ready) and "dinner" in r.meals and not r.has("side"):
+            r.season = [10]
+    eaten = {d.date: d for d in original.days if d.date < sunday}
+
+    plan = generate(data, start, weeks=1, today=sunday, eaten=eaten, ratings={dry: 2})
+
+    assert plan.day(sunday).dinner == ready
+    assert validate(data, plan) == []

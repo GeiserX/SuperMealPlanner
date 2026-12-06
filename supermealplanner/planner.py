@@ -875,10 +875,10 @@ def _draft(
             for r in meal_recipes(slot.meal, kinds, slot.dates, slot.cook)
             if slot.session is not None or can_prepare(r, slot.dates[0])
         ]
-        if slot.session is not None and slot.cook == redraw_from:
-            # The evening before a redraw is gone, so a pot cooked that day skips a dish that
-            # needed soaking then. It keeps one that brings what the week still lacks, and it
-            # skips nothing when no other dish fits the repeat limit.
+        if slot.cook == redraw_from:
+            # The evening before a redraw is gone, so a pot or a dinner cooked that day skips a
+            # dish that needed soaking then. It keeps one that brings what the week still lacks,
+            # and it skips nothing when no other dish fits the repeat limit.
             week = _week_of(slot.dates[0], start)
             lacks = [tag for tag, minimum in minimums if weekly_need(week, tag, minimum)]
             unsoaked = [
