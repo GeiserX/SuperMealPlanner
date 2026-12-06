@@ -612,11 +612,10 @@ def _missed_soaks(data: Data, plan: Plan, day: dt.date, soaked: set[str]) -> int
 
 
 def _soaks(data: Data, r: Recipe, soaked: set[str]) -> bool:
-    """Whether a recipe has a food that soaks the evening before it is cooked and is not among
-    the foods already soaked."""
-    return any(
-        i.id not in soaked and (ing := data.ingredients.get(i.id)) is not None and ing.soak
-        for i in r.ingredients
+    """Whether a dish needs a soak the evening before it is cooked that it did not get: it has a
+    food marked `soak`, and it is not among the dishes already soaked."""
+    return r.id not in soaked and any(
+        (ing := data.ingredients.get(i.id)) is not None and ing.soak for i in r.ingredients
     )
 
 
@@ -642,7 +641,8 @@ def generate(
     the first session can use a batch afternoon that is still ahead of today.
     cooked: sessions and their lunches to keep when redrawing a plan. eaten: days to keep as served.
     known_errors: rule breaks the redraw may keep. out_days: old days whose out meals stay set.
-    soaked: the dried foods already soaked for a redraw's first day."""
+    soaked: the dishes a redraw's first day may cook without a new soak (the saved plan cooks
+    them that day)."""
     if start.weekday() != 0:
         raise ValueError(f"{start} is not a Monday")
     busy = busy or {}
@@ -662,6 +662,8 @@ def generate(
     for warning in fixed_conflicts(data):
         log.warning(warning)
     last_err: list[str] = []
+    # a pot already cooked on the redraw day cannot change, so it is no missed soak of the draw
+    done = {x.recipe for s, _ in cooked if s.date == today for x in s.dishes}
     best: tuple[int, Plan, set[tuple[str, int]]] | None = None
     # A redraw first tries every seed with no food that needed soaking the evening before its
     # first day, where another dish fits. Unless a plan then misses no soak, it tries every seed
@@ -691,7 +693,11 @@ def generate(
             if errs:
                 last_err = errs
                 continue
-            missed = _missed_soaks(data, plan, today, soaked or set()) if eaten is not None else 0
+            missed = (
+                _missed_soaks(data, plan, today, (soaked or set()) | done)
+                if eaten is not None
+                else 0
+            )
             if best is None or missed < best[0]:
                 best = (missed, plan, season_fallbacks)
             if missed == 0:
@@ -913,7 +919,7 @@ def _draft(
             for r in meal_recipes(slot.meal, kinds, slot.dates, slot.cook)
             if slot.session is not None or can_prepare(r, slot.dates[0])
         ]
-        if skip:  # a food the plan in place cooked that day had its soak
+        if skip:  # a dish that had its soak for that day may stay
             eligible = [r for r in eligible if not _soaks(data, r, soaked)] or eligible
         preferred = [
             r
