@@ -28,6 +28,9 @@ import yaml
 from .model import WEEKDAYS, Data, Recipe
 
 ATTEMPTS = 400
+# A redraw first tries this many draws that skip, on the redraw day, a dish that needed soaking
+# the evening before. When none meets the rules, the remaining draws may use such a dish.
+SOAK_ATTEMPTS = 100
 VARIETY_DAYS = 6  # the same recipe is not cooked again within this many days
 AHEAD_KEEPS_DAYS = 3  # how long prep from a cooking session keeps
 FIRST_SESSION_LOOKBACK = dt.timedelta(days=3)
@@ -656,6 +659,7 @@ def generate(
             cooked,
             eaten,
             out_days,
+            skip_soaked=attempt < SOAK_ATTEMPTS,
         )
         errs = new_rule_breaks(rule_breaks(data, plan), known_errors)
         if not errs:
@@ -688,6 +692,7 @@ def _draft(
     cooked,
     eaten=None,
     out_days=None,
+    skip_soaked: bool = False,
 ) -> Plan:
     rng = random.Random(seed)
     hh = data.household
@@ -856,11 +861,6 @@ def _draft(
             return 0.0
         return 1.0 + missing / max(1, remaining)
 
-    minimums = (
-        ("legume", rules.legumes_min),
-        ("fish", rules.fish_min),
-        ("oily-fish", rules.oily_fish_min),
-    )
     pots: dict[int, set[str]] = {}  # the dishes each new session already cooks, by id(session)
 
     def fits(r: Recipe, slot: _Slot) -> bool:
@@ -875,18 +875,10 @@ def _draft(
             for r in meal_recipes(slot.meal, kinds, slot.dates, slot.cook)
             if slot.session is not None or can_prepare(r, slot.dates[0])
         ]
-        if slot.cook == redraw_from:
+        if skip_soaked and slot.cook == redraw_from:
             # The evening before a redraw is gone, so a pot or a dinner cooked that day skips a
-            # dish that needed soaking then. It keeps one that brings what the week still lacks,
-            # and it skips nothing when no other dish fits the repeat limit.
-            week = _week_of(slot.dates[0], start)
-            lacks = [tag for tag, minimum in minimums if weekly_need(week, tag, minimum)]
-            unsoaked = [
-                r
-                for r in eligible
-                if fits(r, slot) and (not _soaks(data, r) or any(r.has(t) for t in lacks))
-            ]
-            eligible = unsoaked or eligible
+            # dish that needed soaking then, when another dish fits.
+            eligible = [r for r in eligible if not _soaks(data, r)] or eligible
         preferred = [
             r
             for r in eligible
