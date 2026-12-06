@@ -28,9 +28,6 @@ import yaml
 from .model import WEEKDAYS, Data, Recipe
 
 ATTEMPTS = 400
-# A redraw first tries this many draws that skip, on the redraw day, a dish that needed soaking
-# the evening before. When none meets the rules, the remaining draws may use such a dish.
-SOAK_ATTEMPTS = 100
 VARIETY_DAYS = 6  # the same recipe is not cooked again within this many days
 AHEAD_KEEPS_DAYS = 3  # how long prep from a cooking session keeps
 FIRST_SESSION_LOOKBACK = dt.timedelta(days=3)
@@ -598,9 +595,34 @@ def _repeat_limit(data: Data, weeks: int) -> int:
     return data.household.rules.max_repeats_per_4_weeks * max(1, weeks // 4)
 
 
-def _soaks(data: Data, r: Recipe) -> bool:
-    """Whether a recipe has a food that soaks the evening before its pot is cooked."""
-    return any((ing := data.ingredients.get(i.id)) is not None and ing.soak for i in r.ingredients)
+def cooked_on(data: Data, plan: Plan, day: dt.date) -> set[str]:
+    """The dishes a plan cooks on a day: in a session, as a lunch cooked that morning, or as the
+    dinner."""
+    cooked = {x.recipe for s in plan.sessions if s.date == day for x in s.dishes}
+    if (d := plan.day(day)) is not None:
+        for meal in ("lunch", "dinner"):
+            if (meal == "dinner" or d.lunch_cook == day) and (r := served(data, d, meal)):
+                cooked.add(r.id)
+    return cooked
+
+
+def _missed_soaks(data: Data, plan: Plan, day: dt.date, soaked: set[str]) -> int:
+    """How many dishes cooked on a redraw's first day have a food that needed soaking the evening
+    before and was not soaked."""
+    return sum(
+        1
+        for rid in cooked_on(data, plan, day)
+        if (r := data.recipes.get(rid)) is not None and _soaks(data, r, soaked)
+    )
+
+
+def _soaks(data: Data, r: Recipe, soaked: set[str]) -> bool:
+    """Whether a recipe has a food that soaks the evening before it is cooked and is not among
+    the foods already soaked."""
+    return any(
+        i.id not in soaked and (ing := data.ingredients.get(i.id)) is not None and ing.soak
+        for i in r.ingredients
+    )
 
 
 def generate(
@@ -617,13 +639,15 @@ def generate(
     eaten: dict[dt.date, Day] | None = None,
     known_errors: list[RuleBreak] | None = None,
     out_days: dict[dt.date, Day] | None = None,
+    soaked: set[str] | None = None,
 ) -> Plan:
     """ratings: recipe -> the household's summed 👍/👎 votes. A liked dish comes up more often; a
     disliked one only fills a slot nothing else can. paused: the paused days, when a change not
     yet saved has new ones (read from disk otherwise). With a preceding plan and a household date,
     the first session can use a batch afternoon that is still ahead of today.
     cooked: sessions and their lunches to keep when redrawing a plan. eaten: days to keep as served.
-    known_errors: rule breaks the redraw may keep. out_days: old days whose out meals stay set."""
+    known_errors: rule breaks the redraw may keep. out_days: old days whose out meals stay set.
+    soaked: the dried foods already soaked for a redraw's first day."""
     if start.weekday() != 0:
         raise ValueError(f"{start} is not a Monday")
     busy = busy or {}
@@ -643,35 +667,50 @@ def generate(
     for warning in fixed_conflicts(data):
         log.warning(warning)
     last_err: list[str] = []
-    for attempt in range(ATTEMPTS):
-        season_fallbacks: set[tuple[str, int]] = set()
-        plan = _draft(
-            data,
-            start,
-            weeks,
-            busy,
-            previous,
-            base_seed + attempt,
-            ratings or {},
-            paused,
-            season_fallbacks,
-            today,
-            cooked,
-            eaten,
-            out_days,
-            skip_soaked=attempt < SOAK_ATTEMPTS,
+    best: tuple[int, Plan, set[tuple[str, int]]] | None = None
+    # A redraw first tries every seed with no food that needed soaking the evening before its
+    # first day. When none meets the rules, it tries every seed again with each pot and dinner of
+    # that day skipping such a food by chance, and keeps the plan with the fewest of them. A
+    # fresh draw has no such evening.
+    for soak_skip in (1.0, 0.5) if eaten is not None else (0.0,):
+        for attempt in range(ATTEMPTS):
+            season_fallbacks: set[tuple[str, int]] = set()
+            plan = _draft(
+                data,
+                start,
+                weeks,
+                busy,
+                previous,
+                base_seed + attempt,
+                ratings or {},
+                paused,
+                season_fallbacks,
+                today,
+                cooked,
+                eaten,
+                out_days,
+                soak_skip=soak_skip,
+                soaked=soaked,
+            )
+            errs = new_rule_breaks(rule_breaks(data, plan), known_errors)
+            if errs:
+                last_err = errs
+                continue
+            missed = _missed_soaks(data, plan, today, soaked or set()) if 0 < soak_skip < 1 else 0
+            if best is None or missed < best[0]:
+                best = (missed, plan, season_fallbacks)
+            if missed <= 1:  # the first pass found no plan without one
+                break
+        if best is not None:
+            break
+    if best is None:
+        raise PlanError("no plan satisfies the rules:\n" + "\n".join(last_err))
+    _, plan, season_fallbacks = best
+    for meal, month in sorted(season_fallbacks):
+        log.warning(
+            "no eligible %s recipes in season for month %d: using the full rotation", meal, month
         )
-        errs = new_rule_breaks(rule_breaks(data, plan), known_errors)
-        if not errs:
-            for meal, month in sorted(season_fallbacks):
-                log.warning(
-                    "no eligible %s recipes in season for month %d: using the full rotation",
-                    meal,
-                    month,
-                )
-            return plan
-        last_err = errs
-    raise PlanError("no plan satisfies the rules:\n" + "\n".join(last_err))
+    return plan
 
 
 class PlanError(Exception):
@@ -692,7 +731,8 @@ def _draft(
     cooked,
     eaten=None,
     out_days=None,
-    skip_soaked: bool = False,
+    soak_skip: float = 0.0,
+    soaked: set[str] | None = None,
 ) -> Plan:
     rng = random.Random(seed)
     hh = data.household
@@ -701,6 +741,7 @@ def _draft(
     dates = [start + dt.timedelta(days=i) for i in range(7 * weeks)]
     redraw_from = today if eaten is not None else None
     eaten = eaten or {}
+    soaked = soaked or set()
     out_days = out_days or {}
     out_meals = {
         (date, meal): recipe.id
@@ -869,16 +910,16 @@ def _draft(
         joins = slot.session is not None and r.id in pots.get(id(slot.session), set())
         return joins or count.get(r.id, 0) < repeat_limit
 
-    def candidates(slot: _Slot, kinds: set[str]) -> tuple[list[Recipe], list[Recipe]]:
+    def candidates(
+        slot: _Slot, kinds: set[str], skip: bool = False
+    ) -> tuple[list[Recipe], list[Recipe]]:
         eligible = [
             r
             for r in meal_recipes(slot.meal, kinds, slot.dates, slot.cook)
             if slot.session is not None or can_prepare(r, slot.dates[0])
         ]
-        if skip_soaked and slot.cook == redraw_from:
-            # The evening before a redraw is gone, so a pot or a dinner cooked that day skips a
-            # dish that needed soaking then, when another dish fits.
-            eligible = [r for r in eligible if not _soaks(data, r)] or eligible
+        if skip:  # a food the plan in place cooked that day had its soak
+            eligible = [r for r in eligible if not _soaks(data, r, soaked)] or eligible
         preferred = [
             r
             for r in eligible
@@ -897,7 +938,10 @@ def _draft(
         need_kind = {"batch"} if slot.meal == "lunch" else {"quick", "assemble"}
         if slot.meal == "lunch" and slot.session and slot.session.morning:
             need_kind = {"batch", "quick"}
-        eligible, preferred = candidates(slot, need_kind)
+        # The evening before a redraw is gone, so a pot or a dinner cooked that day skips a food
+        # that needed soaking then (in the second pass, by chance), when another dish fits.
+        skip = slot.cook == redraw_from and (soak_skip >= 1 or rng.random() < soak_skip)
+        eligible, preferred = candidates(slot, need_kind, skip)
         if not preferred and len(slot.dates) == 2 and slot.dates[1].month != month:
             # Give each month its own dish when either day has one that nobody dislikes and that
             # fits the repeat limit. Otherwise one shared dish within the limit, even a disliked
@@ -907,7 +951,9 @@ def _draft(
             own_dish = any(
                 r.id not in spans and ratings.get(r.id, 0) >= 0 and fits(r, slot)
                 for day in slot.dates
-                for r in candidates(_Slot(slot.meal, [day], slot.cook, slot.session), need_kind)[0]
+                for r in candidates(
+                    _Slot(slot.meal, [day], slot.cook, slot.session), need_kind, skip
+                )[0]
             )
             if shared and not own_dish:
                 eligible = shared
@@ -916,7 +962,7 @@ def _draft(
                 slot.dates = [d0]
                 pos = bisect_left(slots, second, lo=i + 1, key=lambda s: s.dates[0])
                 slots.insert(pos, _Slot("lunch", [second], slot.cook, slot.session))
-                eligible, preferred = candidates(slot, need_kind)
+                eligible, preferred = candidates(slot, need_kind, skip)
         cands = []
         if preferred:
             legume_bonus = 3 * weekly_need(week, "legume", rules.legumes_min)

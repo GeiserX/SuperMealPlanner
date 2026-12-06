@@ -52,6 +52,7 @@ from .planner import (
     Swap,
     _eligible,
     _week_of,
+    cooked_on,
     generate,
     has_main_salad,
     load_plan,
@@ -589,6 +590,19 @@ def _redraw_minimums(
     return weekly_minimum_breaks(data, Plan(start, 4, 0, days, []))
 
 
+def _soaked_today(data: Data, plans: dict[Path, Plan], today: dt.date) -> set[str]:
+    """The dried foods that the plans in place cook today. Their soak was due the evening before,
+    so a redraw today may still cook them."""
+    return {
+        i.id
+        for plan in plans.values()
+        for rid in cooked_on(data, plan, today)
+        if (r := data.recipes.get(rid)) is not None
+        for i in r.ingredients
+        if (food := data.ingredients.get(i.id)) is not None and food.soak
+    }
+
+
 def _redraw_kept_breaks(
     data: Data, plans: dict[Path, Plan], start: dt.date, today: dt.date
 ) -> tuple[list[RuleBreak], dict[dt.date, dict[str, str]]]:
@@ -637,9 +651,10 @@ def _regenerate(
     known_minimums: list[RuleBreak],
     kept_breaks: list[RuleBreak],
     kept_meals: dict[dt.date, dict[str, str]],
+    soaked: set[str],
 ) -> tuple[set[Path], list[RuleBreak]]:
-    """Draw the plan anew from today. kept_breaks and kept_meals: from _redraw_kept_breaks,
-    before any edits. Returns the plans it touched and the kept breaks the new draw has, for the
+    """Draw the plan anew from today. kept_breaks and kept_meals: from _redraw_kept_breaks, and
+    soaked: from _soaked_today, all before any edits. Returns the plans it touched and the kept breaks the new draw has, for the
     final check."""
     start = op.args["from"]
     end = start + dt.timedelta(weeks=4)
@@ -692,6 +707,7 @@ def _regenerate(
             eaten=eaten,
             known_errors=known_errors,
             out_days=out_days,
+            soaked=soaked,
         )
     except PlanError as e:
         raise MenuError(str(e)[:300]) from None
@@ -884,6 +900,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         redraws = [op.args["from"] for op in ops if op.kind == "regenerate"]
         redraw_minimums = {start: _redraw_minimums(data, plans, start, today) for start in redraws}
         redraw_kept = {start: _redraw_kept_breaks(data, plans, start, today) for start in redraws}
+        soaked = _soaked_today(data, plans, today)
         daily = [
             error for errors in known.values() for error in errors if isinstance(error.key, str)
         ]
@@ -909,6 +926,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
                     today,
                     minimums,
                     *redraw_kept[start],
+                    soaked,
                 )
                 touched |= drawn
                 known[plans_dir(data) / f"{start.isoformat()}.yaml"] = minimums + kept + daily
