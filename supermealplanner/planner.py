@@ -844,6 +844,18 @@ def _draft(
             for r in meal_recipes(slot.meal, kinds, slot.dates, slot.cook)
             if slot.session is not None or can_prepare(r, slot.dates[0])
         ]
+        if slot.session is not None and slot.cook == redraw_from:
+            # The evening before a redraw is gone, so a pot cooked that day skips a dish that
+            # needed soaking then, when another dish fits.
+            unsoaked = [
+                r
+                for r in eligible
+                if not any(
+                    (ing := data.ingredients.get(i.id)) is not None and ing.soak
+                    for i in r.ingredients
+                )
+            ]
+            eligible = unsoaked or eligible
         preferred = [
             r
             for r in eligible
@@ -906,8 +918,10 @@ def _draft(
                 score += LIKED * min(ratings.get(r.id, 0), 2)
                 cands.append((score, r.id))
         else:
-            # relax variety for this slot rather than fail the whole plan; a disliked dish last
-            cands = [(rng.random() - (ratings.get(r.id, 0) < 0), r.id) for r in eligible]
+            # relax variety for this slot rather than fail the whole plan: within the repeat limit
+            # when a dish can be, and a disliked dish last
+            within = [r for r in eligible if count.get(r.id, 0) < repeat_limit] or eligible
+            cands = [(rng.random() - (ratings.get(r.id, 0) < 0), r.id) for r in within]
         if not cands:
             raise PlanError(
                 f"no {slot.meal} recipe fits {d0} (kinds {sorted(need_kind)}, month {month}): "
@@ -994,11 +1008,14 @@ def _draft(
         days.append(day)
 
     for s in sessions:
-        s.dishes = [
-            Dish(recipe=x.recipe, cook=x.cook, eat=x.dates)
-            for x in slots
-            if x.meal == "lunch" and x.session is s
-        ]
+        pots: dict[str, Dish] = {}  # two lunches of a session with the same dish share one pot
+        for x in slots:
+            if x.meal == "lunch" and x.session is s and x.recipe:
+                if x.recipe in pots:
+                    pots[x.recipe].eat += x.dates
+                else:
+                    pots[x.recipe] = Dish(recipe=x.recipe, cook=x.cook, eat=list(x.dates))
+        s.dishes = list(pots.values())
     sessions = sorted(
         [s for s, _ in cooked] + [s for s in sessions if s.dishes],
         key=lambda s: (s.date, not s.morning),
