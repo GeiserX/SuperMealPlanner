@@ -385,7 +385,7 @@ def _redraw(data, original, today, **options):
 
 
 def test_a_month_split_keeps_a_dish_at_the_repeat_limit_out_of_both_halves(data):
-    _batch_rules(data, ["wednesday", "friday"], limit=3)
+    _batch_rules(data, ["wednesday", "friday"], limit=2)
     capped, disliked, november = "pollo-0", "pollo-1", "pollo-2"
     _only_batch_lunches(data, {capped: [10, 11], disliked: [10, 11], november: [11]})
 
@@ -520,3 +520,84 @@ def test_a_paused_redraw_day_cooks_the_first_lunch_back_that_morning(data):
     assert not any(s.date == friday for s in visible.sessions)
     assert visible.day(saturday).lunch_cook == saturday
     assert validate(data, plan) == [] and validate(data, visible) == []
+
+
+def test_a_redraw_day_pot_still_soaks_a_legume_the_week_needs(data):
+    data.household.batch.preferred_days = ["wednesday", "saturday"]
+    rules = data.household.rules
+    rules.legumes_min, rules.fish_min, rules.oily_fish_min = 2, 0, 0
+    data.household.people[0].avoid_tags_at_dinner.append("legume")
+    data.ingredients["garbanzo"].soak = data.ingredients["lenteja"].soak = True
+    wednesday = MONDAY + dt.timedelta(days=2)
+    original = generate(data, MONDAY, weeks=1)
+    dinner = next(
+        r.id for r in data.recipes.values() if "dinner" in r.meals and not r.has("legume")
+    )
+    eaten = {}
+    for d in original.days:
+        if d.date < wednesday:
+            d.lunch, d.dinner = "pollo-0", dinner
+            eaten[d.date] = d
+
+    plan = generate(data, MONDAY, weeks=1, today=wednesday, eaten=eaten)
+
+    assert validate(data, plan) == []
+
+
+def test_a_redraw_day_pot_soaks_rather_than_pass_the_repeat_limit(data):
+    _batch_rules(data, ["wednesday", "saturday"], ["friday"], limit=1)
+    tuesday, friday, sunday = (MONDAY + dt.timedelta(days=i) for i in (1, 4, 6))
+    original = generate(data, MONDAY, weeks=1)
+    out = data.recipes["pollo-0"].model_copy(update={"id": "eat-out", "tags": ["out"]})
+    data.recipes[out.id] = out
+    data.ingredients["garbanzo"].soak = True
+    _only_batch_lunches(data, {"pollo-0": [10], "legumbre-0": [10]})
+    for r in data.recipes.values():
+        if r.kind == "quick":
+            r.meals = [m for m in r.meals if m != "lunch"]
+    opening = next(s for s in original.sessions if s.date == MONDAY)
+    opening.dishes = [Dish(recipe="pollo-0", cook=MONDAY, eat=[MONDAY, tuesday])]
+    eaten = {d.date: d for d in original.days if d.date < friday}
+    for d in eaten.values():
+        d.lunch, d.lunch_cook = "pollo-0", MONDAY
+
+    plan = generate(
+        data,
+        MONDAY,
+        weeks=1,
+        today=friday,
+        cooked=[(opening, [eaten[MONDAY], eaten[tuesday]])],
+        eaten=eaten,
+        out_days={sunday: Day(sunday, "", out.id, sunday, "", "")},
+    )
+
+    assert plan.day(friday).lunch == "legumbre-0"
+    assert validate(data, plan) == []
+
+
+def test_a_second_lunch_joins_its_sessions_pot_before_a_disliked_dish(data):
+    start = dt.date(2026, 10, 26)
+    saturday, sunday = dt.date(2026, 10, 31), dt.date(2026, 11, 1)
+    _batch_rules(data, ["wednesday", "friday"], limit=2)
+    shared, disliked = "pollo-0", "pollo-2"
+    _only_batch_lunches(
+        data, {shared: [10, 11], "pollo-1": [10], "pescado-batch": [10], disliked: [10, 11]}
+    )
+
+    for seed in range(40):
+        plan = generate(data, start, weeks=1, seed=seed, ratings={disliked: -1})
+        assert validate(data, plan) == []
+        pair = (plan.day(saturday).lunch, plan.day(sunday).lunch)
+        assert pair != (shared, disliked), seed
+
+
+def test_a_pot_shared_by_two_lunches_counts_as_one_cook(data):
+    _batch_rules(data, ["wednesday", "friday"], limit=3)
+    neutral, disliked, november = "pollo-0", "pollo-1", "pollo-2"
+    _only_batch_lunches(data, {neutral: [10, 11], disliked: [10, 11], november: [11]})
+
+    plan = generate(data, dt.date(2026, 10, 26), weeks=1, ratings={disliked: -1})
+
+    assert plan.sessions[0].dishes[0].eat == [dt.date(2026, 10, 26 + i) for i in range(3)]
+    assert plan.day(dt.date(2026, 10, 31)).lunch == neutral
+    assert validate(data, plan) == []
