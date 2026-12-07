@@ -18,10 +18,10 @@ SuperMealPlanner is a self-hosted meal planner for a household that eats the sam
 - A 4-week plan, batch-cooked on free afternoons read from a private iCal address.
 - Weekly rules: legumes, fish, oily fish, a salad every day, no dish repeated too often.
 - Shopping list per store, with the real product, packs to buy and an estimated total. Ticks are shared by every phone, and «I have it» leaves an ingredient off until you put it back.
-- A tasks page with each day's defrost, batch and shopping jobs, and 👍/👎 on every dish that the next menus follow.
+- A tasks page with each day's defrost, batch and shopping jobs. Thumbs-up and thumbs-down ratings on dishes inform future menus.
 - Targets that follow each person's weight trend, with floors and doctor flags.
 - GLP-1 aware: lighter dishes and smaller plates in the days after a weekly injection.
-- Telegram bot: today's plates, the week, the list, logging, reminders, voice notes, photos, videos and any file. Always answers in private, and in the group when you mention it or reply to it (or, with `bot.answer_scope: all`, to every message, with a 👍 when that is enough and a 👀 when it only read it). A voice note, a photo or a file is always answered. Every message it will answer gets a 👀 the moment it arrives, even while it waits its turn, so a long answer never leaves the chat wondering.
+- Telegram bot for today's plates, weekly menus, shopping lists, logging and reminders. It answers private messages, group mentions and replies, and always answers voice notes in words. With `bot.answer_scope: all`, it also uses a thumbs-up to acknowledge group messages and an eyes reaction to mark them as read; there, a photo or file that does not mention the bot can keep only the eyes reaction. It marks messages it will answer as soon as they arrive.
 - Talk to the same bot from a phone by voice (an iOS Shortcut, say): `POST /api/v1/chef`, and it answers in spoken sentences, changes included ([the app API](docs/api.md#talking-to-the-chef-by-voice)).
 - An assistant that remembers the conversation: one ongoing conversation per chat, `/new` to start over.
 - Change the menu from the chat: another dish for a day, two days swapped, a pause while you eat what is at home, the whole menu moved a week later, a new draw from a Monday. Each one can be undone.
@@ -50,6 +50,17 @@ Open http://localhost:8080 and add it to your phone's home screen. The data fold
 ## Not medical advice
 
 SuperMealPlanner helps you plan and cook. It does not treat any condition, eating disorders included. It never changes a medication and never cuts food after a binge. Targets and rules come from the household file you write: check them with your clinician.
+
+## Useful tools & discounts
+
+If you want to run the bot for your household on a server of your own, these pair well with it:
+
+- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a VPS to run the bot around the clock; **up to 20% off** your first 12+ month plan (code `ZETQINFOOMAB`).
+- **[Railway](https://railway.com?referralCode=QfZlHJ)** — run the bot with no server to look after; **$20 credit** when you upgrade to a paid plan.
+- **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
+- More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep this project maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
 
 ## License
 
