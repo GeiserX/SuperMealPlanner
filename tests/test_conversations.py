@@ -110,6 +110,24 @@ def refusals(db, chat=-100):
     return [r["text"] for r in db.recent_chat(chat, 50) if "the change was refused" in r["text"]]
 
 
+FIRST_CHUNK = ("Stir the lentils. " * 150).strip()
+LAST_CHUNK = ("Serve the carrots. " * 100).strip()
+
+
+def refuse_last_chunk(b):
+    """Let the fake Telegram take the first part and refuse the second."""
+    call = b.call
+    error = TelegramError("sendMessage", "Bad Gateway", 502)
+
+    async def refuse(client, method, _tries=0, **params):
+        if method == "sendMessage" and params["text"].startswith("Serve the carrots."):
+            raise error
+        return await call(client, method, _tries, **params)
+
+    b.call = refuse
+    return error
+
+
 def acts(data_dir):
     path = data_dir / "plugins" / "acts.jsonl"
     return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
@@ -1378,6 +1396,54 @@ def test_plain_text_is_cut_without_adding_anything(data_dir, tmp_path):
     b = ChatBot(bot_data(data_dir), DB(tmp_path / "b.db"))
     run(b.send(None, -100, text))
     assert "\n".join(ChatBot.texts(b, -100)) == text
+
+
+def test_a_partial_send_records_only_the_delivered_chunk_and_keeps_its_id(data_dir, tmp_path):
+    from supermealplanner.bot import AI, HEARING, SHOWN
+
+    db = DB(tmp_path / "b.db")
+    b = ChatBot(bot_data(data_dir), db)
+    error = refuse_last_chunk(b)
+    ids, shown, ears = [], [], []
+    showing = SHOWN.set(((-100, shown),))
+    listening = HEARING.set(((-100, ears),))
+    try:
+        with pytest.raises(TelegramError) as failed:
+            run(
+                b.send(
+                    None,
+                    -100,
+                    f"{FIRST_CHUNK}\n\n{LAST_CHUNK}",
+                    markdown=True,
+                    who=AI,
+                    ids=ids,
+                    spoken="Read the full answer.",
+                )
+            )
+    finally:
+        SHOWN.reset(showing)
+        HEARING.reset(listening)
+    assert failed.value is error
+    assert ids == [1001] and shown == [True]
+    assert ears == ChatBot.texts(b, -100) == [FIRST_CHUNK]
+    (row,) = db.chat_rows(-100, 50)
+    assert (row["role"], row["who"], row["text"]) == ("assistant", AI, FIRST_CHUNK)
+
+
+def test_the_next_turn_reads_the_delivered_answer_even_with_a_retained_session(data_dir, tmp_path):
+    b = ChatBot(plugin_data(data_dir, answer_scope="all"), DB(tmp_path / "b.db"))
+    refuse_last_chunk(b)
+    reply(data_dir, text=f"{FIRST_CHUNK}\n\n{LAST_CHUNK}")
+    run(b.handle(None, msg("What's for dinner?", chat=7, user=7, message_id=8)))
+    assert ChatBot.texts(b, 7) == [FIRST_CHUNK]
+    assert not b.held
+
+    reply(data_dir, text="For tomorrow too.")
+    run(b.handle(None, msg("And tomorrow?", chat=7, user=7, message_id=9)))
+    _, next_turn = turns(data_dir)
+    assert next_turn["conversation"] is None
+    seen = [m["content"] for m in next_turn["new"] if m["role"] == "assistant"]
+    assert seen == [FIRST_CHUNK]
 
 
 def test_a_proposal_cut_off_by_a_restart_is_said_on_the_next_start(data_dir, tmp_path):

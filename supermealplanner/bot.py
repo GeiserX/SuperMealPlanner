@@ -111,7 +111,7 @@ API = "https://api.telegram.org/bot{token}/{method}"
 
 
 class TelegramError(Exception):
-    """A failed Bot API call. Its text never contains the URL, which holds the token."""
+    """A failed Bot API call. Bot.send sets `partly_sent` when a chunk arrived."""
 
     def __init__(
         self, method: str, description: str, code: int | None = None, params: dict | None = None
@@ -119,13 +119,16 @@ class TelegramError(Exception):
         super().__init__(f"telegram {method}: {code} {description}")
         self.code = code
         self.params = params or {}
+        self.partly_sent = False
 
 
 ANNOUNCED = "bot.announced_version"  # the last version the bot told its admins about
 
 
 def safe(e: BaseException) -> str:
-    """An exception as text that is safe to log: HTTP errors keep only their status, never the URL."""
+    """An exception as text that is safe to log, with only the code for Telegram and HTTP errors."""
+    if isinstance(e, TelegramError):
+        return f"TelegramError ({e.code})" if e.code is not None else "TelegramError"
     if isinstance(e, httpx.HTTPStatusError):
         return f"HTTP {e.response.status_code}"
     if isinstance(e, httpx.HTTPError):
@@ -629,58 +632,76 @@ class Bot:
         to parse goes again as plain text. Returns the id of the last message sent; `ids` collects
         the id of every piece. buttons: rows of (label, callback data), under the last piece.
         spoken: what a spoken turn listening in this chat hears instead of `text` ("" for
-        nothing), when the message only makes sense on a screen (buttons to tap)."""
+        nothing). A partial send keeps only the delivered chunks and still raises the error."""
         sent = None
         chunks = render.split(text) if markdown else list(_chunks(text))
-        for n, chunk in enumerate(chunks):
-            params = {"chat_id": chat_id, "disable_web_page_preview": True}
-            if buttons and n == len(chunks) - 1:
-                params["reply_markup"] = keyboard(buttons)
-            if reply_to:
-                params["reply_parameters"] = {
-                    "message_id": reply_to,
-                    "allow_sending_without_reply": True,
-                }
-            if markdown:
-                try:
-                    sent = await self.call(
-                        client, "sendMessage", text=to_html(chunk), parse_mode="HTML", **params
-                    )
-                    if ids is not None and isinstance(sent, dict) and sent.get("message_id"):
-                        ids.append(sent["message_id"])
-                    continue
-                except TelegramError as e:
-                    if e.code != 400:
-                        raise
-                    log.info("Telegram refused the formatting, sending plain text: %s", e)
-            if render.has_link(chunk):  # the app's pages as words, not long addresses
-                try:
-                    sent = await self.call(
-                        client,
-                        "sendMessage",
-                        text=render.links_html(chunk),
-                        parse_mode="HTML",
-                        **params,
-                    )
-                    if ids is not None and isinstance(sent, dict) and sent.get("message_id"):
-                        ids.append(sent["message_id"])
-                    continue
-                except TelegramError as e:
-                    if e.code != 400:
-                        raise
-                    log.info("Telegram refused the links, sending plain text: %s", e)
-            sent = await self.call(client, "sendMessage", text=chunk, **params)
-            if ids is not None and isinstance(sent, dict) and sent.get("message_id"):
-                ids.append(sent["message_id"])
-        if sent is not None:
-            _show(chat_id)
-        if record:
-            self.state.db.add_chat(chat_id, "assistant", who, text)
-        heard = text if spoken is None else spoken
-        for chat, ears in HEARING.get():
-            if chat == chat_id and heard:
-                ears.append(heard)
+        delivered = []
+        try:
+            for n, chunk in enumerate(chunks):
+                params = {"chat_id": chat_id, "disable_web_page_preview": True}
+                if buttons and n == len(chunks) - 1:
+                    params["reply_markup"] = keyboard(buttons)
+                if reply_to:
+                    params["reply_parameters"] = {
+                        "message_id": reply_to,
+                        "allow_sending_without_reply": True,
+                    }
+                sent = await self._send_chunk(client, chunk, markdown, params)
+                delivered.append(chunk)
+                if ids is not None and isinstance(sent, dict) and sent.get("message_id"):
+                    ids.append(sent["message_id"])
+        except TelegramError as e:
+            e.partly_sent = bool(delivered)
+            raise
+        finally:
+            if delivered:
+                _show(chat_id)
+            if delivered or not chunks:
+                complete = len(delivered) == len(chunks)
+                received = text if complete else ("\n\n" if markdown else "\n").join(delivered)
+                if record:
+                    self.state.db.add_chat(chat_id, "assistant", who, received)
+                heard = spoken if complete and spoken is not None else received
+                for chat, ears in HEARING.get():
+                    if chat == chat_id and heard and spoken != "":
+                        ears.append(heard)
         return sent.get("message_id") if isinstance(sent, dict) else None
+
+    async def _send_chunk(self, client, chunk: str, markdown: bool, params: dict):
+        if markdown:
+            try:
+                return await self.call(
+                    client, "sendMessage", text=to_html(chunk), parse_mode="HTML", **params
+                )
+            except TelegramError as e:
+                if e.code != 400:
+                    raise
+                log.info("Telegram refused the formatting, sending plain text")
+        if render.has_link(chunk):
+            try:
+                return await self.call(
+                    client,
+                    "sendMessage",
+                    text=render.links_html(chunk),
+                    parse_mode="HTML",
+                    **params,
+                )
+            except TelegramError as e:
+                if e.code != 400:
+                    raise
+                log.info("Telegram refused the links, sending plain text")
+        return await self.call(client, "sendMessage", text=chunk, **params)
+
+    async def _send_notice(self, client, chat_id: int, text: str, **kwargs) -> bool:
+        """A notice retried by its caller. A partial send settles it and returns False."""
+        try:
+            await self.send(client, chat_id, text, **kwargs)
+        except TelegramError as e:
+            if not e.partly_sent:
+                raise
+            log.warning("Telegram only accepted part of a notice: %s", safe(e))
+            return False
+        return True
 
     def quiet(self, chat_id: int, text: str) -> None:
         """A line the chat never reads (a reminder set, moved or cancelled): kept in the chat's
@@ -709,13 +730,13 @@ class Bot:
         sent = False
         for uid in targets:
             try:
-                await self.send(client, uid, text, record=False)
+                await self._send_notice(client, uid, text, record=False)
                 sent = True
             except Exception as e:  # noqa: BLE001  an admin who never opened a private chat
                 log.info("could not tell admin about the new version: %s", safe(e))
         if not sent and self.chat_id is not None:
             try:
-                await self.send(client, self.chat_id, text, record=False)
+                await self._send_notice(client, self.chat_id, text, record=False)
                 sent = True
             except Exception as e:  # noqa: BLE001  the next start tries again
                 log.warning("could not announce the new version: %s", safe(e))
@@ -1417,7 +1438,10 @@ class Bot:
                         # nobody asked: "try again in a minute" would answer no one
                         try:
                             # nor again for a line a retry took: it was told when it first failed
-                            if not _nobody_asked([i for i in items if i.row not in self.retried]):
+                            partial = isinstance(e, TelegramError) and e.partly_sent
+                            if not partial and not _nobody_asked(
+                                [i for i in items if i.row not in self.retried]
+                            ):
                                 await self.send(
                                     client,
                                     chat_id,
@@ -1432,7 +1456,7 @@ class Bot:
                         HEARING.reset(listening)
                     if covered is AGAIN:
                         continue  # its messages are queued again, for the turn that answers them
-                    self.answered(items, covered, ears)
+                    self.answered(items, reached if covered is None else covered, ears)
                     # only an answer that reached the chat said anything: a silent one (the AI's
                     # [no reply]) took its messages, but the plan's problems were never raised
                     # a turn that handed what held its change to a quiet fix: its problems are
@@ -1512,7 +1536,8 @@ class Bot:
         except Exception as e:  # noqa: BLE001  the app hears that it failed
             log.warning("a spoken turn failed: %s", safe(e))
             if spoken.row is None:
-                self._finish(spoken, "failed", [])
+                partial = isinstance(e, TelegramError) and e.partly_sent
+                self._finish(spoken, "done" if partial else "failed", ears if partial else [])
             return
         if spoken.row is None:  # answered without a turn of the AI
             self._finish(spoken, "done" if ears else "failed", ears)
@@ -2113,9 +2138,11 @@ class Bot:
                     + (f"\n\n{self.t('voice_reminders')}" if offer else ""),
                     options=not offer,
                 )
-            except BaseException:  # a stop too
-                # made, and nobody read it: the next turn reads it in the history, so it never
-                # makes the same change twice
+            except BaseException as e:  # a stop too
+                if isinstance(e, TelegramError) and e.partly_sent:
+                    # A retained provider session has the whole answer. Start the next turn
+                    # from the chat's history, which has the part Telegram took.
+                    db.set_kv(key, None)
                 gone = any(
                     r["role"] == "assistant" and r["who"] == AI and r["id"] > last
                     for r in db.chat_rows(chat_id, 50)
@@ -4407,10 +4434,11 @@ class Bot:
             if ask:
                 start = len(own) + len(steps)
                 said.append(self.t("task_ask_title") + "\n" + "\n".join(lines[start:]))
+            complete = True
             if said:
                 more = {"buttons": rows} if rows else {}
                 try:
-                    await self.send(client, chat, "\n\n".join(said), **more)
+                    complete = await self._send_notice(client, chat, "\n\n".join(said), **more)
                 except TelegramError as e:
                     if e.code in (400, 403):  # the folded ones fail with it, like on their own
                         for r in once:
@@ -4419,7 +4447,7 @@ class Bot:
             self.settle_slot(once, dropped)  # only after Telegram took it
             for r in rs:
                 self.state.db.mark_sent(r.id, day, at)
-            if fresh:
+            if fresh and complete:  # the buttons are under the last chunk
                 self.mark_asked(fresh, day)
                 await self.reorganise_unanswered(client, chat, fresh, day)
 
@@ -4492,7 +4520,9 @@ class Bot:
                 late = True
         text = self.announcement(dt.date.fromisoformat(raw))
         if text:
-            await self.send(client, chat, text + (f"\n\n{self.t('review_failed')}" if late else ""))
+            await self._send_notice(
+                client, chat, text + (f"\n\n{self.t('review_failed')}" if late else "")
+            )
         db.set_kv(ANNOUNCE, None)  # only after Telegram took it
         self.announce_since.pop(raw, None)
         await self.raise_plan(client, at_once=True)
@@ -5105,10 +5135,10 @@ class Bot:
                     [f"⏰ {names}".rstrip()] + [f"{n}. {x}" for n, x in enumerate(texts, 1)]
                 )
             try:
-                await self.send(client, first["chat"], text, buttons=rows)
+                await self._send_notice(client, first["chat"], text, buttons=rows)
             except TelegramError as e:
                 if e.code in (400, 403):
-                    log.warning("a reminder could not be posted: %s", e)
+                    log.warning("a reminder could not be posted: %s", safe(e))
                     for r in rs:
                         self.state.db.settle_reminder(r["id"], "failed")
                     continue
@@ -5643,9 +5673,9 @@ class Bot:
         settled once the check has judged the plan. A plan the check has not judged waits for it
         until the raise's deadline (PLAN_RAISE_H after the checkup, PLAN_CHECK_WAIT_S after a plan
         drawn or a failed turn that held the check's verdict), then goes with the sure problems
-        alone, and only what the check finds is owed after that (plan_new). A turn whose answer
-        never reached the chat said nothing, nor did a list Telegram refused: the next try waits
-        (plan_held)."""
+        alone, and only what the check finds is owed after that (plan_new). A turn or list that
+        reached the chat even in part settles the raise. If nothing reached it, the next try
+        waits (plan_held)."""
         db, data, cfg = self.state.db, self.data, self.data.settings.bot
         no_ai = data.settings.llm.provider == "none"
         now = self.now()
@@ -5707,7 +5737,7 @@ class Bot:
         if not talk:  # nobody else can word it: one line each, never one paragraph
             items = "\n".join("• " + self.problem_line(p) for p in new)
             try:
-                await self.send(client, chat, self.t("doctor_morning", items=items))
+                await self._send_notice(client, chat, self.t("doctor_morning", items=items))
             except TelegramError as e:  # nothing heard: tried again as a failed turn is
                 log.warning("could not post the plan's problems: %s", safe(e))
                 rec = self.plan_record()
