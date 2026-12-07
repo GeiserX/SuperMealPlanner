@@ -21,7 +21,7 @@ SuperMealPlanner is a self-hosted meal planner for a household that eats the sam
 - A tasks page with each day's defrost, batch and shopping jobs. Thumbs-up and thumbs-down ratings on dishes inform future menus.
 - Targets that follow each person's weight trend, with floors and doctor flags.
 - GLP-1 aware: lighter dishes and smaller plates in the days after a weekly injection.
-- Telegram bot for today's plates, weekly menus, shopping lists, logging and reminders. It answers private messages, group mentions and replies, and always answers voice notes, photos and files. With `bot.answer_scope: all`, it also uses a thumbs-up to acknowledge group messages and an eyes reaction to mark them as read. It marks messages it will answer as soon as they arrive.
+- Telegram bot for today's plates, weekly menus, shopping lists, logging and reminders. It answers private messages, group mentions and replies, and always answers voice notes in words. With `bot.answer_scope: all`, it also uses a thumbs-up to acknowledge group messages and an eyes reaction to mark them as read; there, a photo or file that does not mention the bot can keep only the eyes reaction. It marks messages it will answer as soon as they arrive.
 - Talk to the same bot from a phone by voice (an iOS Shortcut, say): `POST /api/v1/chef`, and it answers in spoken sentences, changes included ([the app API](docs/api.md#talking-to-the-chef-by-voice)).
 - An assistant that remembers the conversation: one ongoing conversation per chat, `/new` to start over.
 - Change the menu from the chat: another dish for a day, two days swapped, a pause while you eat what is at home, the whole menu moved a week later, a new draw from a Monday. Each one can be undone.
