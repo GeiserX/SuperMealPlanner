@@ -16,7 +16,7 @@ from supermealplanner import doctor, verifier
 from supermealplanner.planner import plan_for
 
 from .conftest import MONDAY
-from .test_conversations import PLUGIN, ChatBot
+from .test_conversations import FIRST_CHUNK, LAST_CHUNK, PLUGIN, ChatBot, refuse_last_chunk
 from .test_doctor import household
 from .test_reminders import ZONE
 from .test_settings_stores_bot import run
@@ -388,6 +388,40 @@ def test_a_change_whose_answer_went_out_before_the_turn_broke_is_not_called_unse
     texts = [r["text"] for r in db.chat_rows(-100, 50)]
     assert doctor.serves(b.data, HAKE, WED) and any(t.startswith("Arreglado.") for t in texts)
     assert not any(bot_module.UNSENT_CHANGE in t for t in texts)
+
+
+def test_a_change_whose_answer_partly_arrived_is_not_called_unsent(
+    data_dir, tmp_path, monkeypatch, clock
+):
+    from .test_act_without_asking import WED, own_idea
+
+    b, db = setup(data_dir, tmp_path, monkeypatch)
+    b.data.settings.bot.ask_first = False
+    (data_dir / "plugins" / "reply.txt").write_text(f"{FIRST_CHUNK}\n\n{LAST_CHUNK}\n{own_idea()}")
+    refuse_last_chunk(b)
+    tick(b)
+
+    assert doctor.serves(b.data, HAKE, WED)
+    texts = [r["text"] for r in db.chat_rows(-100, 50) if r["role"] == "assistant"]
+    assert texts == [FIRST_CHUNK]
+
+
+def test_a_plan_answer_that_partly_arrived_settles_the_raise(
+    data_dir, tmp_path, monkeypatch, clock
+):
+    b, db = setup(data_dir, tmp_path, monkeypatch)
+    judge(b, db, {"nonsense": [OVEN]})
+    (data_dir / "plugins" / "reply.txt").write_text(f"{FIRST_CHUNK}\n\n{LAST_CHUNK}")
+    refuse_last_chunk(b)
+    tick(b)
+    assert ChatBot.texts(b, -100) == [FIRST_CHUNK]
+
+    clock.tick(bot_module.PLAN_CHECK_WAIT_S)
+    tick(b)
+    assert len(turns(data_dir)) == 1
+    assert ChatBot.texts(b, -100) == [FIRST_CHUNK]
+    record = b.plan_record()
+    assert record["said"]["-100"]["found"] and not record.get("fails") and "open" not in record
 
 
 def test_a_plan_whose_announcement_went_before_its_check_is_raised_once_judged(
@@ -2147,6 +2181,21 @@ def test_a_list_telegram_refused_is_sent_again_after_its_wait(
     tick(b)
     tick(b)
     assert len(sends(b, 99)) == 1
+
+
+def test_a_plan_list_that_partly_arrived_is_never_repeated(data_dir, tmp_path, monkeypatch, clock):
+    b, db = setup(data_dir, tmp_path, monkeypatch)
+    b.data.settings.llm.provider = "none"
+    # The first line is big enough to force the rest into another chunk.
+    b.problem_line = lambda _p: f"{FIRST_CHUNK}\n{LAST_CHUNK}"
+    refuse_last_chunk(b)
+    tick(b)
+    clock.tick(bot_module.PLAN_CHECK_WAIT_S)
+    tick(b)
+    (posted,) = ChatBot.texts(b, -100)
+    assert posted == b.t("doctor_morning", items="• " + FIRST_CHUNK)
+    (logged,) = db.chat_rows(-100, 50)
+    assert logged["text"] == posted and not b.plan_record().get("fails")
 
 
 def test_a_verdict_that_comes_at_night_waits_for_the_mornings_checkup(
