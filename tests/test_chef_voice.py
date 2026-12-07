@@ -288,10 +288,11 @@ def test_a_failed_answer_is_said_as_failed(data_dir, tmp_path):
     assert spoken.state == "failed" and spoken.answer == b.t("bot_error").rstrip(".") + "."
 
 
-def test_a_spoken_turn_reads_only_the_delivered_part_of_its_answer(data_dir, tmp_path):
+@pytest.mark.parametrize("intro", ["", "Dinner is ready."], ids=["plain", "folded"])
+def test_a_spoken_turn_reads_only_the_delivered_part_of_its_answer(data_dir, tmp_path, intro):
     b = ChatBot(plugin_data(data_dir), DB(tmp_path / "b.db"))
     refuse_last_chunk(b)
-    reply(data_dir, text=f"{FIRST_CHUNK}\n\n{LAST_CHUNK}")
+    reply(data_dir, text="\n\n".join(filter(None, (intro, FIRST_CHUNK, LAST_CHUNK))))
 
     async def go():
         spoken = b.say("luis", "what's for dinner?")
@@ -299,7 +300,7 @@ def test_a_spoken_turn_reads_only_the_delivered_part_of_its_answer(data_dir, tmp
         return spoken
 
     spoken = run(go())
-    assert (spoken.state, spoken.answer) == ("done", FIRST_CHUNK)
+    assert (spoken.state, spoken.answer) == ("done", f"{intro} {FIRST_CHUNK}".strip())
 
 
 def test_speech_drops_what_only_a_screen_shows():

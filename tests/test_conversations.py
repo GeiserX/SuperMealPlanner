@@ -115,12 +115,13 @@ LAST_CHUNK = ("Serve the carrots. " * 100).strip()
 
 
 def refuse_last_chunk(b):
-    """Let the fake Telegram take the first part and refuse the second."""
+    """Let the fake Telegram take the earlier chunks and refuse the last."""
     call = b.call
     error = TelegramError("sendMessage", "Bad Gateway", 502)
 
     async def refuse(client, method, _tries=0, **params):
-        if method == "sendMessage" and params["text"].startswith("Serve the carrots."):
+        text = params.get("text", "").removeprefix("<blockquote expandable>")
+        if method == "sendMessage" and text.startswith("Serve the carrots."):
             raise error
         return await call(client, method, _tries, **params)
 
@@ -1430,12 +1431,19 @@ def test_a_partial_send_records_only_the_delivered_chunk_and_keeps_its_id(data_d
     assert (row["role"], row["who"], row["text"]) == ("assistant", AI, FIRST_CHUNK)
 
 
-def test_the_next_turn_reads_the_delivered_answer_even_with_a_retained_session(data_dir, tmp_path):
+@pytest.mark.parametrize(
+    "delivered",
+    [[FIRST_CHUNK], [FIRST_CHUNK, ("Mash the potatoes. " * 120).strip()]],
+    ids=["one-chunk", "two-chunks"],
+)
+def test_the_next_turn_reads_the_delivered_answer_even_with_a_retained_session(
+    data_dir, tmp_path, delivered
+):
     b = ChatBot(plugin_data(data_dir, answer_scope="all"), DB(tmp_path / "b.db"))
     refuse_last_chunk(b)
-    reply(data_dir, text=f"{FIRST_CHUNK}\n\n{LAST_CHUNK}")
+    reply(data_dir, text="\n\n".join([*delivered, LAST_CHUNK]))
     run(b.handle(None, msg("What's for dinner?", chat=7, user=7, message_id=8)))
-    assert ChatBot.texts(b, 7) == [FIRST_CHUNK]
+    assert ChatBot.texts(b, 7) == delivered
     assert not b.held
 
     reply(data_dir, text="For tomorrow too.")
@@ -1443,7 +1451,7 @@ def test_the_next_turn_reads_the_delivered_answer_even_with_a_retained_session(d
     _, next_turn = turns(data_dir)
     assert next_turn["conversation"] is None
     seen = [m["content"] for m in next_turn["new"] if m["role"] == "assistant"]
-    assert seen == [FIRST_CHUNK]
+    assert seen == ["\n\n".join(delivered)]
 
 
 def test_a_proposal_cut_off_by_a_restart_is_said_on_the_next_start(data_dir, tmp_path):

@@ -660,7 +660,7 @@ class Bot:
                 complete = len(delivered) == len(chunks)
                 received = text if complete else ("\n\n" if markdown else "\n").join(delivered)
                 if record:
-                    self.state.db.add_chat(chat_id, "assistant", who, received)
+                    self.state.db.add_chat(chat_id, "assistant", who, received, truncate=complete)
                 heard = spoken if complete and spoken is not None else received
                 for chat, ears in HEARING.get():
                     if chat == chat_id and heard and spoken != "":
@@ -5925,7 +5925,10 @@ def _either(t: Translator, labels: list[str]) -> str:
     return ", ".join(labels[:-1]) + t("voice_or") + labels[-1]
 
 
-_FENCE = re.compile(r"```.*?(```|$)", re.DOTALL)
+# Capture the body of an expandable quote so it can be read aloud.
+_FENCE = re.compile(
+    r"```(?:[^\S\n]*fold[^\S\n]*\n(.*?)```|.*?(?:```|$))", re.DOTALL | re.IGNORECASE
+)
 _LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _TRAILING_LINK = re.compile(r"\.\s*\[[^\]]*\]\([^)]*\)\s*$")
 _URL = re.compile(r"<?https?://\S+>?")
@@ -5941,7 +5944,7 @@ def speakable(parts: list[str], t: Translator) -> str:
     ids, each line a sentence. The chat keeps its own rendering; this is only what the app reads."""
     out = []
     for part in parts:
-        part = _FENCE.sub(" ", part)
+        part = _FENCE.sub(lambda m: f"\n{m[1]}\n" if m[1] else " ", part)
         part = _LINK.sub(r"\1", part)
         part = _URL.sub("", part)
         part = re.sub(r"\([^()]*" + _SHA.pattern + r"[^()]*\)", "", part)  # "(change 1a2b3c4)"

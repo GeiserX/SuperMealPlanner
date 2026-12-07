@@ -236,9 +236,12 @@ class DB:
         keep: int = 1000,
         mid: int | None = None,
         asked: bool | None = None,
+        *,
+        truncate: bool = True,
     ) -> int:
         """Store a message and return its row id. mid: its Telegram message id, so an edit finds
-        it; asked: whether it called the bot (None for the bot's own messages)."""
+        it; asked: whether it called the bot (None for the bot's own messages).
+        truncate=False keeps every delivered chunk of a partial answer in the same row."""
         with self.conn() as c:
             cur = c.execute(
                 "INSERT INTO chat(chat, ts, role, who, text, mid, asked) VALUES (?,?,?,?,?,?,?)",
@@ -247,7 +250,7 @@ class DB:
                     dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
                     role,
                     who,
-                    text[:4000],
+                    text[:4000] if truncate else text,
                     mid,
                     None if asked is None else int(asked),
                 ),
