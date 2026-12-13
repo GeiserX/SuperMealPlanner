@@ -53,8 +53,10 @@ def test_the_batch_and_soak_reminders_link_each_dishs_recipe(data_dir, tmp_path)
     batch = next(r for r in data.settings.reminders if r.id == "batch")
     assert not soak.morning
     said = b.reminder_text(batch, soak.date)  # the session's own afternoon
-    for x in soak.dishes:
-        assert f"https://meals.example/recipe/{x.recipe}?d={x.eat[0]}" in said
+    for x in soak.dishes:  # its place on the sheet, with the session's amounts
+        assert (
+            f"https://meals.example/batch?d={soak.date}#{x.recipe}-{soak.date}-{x.eat[0]}" in said
+        )
     eve = b.reminder_text(batch, soak.date - dt.timedelta(days=1))
     soaked = next(
         x
