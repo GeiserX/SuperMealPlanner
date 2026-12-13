@@ -115,3 +115,20 @@ def test_two_entries_of_one_recipe_cooked_on_one_day_each_have_their_own_place(d
     )
     assert b.anchor.startswith(f"{b.recipe.id}-{s.date}-")
     assert b.anchor != other.anchor
+
+
+def test_the_sheet_keeps_each_dishs_video(data_dir, data, monkeypatch):
+    # The sheet replaced the recipe page in the chat links: a dish whose instructions are a
+    # video must still show it there.
+    import yaml
+
+    for f in (data_dir / "recipes").glob("*.yaml"):
+        r = yaml.safe_load(f.read_text())
+        r["video"] = f"https://video.example/{r['id']}"
+        f.write_text(yaml.safe_dump(r, allow_unicode=True))
+    c, plan = _app(data_dir, data, monkeypatch)
+    s = next(s for s in plan.sessions if s.dishes and not s.morning)
+    with c:
+        page = c.get(f"/batch?d={s.date}").text
+    for x in s.dishes:
+        assert f'href="https://video.example/{x.recipe}"' in page, x.recipe
