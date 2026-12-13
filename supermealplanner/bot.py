@@ -4313,13 +4313,18 @@ class Bot:
         """A batch sheet's dishes for the chat, one block each, with each recipe's page."""
         names = {p.id: p.name for p in self.data.household.people}
         return "\n\n".join(
-            batch_dish_text(self.t, b, names)
-            + "\n"
-            + self.recipe_url(b.recipe.id, b.containers[0].eat)
+            batch_dish_text(self.t, b, names) + "\n" + self.sheet_url(b)
             if b.containers
             else batch_dish_text(self.t, b, names)
             for b in sheet
         )
+
+    def sheet_url(self, b) -> str:
+        """A session dish's place on the cooking sheet: the amounts for everything cooked that
+        day with the steps under them. Its recipe page is sized for one meal, so from a session
+        it showed other amounts than the sheet."""
+        day = (b.cook or b.containers[0].eat).isoformat()
+        return self.link(self.t("link_recipe"), f"/batch?d={day}#{b.recipe.id}-{day}")
 
     def recipe_url(self, recipe: str, eaten, label: str | None = None) -> str:
         """The recipe's page for the day the dish is eaten, as words to tap (the dish's name, or

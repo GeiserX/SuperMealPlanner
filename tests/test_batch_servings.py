@@ -1,5 +1,7 @@
 import re
 
+from markupsafe import escape
+
 from supermealplanner.db import DB
 from supermealplanner.i18n import Translator
 from supermealplanner.model import load
@@ -62,3 +64,40 @@ def test_the_batch_reminder_lists_each_dish_with_its_servings_and_days(data_dir,
     text = bot.batch_text(data, plan, s.date, s)
     assert "servings" in text or "1 serving" in text
     assert "Cook on " in text and "For the lunch of " in text and "Per person: " in text
+
+
+def test_a_session_dish_links_to_its_place_on_the_sheet_never_to_a_one_meal_recipe(
+    data_dir, tmp_path
+):
+    # The recipe page is sized for one meal: from a session that cooks four servings it showed
+    # half the amounts of the sheet, and the cook had to tap back and forth to compare.
+    data = bot_data(data_dir)
+    plan, s = _session(data)
+    plan.save(plans_dir(data) / f"{MONDAY}.yaml")
+    data = load(data_dir)
+    bot = FakeBot(data, DB(tmp_path / "b.db"), MONDAY)
+    text = bot.batch_text(data, plan, s.date, s)
+    ids = {x.recipe for x in s.dishes}
+    sheet = [
+        b
+        for b in batch_sheet(data, DB(tmp_path / "b.db"), plan, s.date)
+        if b.containers and b.recipe.id in ids
+    ]
+    assert sheet
+    for b in sheet:
+        assert f"/batch?d={s.date}#{b.recipe.id}-{s.date})" in text
+    assert "/recipe/" not in text
+
+
+def test_the_sheet_shows_each_dish_with_its_steps_on_one_page(data_dir, data, monkeypatch):
+    c, plan = _app(data_dir, data, monkeypatch)
+    s = next(s for s in plan.sessions if s.dishes and not s.morning)
+    with c:
+        page = c.get(f"/batch?d={s.date}").text
+    dishes = batch_sheet(data, DB(data_dir / "x.db"), plan, s.date)
+    assert dishes
+    for b in dishes:
+        assert f'<h3 id="{b.recipe.id}-{s.date}">' in page  # the place a chat link opens
+        assert f'href="/recipe/{b.recipe.id}' not in page  # no tap away to other amounts
+        for step in b.recipe.steps:
+            assert f"<li>{escape(step)}</li>" in page

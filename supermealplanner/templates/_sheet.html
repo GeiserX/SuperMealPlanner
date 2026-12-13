@@ -1,6 +1,6 @@
-{% macro sheet(dishes, day, steps=False) %}
+{% macro sheet(dishes, day) %}
   {% for b in dishes %}
-    <h3><a href="/recipe/{{ b.recipe.id }}?d={{ day }}">{{ b.recipe.name }}</a> <small>{{ t('servings_one') if b.servings == 1 else t('servings', n=b.servings) }}</small></h3>
+    <h3 id="{{ b.recipe.id }}-{{ b.cook or day }}">{{ b.recipe.name }} <small>{{ t('servings_one') if b.servings == 1 else t('servings', n=b.servings) }}</small></h3>
     <p class="sub">{{ t('batch_cook', date=t.date(b.cook), when=b.when(t)) }}<br>
     {{ batch_for_text(t, b.containers | map(attribute='eat') | list) }}<br>
     {{ t('batch_per_person', split=batch_split_text(b, names)) }}{% if b.minutes %}<br>
@@ -16,7 +16,7 @@
       </tr>
       {% endfor %}
     </table>
-    {% if steps %}<details class="steps"><summary>{{ t('recipe_steps') }}</summary><ol>{% for s in b.recipe.steps %}<li>{{ s }}</li>{% endfor %}</ol></details>{% endif %}
+    {% if b.recipe.steps %}<h4>{{ t('recipe_steps') }}</h4><ol class="sheet-steps">{% for s in b.recipe.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
   {% endfor %}
 {% endmacro %}
 
