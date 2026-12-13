@@ -16,6 +16,7 @@
       </tr>
       {% endfor %}
     </table>
+    {% if b.recipe.video %}<p><a class="video" href="{{ b.recipe.video }}" target="_blank" rel="noopener">▶ {{ t('recipe_video') }}</a></p>{% endif %}
     {% if b.recipe.steps %}<h4>{{ t('recipe_steps') }}</h4><ol class="sheet-steps">{% for s in b.recipe.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
   {% endfor %}
 {% endmacro %}
