@@ -1,6 +1,6 @@
 {% macro sheet(dishes, day) %}
   {% for b in dishes %}
-    <h3 id="{{ b.recipe.id }}-{{ b.cook or day }}">{{ b.recipe.name }} <small>{{ t('servings_one') if b.servings == 1 else t('servings', n=b.servings) }}</small></h3>
+    <h3 id="{{ b.anchor }}">{{ b.recipe.name }} <small>{{ t('servings_one') if b.servings == 1 else t('servings', n=b.servings) }}</small></h3>
     <p class="sub">{{ t('batch_cook', date=t.date(b.cook), when=b.when(t)) }}<br>
     {{ batch_for_text(t, b.containers | map(attribute='eat') | list) }}<br>
     {{ t('batch_per_person', split=batch_split_text(b, names)) }}{% if b.minutes %}<br>

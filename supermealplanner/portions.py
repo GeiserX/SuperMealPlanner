@@ -559,6 +559,15 @@ class BatchDish:
         """The dish's total as a whole number of servings (at least one)."""
         return max(1, math.floor(self.total + 0.5))
 
+    @property
+    def anchor(self) -> str:
+        """Its place on the cooking sheet (`/batch?d=<cook>#<anchor>`): the recipe, the cook day
+        and the first day it is eaten. One recipe can be two entries cooked on one day (a morning
+        and an afternoon session, or two plans' dishes in one session); a day's lunch is one
+        dish, so they never share a day eaten and each link opens its own entry."""
+        first = self.containers[0].eat if self.containers else None
+        return "-".join(str(x) for x in (self.recipe.id, self.cook, first) if x)
+
     def when(self, t) -> str:
         """When its session starts, in words (session_when)."""
         return session_when(t, self.morning, self.at)

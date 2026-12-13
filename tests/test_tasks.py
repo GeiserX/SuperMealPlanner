@@ -91,7 +91,7 @@ def test_a_session_before_its_plan_starts_is_on_the_cook_page_and_the_reminder_o
         today=MONDAY,
     )
     assert plan_for(data, D(8)).day(D(8)).lunch_cook == D(5)
-    link = f'<h3 id="{lunch.id}-{D(5)}">'
+    link = f'<h3 id="{lunch.id}-{D(5)}-'
     with _client(data_dir, monkeypatch) as c:
         page = c.get(f"/batch?d={MONDAY}").text
     assert link in page, "the Saturday cooking for next Tuesday is not on this week's Cook page"
