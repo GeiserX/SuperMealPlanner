@@ -174,10 +174,10 @@ def test_a_day_with_a_morning_and_an_afternoon_batch_shows_each_with_its_own_dis
                 "afternoon": page.split("at night", 1)[1].split("<section", 1)[0],
             }
             for rid in theirs:
-                assert f'id="{rid}-{MONDAY}"' not in parts["morning"], (path, rid)
-                assert f'id="{rid}-{MONDAY}"' in parts["afternoon"], (path, rid)
+                assert f'id="{rid}-{MONDAY}-' not in parts["morning"], (path, rid)
+                assert f'id="{rid}-{MONDAY}-' in parts["afternoon"], (path, rid)
             for rid in mine - theirs:
-                assert f'id="{rid}-{MONDAY}"' not in parts["afternoon"], (path, rid)
+                assert f'id="{rid}-{MONDAY}-' not in parts["afternoon"], (path, rid)
 
 
 def test_today_and_the_week_show_every_meal_and_snack_of_each_day(data_dir, data, monkeypatch):

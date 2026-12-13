@@ -4324,7 +4324,7 @@ class Bot:
         day with the steps under them. Its recipe page is sized for one meal, so from a session
         it showed other amounts than the sheet."""
         day = (b.cook or b.containers[0].eat).isoformat()
-        return self.link(self.t("link_recipe"), f"/batch?d={day}#{b.recipe.id}-{day}")
+        return self.link(self.t("link_recipe"), f"/batch?d={day}#{b.anchor}")
 
     def recipe_url(self, recipe: str, eaten, label: str | None = None) -> str:
         """The recipe's page for the day the dish is eaten, as words to tap (the dish's name, or

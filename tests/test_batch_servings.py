@@ -1,4 +1,6 @@
+import datetime as dt
 import re
+from dataclasses import replace
 
 from markupsafe import escape
 
@@ -85,7 +87,7 @@ def test_a_session_dish_links_to_its_place_on_the_sheet_never_to_a_one_meal_reci
     ]
     assert sheet
     for b in sheet:
-        assert f"/batch?d={s.date}#{b.recipe.id}-{s.date})" in text
+        assert f"/batch?d={s.date}#{b.recipe.id}-{s.date}-{b.containers[0].eat})" in text
     assert "/recipe/" not in text
 
 
@@ -97,7 +99,19 @@ def test_the_sheet_shows_each_dish_with_its_steps_on_one_page(data_dir, data, mo
     dishes = batch_sheet(data, DB(data_dir / "x.db"), plan, s.date)
     assert dishes
     for b in dishes:
-        assert f'<h3 id="{b.recipe.id}-{s.date}">' in page  # the place a chat link opens
+        assert f'<h3 id="{b.anchor}">' in page  # the place a chat link opens
         assert f'href="/recipe/{b.recipe.id}' not in page  # no tap away to other amounts
         for step in b.recipe.steps:
             assert f"<li>{escape(step)}</li>" in page
+
+
+def test_two_entries_of_one_recipe_cooked_on_one_day_each_have_their_own_place(data, tmp_path):
+    # Two plans' dishes of one recipe can share a session: with the recipe and the cook day
+    # alone both headings had one id, and the second entry's link opened the first.
+    plan, s = _session(data)
+    b = batch_sheet(data, DB(tmp_path / "b.db"), plan, s.date)[0]
+    other = replace(
+        b, containers=[replace(b.containers[0], eat=b.containers[0].eat + dt.timedelta(days=7))]
+    )
+    assert b.anchor.startswith(f"{b.recipe.id}-{s.date}-")
+    assert b.anchor != other.anchor
