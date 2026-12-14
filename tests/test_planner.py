@@ -408,3 +408,102 @@ def test_side_salads_never_main(data):
 def test_rejects_non_monday(data):
     with pytest.raises(ValueError):
         generate(data, MONDAY + dt.timedelta(days=1))
+
+
+def test_weekly_minimums_still_count_a_week_with_a_deleted_recipe(data):
+    """A recipe deleted after the plan was drawn is reported once, as a daily break. The week's
+    minimums still count the mains that resolve, so a shortfall cannot hide behind it."""
+    from supermealplanner.planner import rule_breaks, weekly_minimum_breaks
+
+    plan = generate(data, MONDAY, 4)
+    week = plan.days[:7]
+    gone = next(d for d in week if data.recipes[d.lunch].has("legume"))
+    gone.lunch = "deleted-dish"
+    left = sum(
+        r.has("legume")
+        for d in week
+        for r in (data.recipes.get(d.lunch), data.recipes.get(d.dinner))
+        if r is not None
+    )
+    data.household.rules.legumes_min = left + 1
+
+    breaks = weekly_minimum_breaks(data, plan)
+    assert [(b.key, b.amount) for b in breaks if b.key[0] == 0] == [((0, "legumes"), 1)]
+    assert breaks[0].message == f"week 1: legumes {left} < {left + 1}"
+    assert f"{gone.date} lunch: unknown recipe deleted-dish" in [
+        b.message for b in rule_breaks(data, plan)
+    ]
+
+
+@pytest.mark.parametrize("weekday", [3, 6])
+def test_redraw_keeps_working_after_a_kept_recipe_is_deleted(data_dir, weekday):
+    """An eaten lunch whose recipe was deleted stays a known break: a redraw that does not make
+    the week's minimums worse still saves, even when the days left cannot make up the legume
+    the deleted lunch was."""
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    plan = load_plan(path)
+    week = plan.days[:7]
+    data.household.rules.legumes_min = sum(
+        data.recipes[rid].has("legume") for d in week for rid in (d.lunch, d.dinner)
+    )
+    plan.days[0].lunch = "deleted-dish"
+    plan.save(path)
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], MONDAY + dt.timedelta(weekday))
+    assert load_plan(path).days[0].lunch == "deleted-dish"
+
+
+def _legumes_in_week(data, plan):
+    return sum(
+        r.has("legume")
+        for d in plan.days[:7]
+        for r in (data.recipes.get(d.lunch), data.recipes.get(d.dinner))
+        if r is not None
+    )
+
+
+def test_an_edit_cannot_drop_a_minimum_in_a_week_with_a_deleted_recipe(data_dir):
+    """A deleted recipe no longer hides the week from the minimums: an edit that takes away one
+    of its legumes is refused."""
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    plan = load_plan(path)
+    plan.days[0].lunch = "deleted-dish"
+    plan.save(path)
+    data.household.rules.legumes_min = _legumes_in_week(data, plan)
+    day = next(d for d in plan.days[1:7] if data.recipes[d.dinner].has("legume"))
+    other = next(
+        d.dinner
+        for d in plan.days
+        if not data.recipes[d.dinner].has("legume") and not data.recipes[d.dinner].has("out")
+    )
+    with pytest.raises(menu.MenuError, match="legumes"):
+        menu.apply(
+            data, [menu.Op("set", {"date": day.date, "meal": "dinner", "recipe": other})], MONDAY
+        )
+
+
+def test_a_deleted_main_the_redraw_replaces_does_not_lower_the_minimums(data_dir):
+    """Before a redraw, a main still to come whose recipe was deleted counts as meeting every
+    minimum: the draw fills that slot, so the week may not come out short because of it. A kept
+    main whose recipe was deleted counts for nothing, as the draw cannot change it."""
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    plan = generate(data, MONDAY)
+    plan.save(path)
+    data.household.rules.legumes_min = _legumes_in_week(data, plan)
+    thursday = MONDAY + dt.timedelta(days=3)
+    day, meal = next(
+        (d, m)
+        for d in plan.days[3:7]
+        for m in ("lunch", "dinner")
+        if data.recipes[getattr(d, m)].has("legume")
+    )
+    setattr(day, meal, "deleted-dish")
+    plans = {path: plan}
+    assert menu._redraw_minimums(data, plans, MONDAY, thursday, {}) == []
+    kept = {day.date: {meal: "deleted-dish"}}
+    breaks = menu._redraw_minimums(data, plans, MONDAY, thursday, kept)
+    assert [(b.key, b.amount) for b in breaks] == [((0, "legumes"), 1)]

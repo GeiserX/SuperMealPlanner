@@ -580,13 +580,34 @@ def _join_lunch_batches(
 
 
 def _redraw_minimums(
-    data: Data, plans: dict[Path, Plan], start: dt.date, today: dt.date
+    data: Data,
+    plans: dict[Path, Plan],
+    start: dt.date,
+    today: dt.date,
+    kept_meals: dict[dt.date, dict[str, str]],
 ) -> list[RuleBreak]:
-    """Before any edits, measure the weekly shortfalls where a redraw must keep eaten days."""
+    """Before any edits, measure the weekly shortfalls where a redraw must keep eaten days. A main
+    the redraw replaces whose recipe was deleted counts as meeting every minimum: the new draw
+    fills that slot, so it must not save the week shorter than the kept meals allow. kept_meals:
+    from _redraw_kept_breaks."""
     owners = _plan_days(plans, start, start + dt.timedelta(weeks=4))
     kept_weeks = {_week_of(date, start) for date in owners if date < today}
     days = [day for date, (_, day) in owners.items() if _week_of(date, start) in kept_weeks]
-    return weekly_minimum_breaks(data, Plan(start, 4, 0, days, []))
+    redrawn_unknown: dict[int, int] = {}
+    for day in days:
+        if day.date < today:
+            continue
+        for meal in ("lunch", "dinner"):
+            rid = getattr(day, meal)
+            if rid not in data.recipes and meal not in kept_meals.get(day.date, {}):
+                w = _week_of(day.date, start)
+                redrawn_unknown[w] = redrawn_unknown.get(w, 0) + 1
+    breaks = []
+    for error in weekly_minimum_breaks(data, Plan(start, 4, 0, days, [])):
+        amount = error.amount - redrawn_unknown.get(error.key[0], 0)
+        if amount > 0:
+            breaks.append(replace(error, amount=amount))
+    return breaks
 
 
 def _cooked_today(data: Data, today: dt.date) -> set[str]:
@@ -898,8 +919,11 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         plans = _load(data)
         known = {p: rule_breaks(data, plan, repeats=False) for p, plan in plans.items()}
         redraws = [op.args["from"] for op in ops if op.kind == "regenerate"]
-        redraw_minimums = {start: _redraw_minimums(data, plans, start, today) for start in redraws}
         redraw_kept = {start: _redraw_kept_breaks(data, plans, start, today) for start in redraws}
+        redraw_minimums = {
+            start: _redraw_minimums(data, plans, start, today, redraw_kept[start][1])
+            for start in redraws
+        }
         soaked = _cooked_today(data, today) if redraws else set()
         daily = [
             error for errors in known.values() for error in errors if isinstance(error.key, str)
