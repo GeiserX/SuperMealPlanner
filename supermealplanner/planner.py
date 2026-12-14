@@ -1388,10 +1388,11 @@ def weekly_minimum_breaks(data: Data, plan: Plan) -> list[RuleBreak]:
         if len(week) < 7:
             continue
 
-        if any(d.lunch not in data.recipes or d.dinner not in data.recipes for d in week):
-            continue
-
-        mains = [data.recipes[rid] for d in week for rid in (d.lunch, d.dinner)]
+        # A main whose recipe was deleted is a daily break of its own. The week's minimums still
+        # count the mains that resolve: skipping the week would let a redraw save it short. A
+        # redraw compares against the same count taken before it, so the unknown main alone does
+        # not block one.
+        mains = [r for d in week for rid in (d.lunch, d.dinner) if (r := data.recipes.get(rid))]
         at_home = [r for r in mains if not r.has("out")]
         out_meals = len(mains) - len(at_home)
         for tag, minimum, label in (

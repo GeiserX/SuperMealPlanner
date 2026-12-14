@@ -408,3 +408,42 @@ def test_side_salads_never_main(data):
 def test_rejects_non_monday(data):
     with pytest.raises(ValueError):
         generate(data, MONDAY + dt.timedelta(days=1))
+
+
+def test_weekly_minimums_still_count_a_week_with_a_deleted_recipe(data):
+    """A recipe deleted after the plan was drawn is reported once, as a daily break. The week's
+    minimums still count the mains that resolve, so a shortfall cannot hide behind it."""
+    from supermealplanner.planner import rule_breaks, weekly_minimum_breaks
+
+    plan = generate(data, MONDAY, 4)
+    week = plan.days[:7]
+    gone = next(d for d in week if data.recipes[d.lunch].has("legume"))
+    gone.lunch = "deleted-dish"
+    left = sum(
+        r.has("legume")
+        for d in week
+        for r in (data.recipes.get(d.lunch), data.recipes.get(d.dinner))
+        if r is not None
+    )
+    data.household.rules.legumes_min = left + 1
+
+    breaks = weekly_minimum_breaks(data, plan)
+    assert [(b.key, b.amount) for b in breaks if b.key[0] == 0] == [((0, "legumes"), 1)]
+    assert breaks[0].message == f"week 1: legumes {left} < {left + 1}"
+    assert f"{gone.date} lunch: unknown recipe deleted-dish" in [
+        b.message for b in rule_breaks(data, plan)
+    ]
+
+
+def test_redraw_keeps_working_after_a_kept_recipe_is_deleted(data_dir):
+    """An eaten lunch whose recipe was deleted stays a known break: a redraw that does not make
+    the week's minimums worse still saves."""
+    data = load(data_dir)
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    generate(data, MONDAY).save(path)
+    plan = load_plan(path)
+    plan.days[0].lunch = "deleted-dish"
+    plan.save(path)
+    thursday = MONDAY + dt.timedelta(days=3)
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], thursday)
+    assert load_plan(path).days[0].lunch == "deleted-dish"
