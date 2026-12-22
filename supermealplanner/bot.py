@@ -4239,25 +4239,14 @@ class Bot:
 
     def batch_jobs(self, day: dt.date) -> list[tasklist.Task]:
         """The tasks the evening batch reminder says (batch_message), in its order, as they stand
-        now: a session done, called off or already said by the chat's reminders is not said again."""
+        now: a session done, called off or already said by the chat's reminders is not said again,
+        and nothing is soaked for it (still_open)."""
         tomorrow = day + dt.timedelta(days=1)
         jobs = tasklist.still_open(self.state.db, self.kitchen_tasks(day, tomorrow))
         cooks = [next((x for x in jobs if x.key == k), None) for k in self.evening_sessions(day)]
         out = [left for x in cooks if x and (left := self.left_to_say(x, day))]
         tonight = [x for x in jobs if x.day == day and x.source == "auto"]
-        # nothing is soaked for a session called off, or done already
-        off = self.state.db.task_states([tasklist.session_key(tomorrow, m) for m in (True, False)])
-        cooked = {
-            d
-            for x in jobs
-            if x.kind == "cook" and x.source == "auto" and x.day == tomorrow
-            for d in x.dishes
-        }
-        return (
-            out
-            + [x for x in tonight if x.kind == "soak" and (not off or cooked & set(x.dishes))]
-            + [x for x in tonight if x.kind == "thaw"]
-        )
+        return out + [x for k in ("soak", "thaw") for x in tonight if x.kind == k]
 
     @staticmethod
     def evening_sessions(day: dt.date) -> tuple[str, str]:
@@ -4367,6 +4356,7 @@ class Bot:
             for x in found
             if x.key not in said
             and x.key not in asked
+            and not x.over
             and not (x.source == "chat" and x.kind == "cook" and (x.day, x.recipe, x.eat) in cooks)
         ]
 

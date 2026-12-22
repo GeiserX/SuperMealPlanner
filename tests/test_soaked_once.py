@@ -6,6 +6,8 @@ reached the list the cook ticks."""
 import dataclasses
 import datetime as dt
 
+import pytest
+
 from supermealplanner import tasks
 from supermealplanner.db import DB
 from supermealplanner.model import load
@@ -121,6 +123,78 @@ def test_nothing_is_soaked_for_a_session_called_off(data_dir, tmp_path):
     assert "🫘" not in (b.batch_message(day - ONE) or "")
     db.mark_task(tasks.session_key(day, s.morning), tasks.UNKNOWN, None)
     assert "🫘" in b.batch_message(day - ONE)
+
+
+@pytest.fixture
+def app(data_dir, tmp_path, monkeypatch):
+    """What each place that asks for the soak says of it on its evening: Telegram, the app's day
+    and web push. twice: the day has two sessions that cook the dish."""
+    from fastapi.testclient import TestClient
+
+    from supermealplanner.web import create_app
+
+    from .test_app_api import auth, pair
+
+    monkeypatch.setenv("SMP_SCHEDULER", "0")
+    monkeypatch.setenv("SMP_BOT", "0")
+    b, _, day, x = eve_of(data_dir, tmp_path)
+    eve, real, two = day - ONE, tasks.session_sheets, [False]
+
+    def sheets(data, db, plans, on):
+        found = real(data, db, plans, on)
+        if not two[0]:
+            return found
+        return [
+            (dataclasses.replace(s, morning=m), sheet) for s, sheet in found for m in (True, False)
+        ]
+
+    monkeypatch.setattr(tasks, "session_sheets", sheets)
+    db = b.state.db = DB(load(data_dir).state / "supermealplanner.db")
+    with TestClient(create_app(data_dir)) as c:
+        h = auth(pair(c, data_dir)["token"])
+
+        def asked():
+            """The grams each asks for (0: not asked)."""
+            line = next(
+                (y for y in (b.batch_message(eve) or "").split("\n") if "Garbanzo" in y), ""
+            )
+            page = c.get(f"/api/v1/day?d={eve}", headers=h).json()["soak_for_tomorrow"]
+            pushed = tasks.still_open(db, soaks(b, eve))
+            return (
+                int(line.split(": ")[1].split(" g")[0]) if line else 0,
+                round(sum(y["qty"] for y in page)),
+                int(pushed[0].line.split(": ")[1].split(" g")[0]) if pushed else 0,
+            )
+
+        yield b, db, day, x, two, asked
+
+
+@pytest.mark.parametrize("state", [tasks.NOT_DONE, tasks.DONE])
+def test_nobody_asks_to_soak_for_a_session_called_off_or_done(app, state):
+    b, db, day, x, _, asked = app
+    grams = asked()[0]
+    assert grams and asked() == (grams,) * 3
+    both = [tasks.session_key(day, m) for m in (True, False)]
+    (key,) = [y.key for y in b.kitchen_tasks(day, day) if y.key in both]
+    db.mark_task(key, state, "ana")
+    assert asked() == (0, 0, 0)
+    # the step stays in the list the pages and the checks read, and nobody is asked about it
+    assert [y.key for y in soaks(b, day - ONE)] == [x.key]
+    assert x.key not in {y.key for y in b.unanswered(day)}
+    assert not [k for k in keys(b.data, db, today=day) if k.startswith("no_soak:")]
+    db.mark_task(key, tasks.UNKNOWN, None)  # the answer taken back
+    assert asked() == (grams,) * 3
+
+
+def test_with_one_of_two_sessions_called_off_only_the_others_amount_is_asked(app):
+    _, db, day, _, two, asked = app
+    grams = asked()[0]
+    two[0] = True
+    assert all(abs(n - 2 * grams) <= 1 for n in asked())
+    db.mark_task(tasks.session_key(day, True), tasks.NOT_DONE, "ana")
+    assert asked() == (grams,) * 3
+    db.mark_task(tasks.session_key(day, False), tasks.DONE, "ana")
+    assert asked() == (0, 0, 0)
 
 
 def test_a_meal_eaten_out_is_not_soaked_for(data_dir, tmp_path):

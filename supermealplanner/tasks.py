@@ -76,6 +76,8 @@ class Task:
     reminder: int | None = None  # a chat reminder's id
     source: str = "auto"  # auto: the planner's own; chat: a reminder set in the chat
     line: str = field(default="", compare=False)  # how the chat's reminder lists it
+    # a soak whose sessions were all done or called off: nobody has to do it any more
+    over: bool = field(default=False, compare=False)
     dishes: tuple[tuple[str, dt.date], ...] = field(default=(), compare=False)
 
 
@@ -95,13 +97,15 @@ def together(said: dict[str, str], keys: list[str]) -> str:
 
 def still_open(db: DB, jobs: list[Task]) -> list[Task]:
     """The tasks a reminder still has to say: not the ones done, nor a session someone said was
-    not done (it was called off, and the rest of the week is reorganised around it). Any other
-    step not done often means not yet, so it is said again."""
+    not done (it was called off, and the rest of the week is reorganised around it), nor a soak
+    for sessions done or called off (over). Any other step not done often means not yet, so it is
+    said again."""
     said = db.task_states([x.key for x in jobs])
     return [
         x
         for x in jobs
         if said.get(x.key) != DONE
+        and not x.over
         and not (x.kind == "cook" and x.source == "auto" and x.key in said)
     ]
 
@@ -310,6 +314,7 @@ class Soaking:
     amount: str
     eat: list[dt.date]
     dish: object  # its first entry on the sheet (portions.BatchDish)
+    over: bool = False  # every session it is for was done or called off: nobody soaks it now
 
 
 def soaks_before(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
@@ -346,7 +351,10 @@ def _soaked_for(db: DB, plans: Plans, x: Soaking, day: dt.date) -> dt.date | Non
 
 def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
     """What the sessions of `day` need soaked, less the dishes the chat has a soak reminder for:
-    one linked to the dish on a day that session cooks it for, at most SOAK_BEFORE_H before it."""
+    one linked to the dish on a day that session cooks it for, at most SOAK_BEFORE_H before it.
+    A session done or called off needs nothing more: its amount is not added, and a food only
+    such sessions cook is `over` (it stays in the list, for the pages and the checks; Telegram,
+    the app's day and web push do not ask for it)."""
     zone, chat = ZoneInfo(data.household.timezone), household_chat(data, db)
     asked = [
         r
@@ -354,8 +362,11 @@ def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
         for r in db.reminders(chat, st)
         if r.get("kind") in ("soak", "soak-fridge") and r.get("recipe") and r.get("date")
     ]
-    out: dict[tuple[str, str], Soaking] = {}
+    said = db.task_states([session_key(day, m) for m in (True, False)])
+    live: dict[tuple[str, str], Soaking] = {}
+    past: dict[tuple[str, str], Soaking] = {}
     for s, sheet in session_sheets(data, db, plans, day):
+        over = session_key(day, s.morning) in said
         at = dt.time.fromisoformat(session_at(data, day, s.morning))
         start = dt.datetime.combine(day, at, zone).timestamp()
         near = {
@@ -368,14 +379,14 @@ def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
             if b.recipe.has("out") or near & {(b.recipe.id, e.isoformat()) for e in eat}:
                 continue
             for x in soaks_in(data, [b]):
-                old = out.setdefault(
+                old = (past if over else live).setdefault(
                     (b.recipe.id, x.ingredient.id),
-                    Soaking(b.recipe, x.ingredient, 0, "", [], b),
+                    Soaking(b.recipe, x.ingredient, 0, "", [], b, over),
                 )
                 old.qty += x.qty
                 old.eat += eat
                 old.amount = fmt_qty(x.ingredient, old.qty, data.locale)
-    return list(out.values())
+    return list((past | live).values())
 
 
 def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
@@ -408,6 +419,7 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
                 eat=first,
                 ingredient=x.ingredient.id,
                 line=line,
+                over=x.over,
                 dishes=tuple((x.recipe.id, d) for d in sorted(set(x.eat))),
             )
         )

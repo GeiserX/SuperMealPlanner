@@ -330,6 +330,7 @@ def router(state) -> APIRouter:
                 "amount": x.amount,
             }
             for x in soaks_before(state.data, state.db, plans, date)
+            if not x.over
         ]
         return {
             "day": date.isoformat(),
