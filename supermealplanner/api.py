@@ -49,12 +49,11 @@ from .portions import (
     session_minutes,
     session_sheets,
     shopping_list,
-    soaks_in,
     ticked_last,
     together,
 )
 from .targets import current_kcal, day_factor, evaluate, trend
-from .tasks import tasks_for
+from .tasks import soaks_before, tasks_for
 
 API_VERSION = 1
 CHEF_WAIT_MAX = 25  # the longest one GET /chef/{id} holds, so no client's request times out
@@ -314,7 +313,6 @@ def router(state) -> APIRouter:
                     ],
                 }
             )
-        tomorrow = date + dt.timedelta(days=1)
         jobs = tasks_for(state.data, state.db, date, date)  # the task list (tasks.py)
         defrost = [
             _recipe_brief(state.data.recipes[j.recipe])
@@ -331,8 +329,8 @@ def router(state) -> APIRouter:
                 "unit": x.ingredient.unit,
                 "amount": x.amount,
             }
-            for _, sheet in session_sheets(state.data, state.db, plans, tomorrow)
-            for x in soaks_in(state.data, sheet)
+            for x in soaks_before(state.data, state.db, plans, date)
+            if not x.over
         ]
         return {
             "day": date.isoformat(),
@@ -424,7 +422,7 @@ def router(state) -> APIRouter:
         # every plan's sessions that day (one may come before its own plan starts)
         sessions = session_sheets(state.data, state.db, Plans(state.data), date)
         sheet = [b for _, dishes in sessions for b in dishes]
-        names = {p.id: p.name for p in state.data.household.people}
+        names = {p.id: p.name for p in state.data.household.people} | {"guests": t("guests_name")}
         total = session_minutes(sheet)
         return {
             "day": date.isoformat(),

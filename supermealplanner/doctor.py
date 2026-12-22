@@ -309,6 +309,8 @@ def _lunches(
         if day is None or day.lunch not in data.recipes:
             continue
         r, cook = data.recipes[day.lunch], day.lunch_cook
+        if r.has("out"):  # eaten out or brought by guests: nobody cooks it
+            continue
         nxt = plans.day(d + dt.timedelta(days=1)) if d + dt.timedelta(days=1) in dates else None
         if nxt and nxt.lunch == day.lunch and nxt.lunch_cook != cook:
             one = [
@@ -594,6 +596,8 @@ def _chains(
             if cook < start:
                 continue  # cooked already, or it was to be: what is past is not checked again
             soaks = [(when(x), x.kind) for x in mine if x.kind in SOAKS]
+            # the app's own, for a session that then moved (tasks.soaks_before)
+            soaks += [(when(x), x.kind) for x in auto if x.kind == "soak" and (r.id, d) in x.dishes]
 
             if any(
                 (c in by_session and (r.id, c.date().isoformat()) in soaked)  # the app's own soak

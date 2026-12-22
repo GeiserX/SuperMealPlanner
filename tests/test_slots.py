@@ -248,6 +248,7 @@ def test_the_apps_message_carries_the_slots_rewrite_and_keeps_its_own_blocks(
 ):
     b, db = setup(data_dir, tmp_path)
     s = evening_session(b.data)
+    b.data.settings.reminders = [BATCH]
     a = db.add_reminder(-100, "ana", at(s.date, "21:30"), "Keep 1 green pepper", 7)
     c = db.add_reminder(-100, "ana", at(s.date, "21:40"), "Keep 1 green pepper for Friday", 7)
     fake_complete(monkeypatch, {"steps": [{"text": "Keep 2 green peppers", "ids": [a, c]}]})
@@ -318,10 +319,11 @@ def test_two_steps_that_name_the_same_reminder_have_buttons_of_their_own(
     data = [x["callback_data"] for x in buttons(sent)]
     assert len(set(data)) == 4
     press(b, sent, "1. ✅ Done", 7)
-    assert tasks.state(db, f"r:{a}") == tasks.DONE
+    assert tasks.state(db, f"r:{a}") == tasks.UNKNOWN  # its other half is not done yet
     assert tasks.state(db, f"r:{c}") == tasks.UNKNOWN
     b.task_buttons(b.once_tasks([db.reminder(a)]))  # the morning asks about it on its own
     press(b, sent, "2. ✅ Done", 7)
+    assert tasks.state(db, f"r:{a}") == tasks.DONE
     assert tasks.state(db, f"r:{c}") == tasks.DONE
 
 

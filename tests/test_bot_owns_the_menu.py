@@ -140,15 +140,19 @@ def held_with_a_reminder(data_dir, tmp_path, recipe):
     return b, db, stale
 
 
-def test_a_held_change_keeps_its_pantry_and_cancels_and_drops_its_new_reminders(data_dir, tmp_path):
+def test_a_held_change_keeps_its_pantry_and_sets_and_cancels_no_reminder(data_dir, tmp_path):
+    """The menu stays, so the step the answer cancelled for it is still needed: nothing took its
+    place. The quiet fix is told, and cancels it again when it is wrong."""
     b, db, stale = held_with_a_reminder(data_dir, tmp_path, "ensalada-garbanzos")
     assert not doctor.serves(b.data, "ensalada-garbanzos", dt.date(2026, 10, 16))
     assert {x["ingredient"] for x in db.lots()} == {"lechuga"}  # the pantry part is made
-    assert db.reminder(stale)["state"] == "cancelled"  # a stale one goes all the same
+    assert db.reminder(stale)["state"] == "pending"
     texts = [r["text"] for r in db.reminders(-100)]
     assert "Remojar los garbanzos" not in texts  # may be written for the menu not made
     logged = "\n".join(r["text"] for r in db.chat_rows(-100, 50) if r["role"] == "assistant")
     assert "the check found 2 problems" in logged
+    fixes = lines(data_dir, "turns.jsonl")[1:]
+    assert fixes and all("is still set: cancel it again" in "\n".join(x["new"]) for x in fixes)
 
 
 def test_control_a_change_that_passes_sets_its_reminders(data_dir, tmp_path):
