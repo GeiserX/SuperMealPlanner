@@ -32,7 +32,8 @@ import json
 import logging
 import re
 import shutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -835,6 +836,22 @@ def _snapshot(data: Data, by: str = "person") -> None:
         shutil.copy2(paused, keep / "paused.yaml")
 
 
+@contextmanager
+def _all_or_none(files: Iterable[Path]) -> Iterator[None]:
+    """Writes to these files happen whole or not at all: when one fails, all go back to what they
+    were. Half a change told as not made would move the days twice when it is asked for again."""
+    old = {p: p.read_bytes() if p.exists() else None for p in files}
+    try:
+        yield
+    except Exception:
+        for p, raw in old.items():
+            if raw is None:
+                p.unlink(missing_ok=True)
+            else:
+                p.write_bytes(raw)
+        raise
+
+
 def _undo(data: Data, by: str = "person") -> None:
     keep = _undo_dir(data)
     if not (keep / "plans").is_dir():
@@ -848,15 +865,17 @@ def _undo(data: Data, by: str = "person") -> None:
             "the plans were written again after the last menu change (a new plan or a repair), "
             "so undoing it would lose that; make the change back by hand instead"
         )
-    for p in plans_dir(data).glob("*.yaml"):
-        p.unlink()
-    plans_dir(data).mkdir(parents=True, exist_ok=True)
-    for p in (keep / "plans").glob("*.yaml"):
-        shutil.copy2(p, plans_dir(data) / p.name)
+    now, kept = list(plans_dir(data).glob("*.yaml")), list((keep / "plans").glob("*.yaml"))
     paused = data.state / "paused.yaml"
-    paused.unlink(missing_ok=True)
-    if (keep / "paused.yaml").exists():
-        shutil.copy2(keep / "paused.yaml", paused)
+    plans_dir(data).mkdir(parents=True, exist_ok=True)
+    with _all_or_none([*now, *(plans_dir(data) / p.name for p in kept), paused]):
+        for p in now:
+            p.unlink()
+        for p in kept:
+            shutil.copy2(p, plans_dir(data) / p.name)
+        paused.unlink(missing_ok=True)
+        if (keep / "paused.yaml").exists():
+            shutil.copy2(keep / "paused.yaml", paused)
     shutil.rmtree(keep, ignore_errors=True)
 
 
@@ -970,9 +989,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         if not touched and paused == was:
             return  # nothing changes: the copy for undo stays the one of the last real change
         _snapshot(data, by)
-        files = [*touched, data.state / "paused.yaml"]
-        old = {p: p.read_bytes() if p.exists() else None for p in files}
-        try:
+        with _all_or_none([*touched, data.state / "paused.yaml"]):
             for p in touched:
                 if p in plans:
                     plans[p].save(p)
@@ -982,10 +999,3 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
                 # days long gone are dropped, so the file never grows
                 save_paused(data, {d for d in paused if d >= today - dt.timedelta(days=35)})
             _seal(data)
-        except Exception:  # half written: put back, or a second try would move the days twice
-            for p, raw in old.items():
-                if raw is None:
-                    p.unlink(missing_ok=True)
-                else:
-                    p.write_bytes(raw)
-            raise

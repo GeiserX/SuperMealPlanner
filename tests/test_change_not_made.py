@@ -11,6 +11,7 @@ from supermealplanner import changes, context, menu, tasks
 from supermealplanner.db import DB
 from supermealplanner.i18n import Translator
 from supermealplanner.model import load
+from supermealplanner.planner import generate, plans_dir
 
 from .conftest import MONDAY
 from .test_act_without_asking import direct
@@ -198,6 +199,34 @@ def test_a_change_that_broke_half_way_is_put_back_and_never_tried_again(
     assert texts(b) == [f"Not saved: the menu. {b.t('change_failed')}"]
     assert len(turns(data_dir)) == 1
     assert plans and {p: p.read_text() for p in plans} == plans
+
+
+def test_an_undo_that_breaks_half_way_leaves_the_menu_as_it_was(data_dir, monkeypatch):
+    data = load(data_dir)
+    generate(data, MONDAY, 4).save(plans_dir(data) / f"{MONDAY}.yaml")
+    day = str(MONDAY + dt.timedelta(days=2))
+    ops = [
+        {"set": {"date": day, "meal": "dinner", "recipe": "merluza-cena-1"}},
+        {"pause": {"from": day, "to": day}},
+    ]
+    menu.apply(data, menu.parse(ops, data), MONDAY)
+
+    def files():
+        return {p: p.read_text() for p in [*plans_dir(data).iterdir(), data.state / "paused.yaml"]}
+
+    before, copy = files(), menu.shutil.copy2
+
+    def broken(src, dst):
+        copy(src, dst)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(menu.shutil, "copy2", broken)
+    with pytest.raises(OSError, match="disk full"):
+        menu.apply(data, menu.parse([{"undo": True}], data), MONDAY)
+    assert files() == before
+    monkeypatch.setattr(menu.shutil, "copy2", copy)
+    menu.apply(data, menu.parse([{"undo": True}], data), MONDAY)  # and it can still be undone
+    assert not (data.state / "paused.yaml").exists()
 
 
 def test_files_saved_with_a_reload_that_fails_are_told_as_saved(data_dir, tmp_path, monkeypatch):
