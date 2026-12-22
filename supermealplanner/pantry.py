@@ -198,6 +198,9 @@ class Walk:
                 for iid, q in self.uses(d).items():
                     # what goes off first is cooked first; the freezer waits
                     for lot in sorted(stock.get(iid, []), key=_first):
+                        # An early shop covers its own list, even if this week uses the same food.
+                        if shortages is not None and d < monday and lot.week == monday:
+                            continue
                         take = min(lot.qty, q)
                         lot.qty -= take
                         q -= take
