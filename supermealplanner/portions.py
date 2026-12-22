@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 
 from .db import DB
 from .model import WEEKDAYS, Data, Ingredient, Recipe
-from .planner import MEALS, Plan, Plans, Session, served
+from .planner import MEALS, Plan, Plans, Session, served, swap_label
 from .targets import current_kcal, day_factor
 
 MEAL_ORDER = MEALS
@@ -539,6 +539,7 @@ class Container:
     servings: dict[str, float]
     storage: str
     defrost_on: dt.date | None
+    swap: str = ""
 
 
 @dataclass
@@ -619,6 +620,7 @@ def batch_sheet(data: Data, db: DB, plan: Plan, session_date: dt.date) -> list[B
                         eat=e,
                         servings=f,
                         storage=storage,
+                        swap=swap_label(data, day, "lunch") if day and day.lunch == r.id else "",
                         defrost_on=e - dt.timedelta(days=1) if storage == "freezer" else None,
                     )
                 )
@@ -716,6 +718,7 @@ def batch_dish_text(t, b: BatchDish, names: dict[str, str]) -> str:
     return "\n".join(
         [
             f"• {b.recipe.name}: {total}",
+            *(f"{t.date(c.eat)} · {c.swap}" for c in b.containers if c.swap),
             t("batch_cook", date=t.date(b.cook), when=b.when(t)),
             batch_for_text(t, [c.eat for c in b.containers]),
             t("batch_per_person", split=batch_split_text(b, names)),

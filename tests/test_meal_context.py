@@ -1,0 +1,60 @@
+"""The cook sees the same planned meal from a reminder, menu or cooking sheet."""
+
+import datetime as dt
+
+import pytest
+from fastapi.testclient import TestClient
+
+from supermealplanner.bot import Bot
+from supermealplanner.planner import Day, Dish, Plan, Session, Swap, plans_dir
+from supermealplanner.web import create_app
+
+COOK = dt.date(2031, 1, 6)
+FIRST = COOK + dt.timedelta(days=1)
+SECOND = FIRST + dt.timedelta(days=1)
+RID = "legumbre-1"
+RECIPE = f"/recipe/{RID}?d={FIRST}"
+
+
+def example(root):
+    app = create_app(root)
+    state = app.state.smp
+    state.now = lambda: dt.datetime.combine(FIRST, dt.time(13))
+    r = state.data.recipes[RID]
+    r.name = "Lentil stew"
+    r.steps = ["Simmer the lentils.", "Freeze leftovers."]
+    days = [Day(d, "desayuno-a", RID, COOK, "ensalada-1", "merienda-a") for d in (FIRST, SECOND)]
+    days[0].swaps = [Swap("lunch", "lenteja", "garbanzo")]
+    plan = Plan(COOK, 1, 1, days, [Session(COOK, dishes=[Dish(RID, COOK, [FIRST, SECOND])])])
+    plan.save(plans_dir(state.data) / "example.yaml")
+    return app, plan
+
+
+@pytest.fixture
+def kitchen(data_dir):
+    app, plan = example(data_dir)
+    return TestClient(app), app.state.smp, plan
+
+
+@pytest.mark.parametrize("view", ["/", "/week", "/batch", RECIPE, "menu", "group", "private"])
+def test_swaps_follow_meal_and_undo(kitchen, view):
+    client, state, plan = kitchen
+    bot = Bot(state)
+
+    def read():
+        if view == "menu":
+            return bot.menu_text(plan, FIRST)
+        if view in ("group", "private"):
+            return bot.day_text(FIRST, None if view == "group" else "ana")
+        return client.get(view, params={"d": FIRST.isoformat()}).text
+
+    page = read()
+    note = "Lenteja → Garbanzo"
+    assert note in page
+    if view in ("/", "/batch", RECIPE):
+        assert page.split("<main>")[-1].count(note) == 2
+        assert page.rindex(note) < page.index("Simmer the lentils.")
+    assert note not in client.get(f"/recipe/{RID}?d={SECOND}").text
+    plan.days[0].swaps.clear()
+    plan.save(plans_dir(state.data) / "example.yaml")
+    assert note not in read()

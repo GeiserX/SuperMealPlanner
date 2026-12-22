@@ -30,6 +30,7 @@ from .planner import (
     paused_days,
     plan_for,
     served_as,
+    swap_label,
 )
 from .portions import (
     MEAL_ORDER,
@@ -269,6 +270,8 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 jobs=_words(state).kitchen_tasks(day, day),
                 recipes=state.data.recipes,
                 meals=MEAL_ORDER,
+                dishes=dict(menu),
+                swap=lambda meal: swap_label(state.data, pday, meal),
                 open_meals=meals_now(state.now().time()),
                 votes=state.db.ratings(request.cookies.get("who") or "-"),
                 prev=day - dt.timedelta(days=1),
@@ -454,6 +457,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             ctx(
                 request,
                 r=r,
+                swap=swap_label(state.data, pday, meal) if meal else "",
                 day=day,
                 plates=plates,
                 total=total,

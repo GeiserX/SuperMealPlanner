@@ -17,13 +17,13 @@
     {% if rid and rid in recipes %}
     <details class="meal fold" data-meal="{{ meal }}"{% if meal in open_meals %} open{% endif %}>
       <summary><h2>{{ t('meal_' + meal) }}{% if meal == 'lunch' %}<small> · {{ hh.lunch_time }}</small>{% endif %}</h2></summary>
-      <a class="dish" href="/recipe/{{ rid }}?d={{ day }}">{{ recipes[rid].name }}</a>
+      <a class="dish" href="/recipe/{{ rid }}?d={{ day }}">{{ dishes[meal].name }}</a>
       {% if meal in ('lunch', 'dinner') %}{{ vote(rid) }}{% endif %}
       {% if meal == 'lunch' %}
         {% set gap = (day - pday.lunch_cook).days %}
         <p class="sub">{% if gap == 0 %}{{ t('lunch_fresh') }}{% elif gap <= recipes[rid].fridge_days %}{{ t('lunch_fridge', date=t.date(pday.lunch_cook)) }}{% else %}{{ t('lunch_freezer', date=t.date(pday.lunch_cook)) }}{% endif %}</p>
       {% endif %}
-      {% if recipes[rid].steps %}<details class="steps"><summary>{{ t('recipe_steps') }}</summary><ol>{% for s in recipes[rid].steps %}<li>{{ s }}</li>{% endfor %}</ol></details>{% endif %}
+      {% if recipes[rid].steps %}<details class="steps"><summary>{{ t('recipe_steps') }}</summary>{% if swap(meal) %}<p class="note">{{ swap(meal) }}</p>{% endif %}<ol>{% for s in recipes[rid].steps %}<li>{{ s }}</li>{% endfor %}</ol></details>{% endif %}
       {% if meal in totals %}{{ together(totals[meal]) }}{% endif %}
       <div class="people">
       {% for pd in people %}
