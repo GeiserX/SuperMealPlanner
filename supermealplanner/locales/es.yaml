@@ -295,6 +295,7 @@ change_plan_every_meal: cada plato que lo lleva
 change_done: "✓ Hecho: {what}."
 change_part_recipe: "receta «{name}»"
 change_part_recipe_new: "receta nueva «{name}»"
+change_part_recipe_unnamed: una receta nueva
 change_part_menu: el menú
 change_part_notes: "notas sobre {names}"
 change_part_ingredient: "«{name}» en la lista de la compra"
@@ -477,6 +478,8 @@ change_task_done: "hecho"
 change_task_not_done: "no hecho"
 change_task_unknown: "respuesta retirada"
 change_part_tasks: lo que se ha hecho
+change_part_reminders: los recordatorios
+change_part_unnamed: el cambio
 guest_intro: "Escribe la contraseña que te han dado para abrir el plan de la casa."
 guest_password: Contraseña
 guest_enter: Abrir el plan

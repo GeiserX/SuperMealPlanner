@@ -296,6 +296,7 @@ change_plan_every_meal: every dish with it
 change_done: "✓ Done: {what}."
 change_part_recipe: "recipe «{name}»"
 change_part_recipe_new: "new recipe «{name}»"
+change_part_recipe_unnamed: a new recipe
 change_part_menu: the menu
 change_part_notes: "notes on {names}"
 change_part_ingredient: "«{name}» on the shopping list"
@@ -478,6 +479,8 @@ change_task_done: "done"
 change_task_not_done: "not done"
 change_task_unknown: "answer taken back"
 change_part_tasks: what was done
+change_part_reminders: the reminders
+change_part_unnamed: the change
 guest_intro: "Enter the password you were given to open the household plan."
 guest_password: Password
 guest_enter: Open the plan

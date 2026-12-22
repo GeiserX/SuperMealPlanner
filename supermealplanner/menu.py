@@ -823,10 +823,9 @@ def _seal(data: Data) -> None:
 
 
 def _snapshot(data: Data, by: str = "person") -> None:
-    """Keep the plans and the paused days as they are now, replacing the last copy. by: who made
-    the change it is kept for ("bot": an automatic turn), so the bot undoes only its own."""
+    """Keep the plans and the paused days as they are now. by: who made the change it is kept for
+    ("bot": an automatic turn), so the bot undoes only its own."""
     keep = _undo_dir(data)
-    shutil.rmtree(keep, ignore_errors=True)
     (keep / "plans").mkdir(parents=True)
     (keep / "by").write_text(by, encoding="utf-8")
     for p in plans_dir(data).glob("*.yaml"):
@@ -850,6 +849,29 @@ def _all_or_none(files: Iterable[Path]) -> Iterator[None]:
             else:
                 p.write_bytes(raw)
         raise
+
+
+@contextmanager
+def _undoable(data: Data, files: Iterable[Path], by: str = "person") -> Iterator[None]:
+    """A menu change that writes these files, whole or not at all, with a copy for undo. The copy
+    replaces the last change's only once this one is made: one that fails leaves both the menu and
+    its undo as they were."""
+    keep = _undo_dir(data)
+    last = keep.with_name("menu-undo-last")
+    shutil.rmtree(last, ignore_errors=True)
+    if keep.exists():
+        keep.rename(last)
+    try:
+        _snapshot(data, by)
+        with _all_or_none(files):
+            yield
+            _seal(data)
+    except Exception:
+        shutil.rmtree(keep, ignore_errors=True)
+        if last.exists():
+            last.rename(keep)
+        raise
+    shutil.rmtree(last, ignore_errors=True)
 
 
 def _undo(data: Data, by: str = "person") -> None:
@@ -893,10 +915,9 @@ def retire(data: Data, pairs: set[tuple[str, str]], start: dt.date) -> int:
                 changed[path] = plan
                 days += moved
         if changed:
-            _snapshot(data)
-            for path, plan in changed.items():
-                plan.save(path)
-            _seal(data)
+            with _undoable(data, changed):
+                for path, plan in changed.items():
+                    plan.save(path)
         return days
 
 
@@ -988,8 +1009,7 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
                 raise MenuError("; ".join(new[:3]))
         if not touched and paused == was:
             return  # nothing changes: the copy for undo stays the one of the last real change
-        _snapshot(data, by)
-        with _all_or_none([*touched, data.state / "paused.yaml"]):
+        with _undoable(data, [*touched, data.state / "paused.yaml"], by):
             for p in touched:
                 if p in plans:
                     plans[p].save(p)
@@ -998,4 +1018,3 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
             if paused != was:
                 # days long gone are dropped, so the file never grows
                 save_paused(data, {d for d in paused if d >= today - dt.timedelta(days=35)})
-            _seal(data)
