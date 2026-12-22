@@ -52,6 +52,8 @@ DONE, NOT_DONE, UNKNOWN = "done", "not_done", "unknown"
 # the week is reorganised around them
 STEPS = ("cook", "soak", "soak-fridge", "thaw", "defrost", "move")
 ASK_DAYS = 7  # a task nobody answered is asked about, and checked, this many days back
+SOAK_BEFORE_H = 48  # a soak this long before a session is that session's (in the fridge, at most)
+SOAK_MOVES = 2  # a pulse soaked for a session that moved at most these days is not soaked again
 MERGE_S = 1800  # chat reminders this close are one slot: they go out as one message
 SINCE = "task.since"  # kv: the first day the bot ran with the buttons (bot.run sets it once)
 # what the household wrote in the group after a task not done or unanswered was due or marked: the
@@ -272,6 +274,84 @@ def told(data: Data, cook: Task, rows: list[dict]) -> dict[str, list[dict]]:
     return out
 
 
+@dataclass
+class Soaking:
+    """A dried pulse one dish leaves in water, for every session of a day that cooks the dish."""
+
+    recipe: object  # model.Recipe
+    ingredient: object  # model.Ingredient
+    qty: float
+    amount: str
+    eat: list[dt.date]
+    dish: object  # its first entry on the sheet (portions.BatchDish)
+
+
+def soaks_before(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
+    """What to leave in water on `day`, the evening before a session: one line per dish and food,
+    with what all of the next day's sessions need. Not what the household's chat has its own soak
+    reminder for (that one is the task), nor what was soaked for a session that then moved a day
+    or two: that soak stays the task, on the evening it was done, with its answer."""
+    tomorrow = day + dt.timedelta(days=1)
+    out = [
+        x for x in _soaks(data, db, plans, tomorrow) if _soaked_for(db, plans, x, tomorrow) is None
+    ]
+    moved = f"soak:{tomorrow.isoformat()}:"
+    if any(k.startswith(moved) and v == DONE for k, v in db.task_states().items()):
+        for n in range(1, SOAK_MOVES + 1):
+            later = tomorrow + dt.timedelta(days=n)
+            out += [
+                x
+                for x in _soaks(data, db, plans, later)
+                if _soaked_for(db, plans, x, later) == tomorrow
+            ]
+    return out
+
+
+def _soaked_for(db: DB, plans: Plans, x: Soaking, day: dt.date) -> dt.date | None:
+    """The earlier day whose session this food was soaked for, when no session of that day cooks
+    the dish any more: it moved to `day` and the pulse is in water already."""
+    for n in range(1, SOAK_MOVES + 1):
+        before = day - dt.timedelta(days=n)
+        if state(db, f"soak:{before.isoformat()}:{x.recipe.id}:{x.ingredient.id}") == DONE:
+            cooked = [d.recipe for _, s in plans.sessions_on(before) for d in s.dishes]
+            return None if x.recipe.id in cooked else before
+    return None
+
+
+def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
+    """What the sessions of `day` need soaked, less the dishes the chat has a soak reminder for:
+    one linked to the dish on a day that session cooks it for, at most SOAK_BEFORE_H before it."""
+    zone, chat = ZoneInfo(data.household.timezone), household_chat(data, db)
+    asked = [
+        r
+        for st in ("pending", "sent")
+        for r in db.reminders(chat, st)
+        if r.get("kind") in ("soak", "soak-fridge") and r.get("recipe") and r.get("date")
+    ]
+    out: dict[tuple[str, str], Soaking] = {}
+    for s, sheet in session_sheets(data, db, plans, day):
+        at = dt.time.fromisoformat(session_at(data, day, s.morning))
+        start = dt.datetime.combine(day, at, zone).timestamp()
+        near = {
+            (r["recipe"], r["date"])
+            for r in asked
+            if start - SOAK_BEFORE_H * 3600 <= r["at"] < start
+        }
+        for b in sheet:
+            eat = [c.eat for c in b.containers]
+            if near & {(b.recipe.id, e.isoformat()) for e in eat}:
+                continue
+            for x in soaks_in(data, [b]):
+                old = out.setdefault(
+                    (b.recipe.id, x.ingredient.id),
+                    Soaking(b.recipe, x.ingredient, 0, "", [], b),
+                )
+                old.qty += x.qty
+                old.eat += eat
+                old.amount = fmt_qty(x.ingredient, old.qty, data.locale)
+    return list(out.values())
+
+
 def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
     """The planner's own tasks done on `day`."""
     t = bot.t if bot else None
@@ -283,33 +363,27 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
         if not sheet:  # every dish deleted: nothing to cook yet
             continue
         out.append(cook_task(data, s, sheet, bot))
-    for _, sheet in session_sheets(data, db, plans, tomorrow):  # soaked the evening before
-        eaten: dict[str, list[dt.date]] = {}
-        for b in sheet:
-            eaten.setdefault(b.recipe.id, []).extend(c.eat for c in b.containers)
-        for x in soaks_in(data, sheet):
-            dates = eaten[x.recipe.id]
-            first = min(dates, default=None)
-            text = line = ""
-            if bot:  # the dish on the sheet: its recipe page is sized for one meal
-                cooked = next(b for b in sheet if b.recipe.id == x.recipe.id)
-                dish = bot.sheet_url(cooked, x.recipe.name) if first else x.recipe.name
-                words = {"name": x.ingredient.name, "amount": x.amount, "dish": dish}
-                text, line = t("task_soak", **words), t("reminder_soak_item", **words)
-            out.append(
-                Task(
-                    key=f"soak:{tomorrow.isoformat()}:{x.recipe.id}:{x.ingredient.id}",
-                    day=day,
-                    at=evening,
-                    kind="soak",
-                    text=text,
-                    recipe=x.recipe.id,
-                    eat=first,
-                    ingredient=x.ingredient.id,
-                    line=line,
-                    dishes=tuple((x.recipe.id, d) for d in sorted(set(dates))),
-                )
+    for x in soaks_before(data, db, plans, day):  # soaked the evening before its session
+        first = min(x.eat, default=None)
+        text = line = ""
+        if bot:  # the dish on the sheet: its recipe page is sized for one meal
+            dish = bot.sheet_url(x.dish, x.recipe.name) if first else x.recipe.name
+            words = {"name": x.ingredient.name, "amount": x.amount, "dish": dish}
+            text, line = t("task_soak", **words), t("reminder_soak_item", **words)
+        out.append(
+            Task(
+                key=f"soak:{tomorrow.isoformat()}:{x.recipe.id}:{x.ingredient.id}",
+                day=day,
+                at=evening,
+                kind="soak",
+                text=text,
+                recipe=x.recipe.id,
+                eat=first,
+                ingredient=x.ingredient.id,
+                line=line,
+                dishes=tuple((x.recipe.id, d) for d in sorted(set(x.eat))),
             )
+        )
     later = plans.plan(tomorrow)
     if later and tomorrow not in plans.paused:
         # one food for several of tomorrow's meals is one step: one line, the whole amount, each

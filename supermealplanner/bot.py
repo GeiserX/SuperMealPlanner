@@ -4186,7 +4186,7 @@ class Bot:
                 key = "reminder_batch_morning" if x.at == MORNING else "reminder_batch_from"
                 said.append(t(key, time=x.at, dishes=x.line, url=url))
         tonight = [x for x in jobs if x.day == day and x.source == "auto"]
-        soaks = [x.line for x in tonight if x.kind == "soak"]
+        soaks = [x.line for x in jobs if x.kind == "soak"]
         if soaks:
             url = self.link(t("link_sheet"), f"/batch?d={tomorrow.isoformat()}")
             said.append(t("reminder_soak", items="\n".join(soaks), url=url))
@@ -4205,9 +4205,17 @@ class Bot:
         cooks = [next((x for x in jobs if x.key == key), None) for key in sessions]
         out = [left for x in cooks if x and (left := self.left_to_say(x, day))]
         tonight = [x for x in jobs if x.day == day and x.source == "auto"]
+        # nothing is soaked for a session called off, or done already
+        off = self.state.db.task_states([tasklist.session_key(tomorrow, m) for m in (True, False)])
+        cooked = {
+            d
+            for x in jobs
+            if x.kind == "cook" and x.source == "auto" and x.day == tomorrow
+            for d in x.dishes
+        }
         return (
             out
-            + [x for x in tonight if x.kind == "soak"]
+            + [x for x in tonight if x.kind == "soak" and (not off or cooked & set(x.dishes))]
             + [x for x in tonight if x.kind == "thaw"]
         )
 
