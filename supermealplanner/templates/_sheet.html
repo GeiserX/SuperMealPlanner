@@ -11,6 +11,10 @@
 </ul>
 {% endmacro %}
 
+{% macro storage_note(where='') %}
+  <p class="note warn">{% if where %}<strong>{{ where | capitalize }}.</strong> {% endif %}{{ t('storage_override') }}</p>
+{% endmacro %}
+
 {% macro swaps(b) %}
   {% for c in b.containers if c.swap %}<p class="note">{{ t.date(c.eat) }} · {{ c.swap }}</p>{% endfor %}
 {% endmacro %}
@@ -35,7 +39,7 @@
       {% endfor %}
     </table>
     {% if b.recipe.video %}<p><a class="video" href="{{ b.recipe.video }}" target="_blank" rel="noopener">▶ {{ t('recipe_video') }}</a></p>{% endif %}
-    {% if b.recipe.steps %}<h4>{{ t('recipe_steps') }}</h4>{{ swaps(b) }}<ol class="sheet-steps">{% for s in b.recipe.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
+    {% if b.recipe.steps %}<h4>{{ t('recipe_steps') }}</h4>{{ storage_note() }}{{ swaps(b) }}<ol class="sheet-steps">{% for s in b.recipe.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
   {% endfor %}
 {% endmacro %}
 

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_sheet.html" import vote, together with context %}
+{% from "_sheet.html" import vote, together, storage_note with context %}
 {% block title %}{{ r.name }}{% endblock %}
 {% block main %}
 <header class="bar"><a href="javascript:history.back()">‹</a><h1>{{ r.name }}</h1><span></span></header>
@@ -26,7 +26,9 @@
 {% endfor %}
 </div>
 {% if r.video %}<p><a class="video" href="{{ r.video }}" target="_blank" rel="noopener">▶ {{ t('recipe_video') }}</a></p>{% endif %}
-<section class="steps"><h2>{{ t('recipe_steps') }}</h2>{% if swap %}<p class="note">{{ swap }}</p>{% endif %}<ol>{% for s in r.steps %}<li>{{ s }}</li>{% endfor %}</ol></section>
+<section class="steps"><h2>{{ t('recipe_steps') }}</h2>
+{% if batch %}{{ storage_note(t('storage_' + (batch.containers | selectattr('eat', 'equalto', day) | first).storage)) }}{% endif %}
+{% if swap %}<p class="note">{{ swap }}</p>{% endif %}<ol>{% for s in r.steps %}<li>{{ s }}</li>{% endfor %}</ol></section>
 {% if not guest %}<p class="sub">{{ t('vote_note') }}</p>{% endif %}
 {% if r.tags %}<p class="sub">{% for tag in r.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</p>{% endif %}
 {% endblock %}

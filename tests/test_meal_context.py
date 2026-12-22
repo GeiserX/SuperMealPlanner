@@ -139,3 +139,14 @@ def test_dish_answer_does_not_confirm_the_session(kitchen):
     state.db.mark_task(f"r:{rid}", "done", None)
     assert "Confirmed" in client.get(f"/?d={FIRST}").text
     assert "Planned" in client.get(f"/?d={SECOND}").text
+
+
+def test_container_storage_overrides_free_text(kitchen):
+    client, state, _ = kitchen
+    for days, storage in [(2, "fridge"), (0, "freezer")]:
+        state.data.recipes[RID].fridge_days = days
+        for path in (f"/batch?d={COOK}", RECIPE, f"/?d={FIRST}"):
+            page = client.get(path).text
+            assert "Ignore any storage advice in the steps" in page
+            assert page.index("Ignore any storage advice") < page.index("Freeze leftovers.")
+            assert storage in page.lower()

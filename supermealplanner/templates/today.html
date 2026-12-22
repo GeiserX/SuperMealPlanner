@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_sheet.html" import vote, together with context %}
+{% from "_sheet.html" import vote, together, storage_note with context %}
 {% from "_sheet.html" import task_rows with context %}
 {% block main %}
 <header class="bar">
@@ -23,7 +23,9 @@
       {% if meal == 'lunch' %}
         <p class="sub">{{ lunch_status(pday) }}</p>
       {% endif %}
-      {% if recipes[rid].steps %}<details class="steps"><summary>{{ t('recipe_steps') }}</summary>{% if swap(meal) %}<p class="note">{{ swap(meal) }}</p>{% endif %}<ol>{% for s in recipes[rid].steps %}<li>{{ s }}</li>{% endfor %}</ol></details>{% endif %}
+      {% if recipes[rid].steps %}<details class="steps"><summary>{{ t('recipe_steps') }}</summary>
+      {% if meal == 'lunch' and recipes[rid].kind == 'batch' %}{{ storage_note() }}{% endif %}
+      {% if swap(meal) %}<p class="note">{{ swap(meal) }}</p>{% endif %}<ol>{% for s in recipes[rid].steps %}<li>{{ s }}</li>{% endfor %}</ol></details>{% endif %}
       {% if meal in totals %}{{ together(totals[meal]) }}{% endif %}
       <div class="people">
       {% for pd in people %}
