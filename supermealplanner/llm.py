@@ -221,7 +221,8 @@ def reminders(raw) -> list[dict]:
             kind = str(r.get("kind") or "").strip().lower()
             if kind in STEP_KINDS:
                 item["kind"] = kind
-        if all((o.get("when"), o.get("text")) != (item["when"], item["text"]) for o in out):
+        same = ("when", "text", "person")  # the same words for two people are two reminders
+        if all(any(o.get(k) != item[k] for k in same) for o in out):
             out.append(item)
     if refused:
         cancels = [{**c, "refused": True} for c in cancels]

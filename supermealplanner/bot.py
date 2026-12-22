@@ -4617,13 +4617,15 @@ class Bot:
     def _person(self, pid) -> str | None:
         return pid if pid in {p.id for p in self.data.household.people} else None
 
-    def _remind_for(self, pid) -> str | None:
-        """Who a reminder set from the chat is for: bot.reminders_for when set, whoever asked."""
-        return self._person(self.data.settings.bot.reminders_for) or self._person(pid)
+    def _remind_for(self, named, asker=None) -> str | None:
+        """Who a reminder set from the chat is for: the person it names, else bot.reminders_for
+        (the one who cooks) when set, whoever asked, else the one who asked."""
+        cook = self.data.settings.bot.reminders_for
+        return self._person(named) or self._person(cook) or self._person(asker)
 
     def _offered(self, listed: list[dict], who) -> list[dict]:
         """The reminders an answer listed that can be kept: a time still to come, within
-        REMIND_DAYS, for a person of the household (the person answered when it names nobody)."""
+        REMIND_DAYS, for a person of the household (_remind_for; default: it named nobody)."""
         zone, now, out = self._zone(), time.time(), []
         for r in listed:
             try:
@@ -4636,8 +4638,10 @@ class Bot:
                     "a reminder of an answer was not kept: %s is past or too far", r["when"]
                 )
                 continue
-            person = self._remind_for(self._person(r.get("person")) or who)
+            person = self._remind_for(r.get("person"), who)
             item = {"at": at.timestamp(), "text": r["text"], "person": person, "done": None}
+            if not self._person(r.get("person")):
+                item["default"] = True
             if r.get("set"):
                 item["set"] = True
             if r.get("recipe") and self._links(r["recipe"], r.get("date")):
@@ -4809,7 +4813,7 @@ class Bot:
                 for o in open_:
                     await self.retire_offer(client, o)
         for r in [r for r in items if r.get("set")] if uid or self.direct else []:
-            met = self.near_reminder(chat_id, r["at"], r["text"])
+            met = self.near_reminder(chat_id, r["at"], r["text"], r["person"])
             if met and met[0] == "same":  # already set: not stored twice
                 done.append(t("remind_same", time=met[1], text=r["text"]))
                 continue
@@ -4856,10 +4860,13 @@ class Bot:
 
             old = min(found, key=rank)
             taken.add(old["id"])
+            if r.get("default") and self._person(old["person"]):
+                r["person"] = old["person"]  # it says no one else: it stays theirs
             if old["id"] in cancelled:
                 continue
             items.remove(r)
-            if abs(old["at"] - r["at"]) < 60 and _same_words(old["text"]) == _same_words(r["text"]):
+            same = _same_words(old["text"]) == _same_words(r["text"])
+            if same and abs(old["at"] - r["at"]) < 60 and old["person"] == r["person"]:
                 at = dt.datetime.fromtimestamp(old["at"], self._zone())
                 said.append(self.t("remind_same", time=f"{at:%H:%M}", text=r["text"]))
                 continue
@@ -4899,7 +4906,8 @@ class Bot:
             new.get("recipe"),
             new.get("date"),
         ) == (old.get("recipe"), old.get("date"))
-        return abs(new["at"] - old["at"]) < 60 and new["person"] == old["person"] and same_dish
+        theirs = new.get("default") or new["person"] == old["person"]
+        return abs(new["at"] - old["at"]) < 60 and bool(theirs) and same_dish
 
     def cancel_reminders(self, chat_id: int, ids: list, uid, member: bool) -> list[str]:
         """Cancel these reminders of this chat; what it says of each one cancelled. The /reminders
@@ -5083,7 +5091,10 @@ class Bot:
                 await self.rekey(client, chat["id"], offer["msg"], self._remind_rows(key, items))
                 self.state.db.add_chat(chat["id"], "assistant", None, line)  # the AI hears it
                 return
-        met = self.near_reminder(chat["id"], item["at"], item["text"]) if c == "h" else None
+        person = self._remind_for(item["person"], who)
+        met = None
+        if c == "h":
+            met = self.near_reminder(chat["id"], item["at"], item["text"], person)
         said = t("remind_set", when=when) if c == "h" else None
         if met and met[0] == "same":
             said = t("remind_same", time=met[1], text=item["text"])
@@ -5094,7 +5105,6 @@ class Bot:
         if met and met[0] == "same":  # already set: not stored twice, and the AI hears it
             self.state.db.add_chat(chat["id"], "assistant", None, said)
         elif c == "h":
-            person = self._remind_for(item["person"] or who)
             line = t("remind_set_log", when=when, text=item["text"])
             if met:
                 line += " " + t("remind_joined", time=met[1])
@@ -5215,10 +5225,10 @@ class Bot:
             old = db.reminder(int(r["replaces"]))
             if old and old["chat"] == chat and db.reword_reminder(old["id"], r):
                 return self.t("remind_reworded", when=when, text=r["text"])
-        met = self.near_reminder(chat, r["at"], r["text"])
+        person = self._remind_for(r["person"])
+        met = self.near_reminder(chat, r["at"], r["text"], person)
         if met and met[0] == "same":
             return self.t("remind_same", time=met[1], text=r["text"])
-        person = self._remind_for(r["person"])
         db.add_reminder(
             chat, person, r["at"], r["text"], None, r.get("recipe"), r.get("date"), r.get("kind")
         )
@@ -5676,14 +5686,16 @@ class Bot:
             log.warning("could not find a reminder's dish on the sheet: %s", safe(e))
         return page
 
-    def near_reminder(self, chat_id: int, at: float, text: str) -> tuple[str, str] | None:
+    def near_reminder(
+        self, chat_id: int, at: float, text: str, person: str | None = None
+    ) -> tuple[str, str] | None:
         """What a reminder about to be set at `at` meets: ("same", HH:MM) when the chat already
-        has one that says the same within MERGE_S, ("join", HH:MM) when it goes out with another
+        has one that says the same to the same person within MERGE_S, ("join", HH:MM) when it goes out with another
         (one of the chat's, or the app's own message of that time), None when alone."""
         zone, key = self._zone(), _same_words(text)
         near = [r for r in self.state.db.reminders(chat_id) if abs(r["at"] - at) <= MERGE_S]
         for r in near:
-            if _same_words(r["text"]) == key:
+            if _same_words(r["text"]) == key and person in (None, self._remind_for(r["person"])):
                 return "same", f"{dt.datetime.fromtimestamp(r['at'], zone):%H:%M}"
         if near:
             r = min(near, key=lambda r: abs(r["at"] - at))

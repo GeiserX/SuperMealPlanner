@@ -304,8 +304,7 @@ shopping on Monday evening), end your answer with one block listing each of thos
 
 One line per step: the date and time in the household's timezone (pick a sensible hour for
 "afternoon" or "night"), a short text written to the person who must do it, in the household's
-language, and at the end the id of the person it is for when that is not the person you are
-answering. Only times still to come, at most five. {remind_how}A step that repeats every week is a reminder in the
+language, and at the end the id of the person it is for when that is not {remind_for}. Only times still to come, at most five. {remind_how}A step that repeats every week is a reminder in the
 settings (the change block), not this block.
 {remind_set}
 Every reminder about a dish of the menu (cook it, defrost it, soak or prepare what it needs, buy
@@ -361,10 +360,21 @@ or "No". You hear in the chat what they chose. """
 
 REMIND_SET = """
 When the person you are answering asked for that reminder in so many words ("remind me at 23:00",
-"send a reminder at 13:00"), they already said yes: end its line with " | set" (leave the person
-field empty when it is for them: `- 2026-01-18 23:00 | Soak the chickpeas | | set`). The app sets
+"send a reminder at 13:00"), they already said yes: end its line with " | set" ({remind_me}). The app sets
 it at once and says so, and nobody is asked again. Without "set", never say a reminder is set.
 """
+
+# who a reminder that names nobody is for: the person answered, or bot.reminders_for when set
+REMIND_ASKER = "the person you are\nanswering"
+REMIND_COOK = """`{cook}`,
+who cooks: here a reminder that names nobody is theirs, whoever asked for it. So give the id of
+anyone else who must do the step, the person you are answering too: a reminder they ask for
+themselves, or a step they do because `{cook}` is out or away"""
+REMIND_ME = (
+    "leave the person\nfield empty when it is for them: "
+    "`- 2026-01-18 23:00 | Soak the chickpeas | | set`"
+)
+REMIND_ME_COOK = "with their id in\nthe person field: `- 2026-01-18 23:00 | Soak the chickpeas | <person id> | set`"
 
 REMIND_DIRECT = """The app sets every reminder you list at once, for the
 person it names, and adds one line to your answer saying so: never ask whether they want one
@@ -480,6 +490,7 @@ def rules(data: Data) -> str:
     direct = not data.settings.bot.ask_first
     # bot.answer_scope all: the group lines without a mention start a turn too
     everyone = data.settings.bot.answer_scope == "all"
+    cook = data.settings.bot.reminders_for
     parts = (
         principles(data.locale, direct, everyone),
         RULES.format(locale=data.locale),
@@ -498,6 +509,8 @@ def rules(data: Data) -> str:
         ),
         REMINDERS.replace("{remind_how}", REMIND_DIRECT if direct else REMIND_OFFER)
         .replace("{remind_set}", "" if direct else REMIND_SET)
+        .replace("{remind_me}", REMIND_ME_COOK if cook else REMIND_ME)
+        .replace("{remind_for}", REMIND_COOK.format(cook=cook) if cook else REMIND_ASKER)
         .replace("{remind_replaces}", "" if direct else REMIND_REPLACES),
         DIRECT if direct else "",
         own,

@@ -404,8 +404,8 @@ class Bot(Loose):
     chat_id: int | None = None  # the household group; reminders go here
     people: dict[str, int] = {}  # person id -> Telegram user id
     admins: list[str] = []  # person ids whose yes approves what only an admin may (a pull request)
-    # the person every reminder set from the chat is for, whoever asked or tapped (the one who
-    # cooks); unset: the person the answer names, else the one who asked
+    # who a reminder set from the chat is for when it names nobody, whoever asked or tapped (the
+    # one who cooks); unset: the one who asked
     reminders_for: str | None = None
     handles: dict[str, str] = {}  # person id -> @handle; looked up from Telegram when left out
     history: int = 20  # recent messages kept as context for the AI
