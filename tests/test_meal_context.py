@@ -237,3 +237,28 @@ def test_expiring_tick_only_covers_uses_before_expiry(kitchen):
     client.post("/list/tick", data={"item": "yogur", "week": str(COOK)})
     assert len(state.db.lots()) == 2
     assert 'data-item="yogur" checked' in client.get(f"/list?d={COOK}").text
+
+
+def test_selected_store_pack_survives_navigation_tick_and_undo(kitchen):
+    import yaml
+
+    client, state, _ = kitchen
+    folder = state.root / "stores"
+    folder.mkdir()
+    for sid, qty in [("store", 1000), ("market", 500)]:
+        product = {"name": sid + " tub", "pack": {"qty": qty, "unit": "g"}}
+        (folder / f"{sid}.yaml").write_text(
+            yaml.safe_dump({"store": sid, "products": {"yogur": [product]}})
+        )
+    page = client.get(f"/list?d={COOK}&store=market").text
+    assert "market tub" in page
+    data = {"item": "yogur", "week": str(COOK), "store": "market"}
+    client.post("/list/tick", data=data)
+    assert state.db.lots()[0]["qty"] == 1500
+    assert 'data-item="yogur" checked' in client.get(f"/list?d={COOK}").text
+    assert 'data-store="market"' in page
+    assert f"/list?d={COOK}&amp;store=market" in page.split("<nav")[1]
+    client.post("/list/tick", data={**data, "on": "0"})
+    assert not state.db.lots()
+    client.post("/list/tick", data={"item": "yogur", "week": str(COOK)})
+    assert state.db.lots()[0]["qty"] == 2000

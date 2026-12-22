@@ -2,19 +2,19 @@
 {% block main %}
 {% set here = request.url.path ~ ('?' ~ request.url.query if request.url.query else '') %}
 <header class="bar">
-  <a href="/list?d={{ prev }}{% if store %}&store={{ store }}{% endif %}">‹</a>
+  <a href="/list?d={{ prev }}{% if store %}&amp;store={{ store | urlencode }}{% endif %}">‹</a>
   <h1>{{ t('shopping_title', date=t.date(monday, False)) }}</h1>
-  <a href="/list?d={{ next }}{% if store %}&store={{ store }}{% endif %}">›</a>
+  <a href="/list?d={{ next }}{% if store %}&amp;store={{ store | urlencode }}{% endif %}">›</a>
 </header>
 {% if not shop %}<p class="empty">{{ t('no_plan_week') }}</p>{% else %}
 {% if shop.views | length > 1 %}
 <p class="views">{{ t('shopping_store') }}
   <a class="{{ 'on' if not store }}" href="/list?d={{ monday }}">★</a>
-  {% for sid, label in shop.views %}<a class="{{ 'on' if store == sid }}" href="/list?d={{ monday }}&store={{ sid }}">{{ label }}</a>{% endfor %}
+  {% for sid, label in shop.views %}<a class="{{ 'on' if store == sid }}" href="/list?d={{ monday }}&amp;store={{ sid | urlencode }}">{{ label }}</a>{% endfor %}
 </p>
 {% endif %}
 {% for sl in shop.stores %}
-<section class="shop">
+<section class="shop" data-store="{{ sl.id }}">
   <h2>{{ sl.name }}{% if sl.total %} <small>· {{ t('shopping_total', total=t.money(sl.total)) }}</small>{% endif %}</h2>
   {% for section, lines in sl.sections.items() %}
     <details class="fold" open data-fold="{{ monday }}/{{ sl.id }}/{{ section }}">
@@ -96,6 +96,7 @@ document.querySelectorAll('input[data-item]').forEach(function (b) {
   b.addEventListener('change', function () {
     place(b);
     var f = new FormData();
+    f.append('store', b.closest('[data-store]').dataset.store);
     f.append('week', '{{ monday }}'); f.append('item', b.dataset.item); f.append('on', b.checked ? '1' : '0');
     fetch('/list/tick', {method: 'POST', body: f}).then(function (r) { if (!r.ok) undo(b); })
       .catch(function () { undo(b); });

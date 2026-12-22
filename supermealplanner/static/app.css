@@ -37,7 +37,8 @@ table { width: 100%; border-collapse: collapse; }
 .containers td, .containers th { font-size: .85rem; border-bottom: 1px solid var(--line); padding: 4px; text-align:left; }
 .check { list-style: none; padding: 0; margin: 0; }
 .check li { padding: 6px 0; border-bottom: 1px solid var(--line); }
-.check .check-row { display: flex; gap: 8px; align-items: baseline; }
+.check .check-row { display: flex; gap: 8px; align-items: center; min-height: 44px; }
+.check input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--acc); flex-shrink: 0; }
 .check .check-row .name { flex: 1; }
 .check span.qty { color: var(--mut); text-align: right; white-space: nowrap; }
 .check input:checked + * , .check label:has(input:checked) { text-decoration: line-through; color: var(--mut); }
@@ -62,7 +63,7 @@ table { width: 100%; border-collapse: collapse; }
 .vote button { background: none; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 1rem; opacity: .55; cursor: pointer; }
 .vote button.on { opacity: 1; border-color: var(--acc); }
 form.have { display: inline; }
-form.have button { background: none; border: 0; color: var(--mut); font-size: .8rem; text-decoration: underline; cursor: pointer; padding: 0 4px; }
+form.have button { min-height: 44px; background: none; border: 0; color: var(--mut); font-size: .8rem; text-decoration: underline; cursor: pointer; padding: 0 4px; }
 details.steps summary { cursor: pointer; color: var(--acc); }
 ul.tasks { padding-left: 1.1em; }
 ul.tasks small { color: var(--mut); }

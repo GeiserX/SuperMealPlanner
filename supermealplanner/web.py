@@ -386,7 +386,11 @@ def create_app(root: str | Path | None = None) -> FastAPI:
 
     @app.post("/list/tick")
     def list_tick(
-        request: Request, week: str = Form(...), item: str = Form(...), on: str = Form("1")
+        request: Request,
+        week: str = Form(...),
+        item: str = Form(...),
+        on: str = Form("1"),
+        store: str | None = Form(None),
     ):
         """Tick or untick a line of a week's list: every phone sees the same ticks."""
         if not same_site(request):
@@ -397,7 +401,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             m = monday(dt.date.fromisoformat(week))
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
-        pantry.tick(state.data, state.db, m, item, on == "1", state.now())
+        pantry.tick(state.data, state.db, m, item, on == "1", state.now(), store=store)
         return JSONResponse({"ok": True})
 
     @app.post("/list/have")

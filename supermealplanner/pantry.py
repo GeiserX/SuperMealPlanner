@@ -334,7 +334,9 @@ def going_off(
     return [(lot, d) for (iid, d), lot in left.items() if lot.qty + EPS >= serving.get(iid, 0) / 2]
 
 
-def bought(data: Data, db: DB, monday: dt.date, iid: str, need=None) -> float | None:
+def bought(
+    data: Data, db: DB, monday: dt.date, iid: str, need=None, store: str | None = None
+) -> float | None:
     """What a tick on a week's list line brings in: the packs (or kilos) the store's catalogue
     sells for it, else the line's amount as the list rounds it. None when the week's list does not
     have that ingredient."""
@@ -346,14 +348,22 @@ def bought(data: Data, db: DB, monday: dt.date, iid: str, need=None) -> float | 
         return None
     ing = data.ingredients[iid]
     cats = catalogs(data)
-    p = pick(cats[ing.store], iid, need, ing.unit) if ing.store in cats else None
+    store = store or ing.store
+    p = pick(cats[store], iid, need, ing.unit) if store in cats else None
     if p is not None and p.product.pack.unit == ing.unit:
         return p.packs * 1000 if p.product.loose else p.packs * p.product.pack.qty
     return float(math.ceil(need)) if ing.unit == "ud" else float(math.ceil(need / 10) * 10)
 
 
 def tick(
-    data: Data, db: DB, monday: dt.date, iid: str, on: bool, at: dt.datetime | None = None
+    data: Data,
+    db: DB,
+    monday: dt.date,
+    iid: str,
+    on: bool,
+    at: dt.datetime | None = None,
+    *,
+    store: str | None = None,
 ) -> None:
     """A tick on a week's list, from the web page or a phone: the list keeps it, and the pantry
     gets what it bought. Unticking takes it out of the pantry again. A tick that changes nothing (a
@@ -371,7 +381,7 @@ def tick(
             need, later = purchase_window(data.ingredients[iid], missing, today)
             if later:
                 return
-        qty = bought(data, db, monday, iid, need)
+        qty = bought(data, db, monday, iid, need, store)
         if qty:
             db.add_lot(iid, qty, at, "tick", monday, append=bool(missing))
         db.tick(monday, iid, True, at)
