@@ -509,6 +509,8 @@ def test_sunday_purchase_for_next_week_survives_sundays_meals(kitchen, data_dir)
     first = state.db.lots()
     assert len(first) == 1
     assert "yogur" in tick(True)["ticked"] and state.db.lots() == first
+    held = {x.ingredient: x.qty for x in pantry.now(state.data, state.db, COOK)}
+    assert held["yogur"] == first[0]["qty"]  # the pantry keeps it for its week too
     for _ in range(2):
         assert "yogur" not in tick(False)["ticked"]
         assert not state.db.lots()
@@ -565,3 +567,19 @@ def test_correction_before_a_tick_without_a_lot_does_not_reopen_it(kitchen):
     pantry.correct(state.data, state.db, {"yogur": 0}, at)
     state.db.tick(COOK, "yogur", True, at + dt.timedelta(hours=1))
     assert not pantry.shortfalls(state.data, state.db, COOK, FIRST)
+
+
+def test_a_recipe_page_still_asks_to_soak_the_food_no_reminder_names(kitchen):
+    client, state, _ = kitchen
+    dish = state.data.recipes["ensalada-1"]
+    pulses = [i for i in ("garbanzo", "lenteja") if i in state.data.ingredients]
+    dish.ingredients = [dish.ingredients[0].model_copy(update={"id": i}) for i in pulses]
+    for i in pulses:
+        state.data.ingredients[i].soak = True
+    state.data.settings.bot.chat_id = 1
+    at = dt.datetime.combine(COOK, dt.time(15), dt.UTC).timestamp()
+    state.db.add_reminder(
+        1, None, at, "Soak the garbanzo", recipe=dish.id, date=str(FIRST), kind="soak"
+    )
+    page = client.get(f"/recipe/{dish.id}?d={FIRST}").text
+    assert "Soak Lenteja" in page and "Soak Garbanzo" not in page and "Soak the garbanzo" in page

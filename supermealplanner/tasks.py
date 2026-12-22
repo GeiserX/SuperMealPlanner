@@ -139,7 +139,8 @@ def dish_state(db: DB, sessions: list[str], recipe: str, eat: list[dt.date]) -> 
         and not says_not(r["text"])
     ]
     own = [dish_key(k, recipe) for k in sessions]
-    said, when = (f([*sessions, *own, *steps]) for f in (db.task_states, db.task_times))
+    rows = db.task_rows([*sessions, *own, *steps])
+    said, when = {r["key"]: r["state"] for r in rows}, {r["key"]: r["at"] for r in rows}
     found = [(when[k], said[k]) for k in (*sessions, *own) if k in said]
     cooked = together(said, steps)
     if cooked != UNKNOWN:
@@ -364,7 +365,7 @@ def says_not(text) -> bool:
     return bool(_NOT & set(opens))
 
 
-def _soaks_it(text, food: str, others: list[str]) -> bool:
+def soaks_it(text, food: str, others: list[str]) -> bool:
     """A chat reminder to soak for a dish has this food of it soaked: the dish's only one, or the
     one its text names by the first word none of the `others` has. In doubt it does not, and the
     app asks for the food itself: said twice is better than a pulse nobody left in water."""
@@ -423,7 +424,7 @@ def _soaked_for(db: DB, plans: Plans, x: Soaking, day: dt.date) -> dt.date | Non
 
 def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
     """What the sessions of `day` need soaked, less the foods the chat has a soak reminder for
-    (_soaks_it): one linked to the dish on a day that session cooks it for, at most SOAK_BEFORE_H
+    (soaks_it): one linked to the dish on a day that session cooks it for, at most SOAK_BEFORE_H
     before it, and not marked not done.
     A session done or called off needs nothing more: its amount is not added, and a food only
     such sessions cook is `over` (it stays in the list, for the pages and the checks; Telegram,
@@ -454,7 +455,7 @@ def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
             foods = soaks_in(data, [b])
             for x in foods:
                 others = [y.ingredient.name for y in foods if y is not x]
-                if any(_soaks_it(w, x.ingredient.name, others) for w in texts):
+                if any(soaks_it(w, x.ingredient.name, others) for w in texts):
                     continue
                 old = (past if over else live).setdefault(
                     (b.recipe.id, x.ingredient.id),

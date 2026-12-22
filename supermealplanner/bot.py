@@ -4508,12 +4508,13 @@ class Bot:
         undone = {r for r in touched if states[r] == tasklist.NOT_DONE or mine[r] & back}
         if undone and tasklist.state(db, x.key) == tasklist.DONE:
             own = db.task_states([tasklist.dish_key(x.key, rid) for rid in undone])
-            db.mark_task(x.key, tasklist.UNKNOWN, who)  # with the answers for its single dishes
-            for key, known in own.items():  # the answer just given stays
-                db.mark_task(key, known, who)
-            for rid, known in states.items():  # the others stay as they were
-                if known == tasklist.DONE and rid not in undone:
-                    db.mark_task(tasklist.dish_key(x.key, rid), known, who)
+            with db.whole():
+                db.mark_task(x.key, tasklist.UNKNOWN, who)  # with the answers for its single dishes
+                for key, known in own.items():  # the answer just given stays
+                    db.mark_task(key, known, who)
+                for rid, known in states.items():  # the others stay as they were
+                    if known == tasklist.DONE and rid not in undone:
+                        db.mark_task(tasklist.dish_key(x.key, rid), known, who)
         elif not undone and set(states.values()) == {tasklist.DONE}:
             db.mark_task(x.key, tasklist.DONE, who)
 
@@ -4948,7 +4949,7 @@ class Bot:
         sound, free = [], list(items)
         for rid in ids:
             old = self.state.db.reminder(rid)
-            new = next((r for r in free if old and self._again(old, r)), None)
+            new = next((r for r in free if old and self._again(old, r, True)), None)
             if new is not None:
                 free = [r for r in free if r is not new]
                 sound.append(rid)
@@ -5295,12 +5296,14 @@ class Bot:
         return words(a) == words(b)
 
     @staticmethod
-    def _again(old: dict, new: dict) -> bool:
+    def _again(old: dict, new: dict, cancelled: bool = False) -> bool:
         """Clearly one step listed again: the same words, whatever clock time they say (at the very
-        same minute, other amounts too: never another tray), and no other dish, day or kind. One
+        same minute, other amounts of a dish's food too: never another tray, and never another dose
+        of a medicine, which is of no dish, unless the answer cancelled the old one), and no other dish, day or kind. One
         dish has several steps of a kind (boil the potatoes, brown the top), so other words are
         another step."""
-        skip = _AMOUNT if abs(old["at"] - new["at"]) < 60 else _CLOCK
+        food = old.get("recipe") and new.get("recipe")
+        skip = _AMOUNT if (food or cancelled) and abs(old["at"] - new["at"]) < 60 else _CLOCK
         words = [_same_words(skip.sub(" ", str(r.get("text") or ""))) for r in (old, new)]
         return words[0] == words[1] and not _other_dish(old, new)
 

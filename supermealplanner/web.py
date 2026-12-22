@@ -732,10 +732,14 @@ def _ahead(state, recipe, day, batch):
         and job.day <= day
         and job.kind not in ("buy", "move")
     ]
-    scheduled_soak = any(job.kind in ("soak", "soak-fridge") for job in jobs)
+    asked = [job.text for job in jobs if job.kind in ("soak", "soak-fridge")]
+    soaking = {x.id: data.ingredients[x.id].name for x in recipe.ingredients}
+    soaking = {k: name for k, name in soaking.items() if data.ingredients[k].soak}
     for item in recipe.ingredients:
         ing = data.ingredients[item.id]
-        if ing.soak and (batch or not scheduled_soak):
+        others = [name for k, name in soaking.items() if k != ing.id]
+        said = any(tasklist.soaks_it(text, ing.name, others) for text in asked)
+        if ing.soak and (batch or not said):
             soak = batch.cook - dt.timedelta(days=1) if batch else None
             at = (times(data, "batch", soak) or [EVENING])[0] if soak else None
             rows.append((t("recipe_soak", name=ing.name), soak, at))

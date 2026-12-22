@@ -222,8 +222,11 @@ def reminders(raw) -> list[dict]:
             if kind in STEP_KINDS:
                 item["kind"] = kind
         same = ("when", "text", "person")  # the same words for two people are two reminders
-        if all(any(o.get(k) != item[k] for k in same) for o in out):
+        old = next((o for o in out if all(o.get(k) == item[k] for k in same)), None)
+        if old is None:
             out.append(item)
+        elif item.get("set"):  # listed twice, once as asked for: it was
+            old["set"] = True
     if refused:
         cancels = [{**c, "refused": True} for c in cancels]
     return out + cancels

@@ -485,13 +485,14 @@ class DB:
 
     def task_states(self, keys=None) -> dict[str, str]:
         """key -> done or not_done, for these keys (every answered task without them)."""
-        return {r["key"]: r["state"] for r in self._task_rows(keys)}
+        return {r["key"]: r["state"] for r in self.task_rows(keys)}
 
     def task_times(self, keys=None) -> dict[str, str]:
         """key -> when its answer was stored (ISO, UTC), for these keys."""
-        return {r["key"]: r["at"] for r in self._task_rows(keys)}
+        return {r["key"]: r["at"] for r in self.task_rows(keys)}
 
-    def _task_rows(self, keys=None) -> list:
+    def task_rows(self, keys=None) -> list:
+        """key, state and at of each answer, read at one time."""
         with self.conn() as c:
             if keys is None:
                 return c.execute("SELECT key, state, at FROM task_state").fetchall()
