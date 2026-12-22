@@ -252,3 +252,49 @@ def test_a_reminder_not_to_cook_marked_done_is_no_cooked_dish(data_dir, tmp_path
     rid = cook(db, day, "16:00", sheet[0], "Don't cook it today")
     db.mark_task(f"r:{rid}", tasks.DONE, "ana")
     assert seen(b, sheet[0])[0] == tasks.UNKNOWN
+
+
+def test_not_done_under_a_part_is_kept_when_it_reopens_the_session(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    early = f"r:{cook(db, day, '11:00', sheet[1])}"  # not the evening's: it hides nothing
+    db.mark_task(early, tasks.DONE, "ana")
+    own = f"r:{cook(db, day, '16:00', sheet[0])}"
+    part = tasks.dish_key(tasks.session_key(day, False), sheet[1].recipe.id)
+    for key, state in ((part, tasks.DONE), (own, tasks.DONE), (part, tasks.NOT_DONE)):
+        with db.conn() as c:  # the answers before were given earlier
+            c.execute("UPDATE task_state SET at = substr(at, 1, 11) || '00:00:00+00:00'")
+        db.mark_task(key, state, "ana")
+        b.close_sessions([key], "ana")
+    assert tasks.state(db, tasks.session_key(day, False)) == tasks.UNKNOWN
+    assert seen(b, sheet[1])[0] == tasks.NOT_DONE and seen(b, sheet[0]) == CONFIRMED
+    # and taken back, nothing of it is left
+    db.mark_task(part, tasks.UNKNOWN, "ana")
+    b.close_sessions([part], "ana")
+    assert tasks.state(db, part) == tasks.UNKNOWN
+
+
+def test_one_pot_for_two_days_is_cooked_for_both_or_for_none(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db, 1)
+    dish = next(x for x in sheet if len(x.containers) > 1)
+    plans, path = Plans(b.data), plans_dir(b.data) / "x.yaml"
+    first, second = (c.eat for c in dish.containers[:2])
+    db.set_kv(tasks.SINCE, (day - ONE).isoformat())
+    steps = [
+        db.add_reminder(-100, "ana", at(day, hm), text, 7, dish.recipe.id, str(eat), "cook")
+        for eat, hm, text in ((first, "16:00", "Prepare the tray"), (second, "18:00", "Bake it"))
+    ]
+
+    def known():
+        """What the menu says of both days, and the days of it a new draw keeps."""
+        kept = menu._cooked_lunches(
+            b.data, db, {path: plan_for(b.data, day)}, first, second + ONE, day
+        )
+        days = {x.date for _, ds in kept for x in ds if x.lunch == dish.recipe.id}
+        return [tasks.cook_state(db, plans, plans.day(e)) for e in (first, second)], days
+
+    db.mark_task(f"r:{steps[0]}", tasks.DONE, "ana")
+    assert known() == ([tasks.UNKNOWN] * 2, set())
+    db.mark_task(f"r:{steps[1]}", tasks.DONE, "ana")
+    assert known() == ([tasks.DONE] * 2, {first, second})

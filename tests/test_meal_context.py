@@ -153,13 +153,14 @@ def test_session_state_is_explicit_and_reversible(kitchen):
             assert label in client.get(f"{path}?d={COOK}").text
 
 
-def test_dish_answer_does_not_confirm_the_session(kitchen):
+def test_dish_answer_confirms_its_pot_for_every_day_and_not_the_session(kitchen):
     client, state, _ = kitchen
     state.data.settings.bot.chat_id = 1
     rid = add_job(state, "cook")
     state.db.mark_task(f"r:{rid}", "done", None)
     assert "Confirmed" in client.get(f"/?d={FIRST}").text
-    assert "Planned" in client.get(f"/?d={SECOND}").text
+    assert "Confirmed" in client.get(f"/?d={SECOND}").text  # one pot, two days
+    assert not [k for k in state.db.task_states() if k.startswith("cook:")]
 
 
 def test_container_storage_overrides_free_text(kitchen):

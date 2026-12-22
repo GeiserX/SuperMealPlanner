@@ -546,17 +546,22 @@ def _cooked_lunches(
         for date, (path, day) in _plan_days(plans, start, end).items()
         if (recipe := data.recipes.get(day.lunch)) is None or not recipe.has("out")
     }
+    pots: dict[tuple, set[dt.date]] = {}  # every day a pot feeds, also those not drawn again
+    for plan in plans.values():
+        for s in plan.sessions:
+            for x in s.dishes:
+                pots.setdefault((s.date, s.morning, x.recipe), set()).update(x.eat)
     cooked = []
     for session, days in _lunch_batches(plans, meals):
         if session.date > today:
             continue
         key, made = tasks.session_key(session.date, session.morning), set()
         for dish in session.dishes:
-            for eat in dish.eat:
-                answer = tasks.dish_state(db, [key], dish.recipe, [eat])
-                old = answer == tasks.UNKNOWN and tasks.untracked(db, session.date)
-                if answer == tasks.DONE or old:
-                    made.add(eat)
+            pot = pots[(session.date, session.morning, dish.recipe)]
+            answer = tasks.dish_state(db, [key], dish.recipe, [*pot])
+            old = answer == tasks.UNKNOWN and tasks.untracked(db, session.date)
+            if answer == tasks.DONE or old:
+                made |= set(dish.eat)
         dishes = [replace(x, eat=[e for e in x.eat if e in made]) for x in session.dishes]
         if made:
             dishes = [x for x in dishes if x.eat]

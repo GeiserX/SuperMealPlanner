@@ -157,8 +157,16 @@ def dish_states(db: DB, cook: Task) -> dict[str, str]:
 
 
 def cook_state(db: DB, plans: Plans, day) -> str:
-    """Whether the lunch of that day (a plan's Day) was cooked."""
-    return dish_state(db, session_keys(plans, day), day.lunch, [day.date])
+    """Whether the lunch of that day (a plan's Day) was cooked. One pot feeds every day its session
+    cooks it for, so the steps of all those days count."""
+    eat = {
+        e
+        for _, s in plans.sessions_on(day.lunch_cook)
+        for x in s.dishes
+        if x.recipe == day.lunch and day.date in x.eat
+        for e in x.eat
+    }
+    return dish_state(db, session_keys(plans, day), day.lunch, [*(eat | {day.date})])
 
 
 def session_path(day: dt.date, morning: bool) -> str:

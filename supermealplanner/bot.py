@@ -4507,7 +4507,10 @@ class Bot:
         back = set(keys) - set(db.task_states(keys))  # answers taken back
         undone = {r for r in touched if states[r] == tasklist.NOT_DONE or mine[r] & back}
         if undone and tasklist.state(db, x.key) == tasklist.DONE:
-            db.mark_task(x.key, tasklist.UNKNOWN, who)
+            own = db.task_states([tasklist.dish_key(x.key, rid) for rid in undone])
+            db.mark_task(x.key, tasklist.UNKNOWN, who)  # with the answers for its single dishes
+            for key, known in own.items():  # the answer just given stays
+                db.mark_task(key, known, who)
             for rid, known in states.items():  # the others stay as they were
                 if known == tasklist.DONE and rid not in undone:
                     db.mark_task(tasklist.dish_key(x.key, rid), known, who)
