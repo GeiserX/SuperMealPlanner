@@ -123,6 +123,13 @@ def test_nothing_is_soaked_for_a_session_called_off(data_dir, tmp_path):
     assert "🫘" in b.batch_message(day - ONE)
 
 
+def test_a_meal_eaten_out_is_not_soaked_for(data_dir, tmp_path):
+    b, _, day, x = eve_of(data_dir, tmp_path)
+    recipe = b.data.recipes[x.recipe]
+    recipe.tags = [*recipe.tags, "out"]
+    assert soaks(b, day - ONE) == []
+
+
 def test_the_app_and_the_page_do_not_ask_for_it_either(data_dir, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 

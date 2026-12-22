@@ -360,7 +360,7 @@ def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
         }
         for b in sheet:
             eat = [c.eat for c in b.containers]
-            if near & {(b.recipe.id, e.isoformat()) for e in eat}:
+            if b.recipe.has("out") or near & {(b.recipe.id, e.isoformat()) for e in eat}:
                 continue
             for x in soaks_in(data, [b]):
                 old = out.setdefault(
