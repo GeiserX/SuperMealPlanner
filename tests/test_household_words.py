@@ -63,7 +63,11 @@ def test_the_batch_and_soak_reminders_link_each_dishs_recipe(data_dir, tmp_path)
         for x in soak.dishes
         if any(i.id == "garbanzo" for i in data.recipes[x.recipe].ingredients)
     )
-    assert f"https://meals.example/recipe/{soaked.recipe}?d={soaked.eat[0]}" in eve
+    # the soak too: its recipe page is sized for one meal, the session cooks for all of them
+    assert (
+        f"https://meals.example/batch?d={soak.date}#{soaked.recipe}-{soak.date}-{soaked.eat[0]}"
+        in eve
+    )
 
 
 def test_the_morning_menu_says_what_a_dish_still_needs_bought_after_the_shop(data_dir, tmp_path):

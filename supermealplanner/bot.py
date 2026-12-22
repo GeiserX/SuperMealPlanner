@@ -83,6 +83,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -350,6 +351,7 @@ TASK_CHANGE_DAYS = 31  # how far back a change block may say a task was done (a 
 SPOKEN = "_spoken"
 SPOKEN_TTL = 3600
 SPOKEN_MAX = 2000  # the longest thing anyone says in one go, as characters
+SLOT_DISH = re.compile(r"([a-z0-9][a-z0-9-]*)\s+(\d{4}-\d{2}-\d{2})")  # a step's dish, its day
 SLOT_SYSTEM = """Reminders set in a household's chat at different times, by different answers, go
 out together as one message to the person who does them. They can repeat each other, contradict
 each other, or count on something that did not happen. Write them again as one consistent message
@@ -366,10 +368,13 @@ from the state below, as it is now:
   pantry says ran out, a thaw or a defrost of food the chat says nobody froze;
 - a step that counts on another (a soak, a thaw, a cooking session) nobody marked done is said
   with an if: "if you soaked the chickpeas last night, cook them; if not, ...";
+- a reminder that says several things becomes one step for each; every step names the dishes of
+  the menu it is about, and only those (the app links each to its recipe);
 - short and plain, written to the person who does it, in the household's language ({locale}); no
   greeting and no links (the app adds the recipe links).
 Answer with JSON only: {{"steps": [{{"text": "...", "ids": [the ids of the reminders this step
-says]}}], "dropped": [the ids of reminders none of whose step still holds]}}. One step per thing
+says], "dishes": ["<recipe id> <the date it is eaten, YYYY-MM-DD>", from the menu below; none when
+the step is about no dish of it (freezing or storing food on its own)]}}], "dropped": [the ids of reminders none of whose step still holds]}}. One step per thing
 to do, in the order they are done. Every id goes in a step or in dropped, never both."""
 
 # (chat id, list) pairs: each list collects what the bot says in that chat while a spoken turn
@@ -4170,10 +4175,10 @@ class Bot:
         said = []
         for x in jobs:
             if x.key == f"cook:{day.isoformat()}:pm":
-                url = self.link(t("link_sheet"), f"/batch?d={day.isoformat()}")
+                url = self.link(t("link_sheet"), tasklist.session_path(day, False))
                 said.append(t("reminder_batch", dishes=x.line, url=url))
             if x.key == f"cook:{tomorrow.isoformat()}:am":
-                url = self.link(t("link_sheet"), f"/batch?d={tomorrow.isoformat()}")
+                url = self.link(t("link_sheet"), tasklist.session_path(tomorrow, True))
                 key = "reminder_batch_morning" if x.at == MORNING else "reminder_batch_from"
                 said.append(t(key, time=x.at, dishes=x.line, url=url))
         tonight = [x for x in jobs if x.day == day and x.source == "auto"]
@@ -4272,6 +4277,10 @@ class Bot:
             keys = (together or {}).get(x.key) or []
             if keys:
                 kept[sid]["keys"] = keys
+            # a reminder said in several steps is done when each of them is
+            parts = {k: [s for s, ks in (together or {}).items() if k in ks] for k in keys}
+            if parts := {k: v for k, v in parts.items() if len(v) > 1}:
+                kept[sid]["parts"] = parts
             pre = f"{n}. " if many else ""
             lines.append(pre + what)
             rows.append(
@@ -4323,12 +4332,12 @@ class Bot:
             for b in sheet
         )
 
-    def sheet_url(self, b) -> str:
+    def sheet_url(self, b, label: str | None = None) -> str:
         """A session dish's place on the cooking sheet: the amounts for everything cooked that
         day with the steps under them. Its recipe page is sized for one meal, so from a session
         it showed other amounts than the sheet."""
         day = (b.cook or b.containers[0].eat).isoformat()
-        return self.link(self.t("link_recipe"), f"/batch?d={day}#{b.anchor}")
+        return self.link(label or self.t("link_recipe"), f"/batch?d={day}#{b.anchor}")
 
     def recipe_url(self, recipe: str, eaten, label: str | None = None) -> str:
         """The recipe's page for the day the dish is eaten, as words to tap (the dish's name, or
@@ -5214,6 +5223,8 @@ class Bot:
         if not kept:
             return self.once_tasks(rs), [self.once_line(r, now) for r in rs], {}, []
         byid, slot = {r["id"]: r for r in rs}, _slot_key(rs)
+        # a reminder said in several steps: its one dish may be any of theirs, so none takes it
+        times = Counter(i for step in kept["steps"] for i in set(step["ids"]))
         found, texts, together = [], [], {}
         for n, step in enumerate(kept["steps"]):
             mine = [byid[i] for i in step["ids"] if i in byid]
@@ -5229,16 +5240,14 @@ class Bot:
             first = min(r["at"] for r in mine)
             if now - first > LATE_S:
                 text += "\n" + self.t("reminder_late", when=self._when(first))
-            dishes = list(
-                dict.fromkeys(
-                    (r["recipe"], r["date"])
-                    for r in mine
-                    if r.get("recipe") in self.data.recipes and r.get("date")
-                )
-            )
+            tagged = [r for r in mine if r.get("recipe") and r.get("date")]
+            kinds = {(r["recipe"], r["date"]): r.get("kind") for r in tagged}
+            own = [(r["recipe"], r["date"]) for r in tagged if times[r["id"]] == 1]
+            dishes = [tuple(x) for x in step.get("dishes") or own]
+            dishes = [x for x in dict.fromkeys(dishes) if x[0] in self.data.recipes]
             for rid, day in dishes:  # by name when the step is about more than one
                 name = self.data.recipes[rid].name if len(dishes) > 1 else None
-                text += "\n" + self.recipe_url(rid, day, name)
+                text += "\n" + self.dish_url(rid, day, mine[0]["at"], kinds.get((rid, day)), name)
             texts.append(text)
         if not found:  # a rewrite that says nothing of them: as they were set
             return self.once_tasks(rs), [self.once_line(r, now) for r in rs], {}, []
@@ -5432,6 +5441,9 @@ class Bot:
         if made is None:
             log.warning("a slot's rewrite was not usable; it goes out as it was set")
         else:
+            for step in made["steps"]:  # only dishes the menu has on that day
+                if "dishes" in step:
+                    step["dishes"] = [x for x in step["dishes"] if self._links(*x)]
             log.info("a slot of %d reminders rewritten as %d steps", len(rs), len(made["steps"]))
         return made
 
@@ -5523,8 +5535,40 @@ class Bot:
         if now - r["at"] > LATE_S:
             text += "\n" + self.t("reminder_late", when=self._when(r["at"]))
         if r.get("recipe") in self.data.recipes and r.get("date"):
-            text += "\n" + self.recipe_url(r["recipe"], r["date"])
+            text += "\n" + self.dish_url(
+                r["recipe"], r["date"], r["at"], r.get("kind"), said=r["text"]
+            )
         return text
+
+    def dish_url(
+        self, recipe: str, eaten: str, at: float, kind=None, label=None, said: str = ""
+    ) -> str:
+        """Where a chat reminder's dish opens: a soak or a cook of a dish a session cooks, on that
+        session's sheet, which has the amounts for all of it (sheet_url); anything else, a thaw or
+        the meal itself, on its recipe page, sized for that meal. said: the text of a reminder that
+        may tell of the whole session: naming two of its dishes, it opens the session."""
+        page = self.recipe_url(recipe, eaten, label)
+        if kind not in (None, "note", "cook", *doctor.SOAKS):
+            return page
+        try:
+            plans, eat = Plans(self.data), dt.date.fromisoformat(eaten)
+            on, db = dt.datetime.fromtimestamp(at, self._zone()).date(), self.state.db
+            for s, sheet in session_sheets(self.data, db, plans, on) if said else []:
+                if len(tasklist.named(self.data, said, [b.recipe.id for b in sheet])) > 1:
+                    path = tasklist.session_path(s.date, s.morning)
+                    return self.link(self.t("link_sheet"), path)
+            day = plans.day(eat)
+            if day is None or day.lunch != recipe:
+                return page
+            if kind not in doctor.SOAKS and on >= eat and on != day.lunch_cook:
+                return page
+            for _, sheet in session_sheets(self.data, db, plans, day.lunch_cook):
+                for b in sheet:
+                    if b.recipe.id == recipe and eat in [c.eat for c in b.containers]:
+                        return self.sheet_url(b, label)
+        except Exception as e:  # noqa: BLE001  a broken plan must not hold a reminder back
+            log.warning("could not find a reminder's dish on the sheet: %s", safe(e))
+        return page
 
     def near_reminder(self, chat_id: int, at: float, text: str) -> tuple[str, str] | None:
         """What a reminder about to be set at `at` meets: ("same", HH:MM) when the chat already
@@ -5870,8 +5914,18 @@ class Bot:
             await self.toast(client, query, t("task_not_yours"))
             return
         state = tasklist.DONE if choice == "y" else tasklist.NOT_DONE
-        marks = [db.mark_task(k, state, who) for k in keys]  # every reminder the step says
-        before = marks[0]
+        parts = item.get("parts") or {}
+        before = db.mark_task(item["key"], state, who) if parts else None
+        for n, k in enumerate(keys):  # every reminder the step says
+            whole = state
+            if k in parts:  # said in other steps too: what they come to together
+                said = db.task_states(parts[k])
+                whole = tasklist.together(said, parts[k])
+                if whole == tasklist.UNKNOWN and before != tasklist.NOT_DONE:
+                    continue  # nothing to take back
+            old = db.mark_task(k, whole, who)
+            if not parts and n == 0:
+                before = old
         label = t("task_marked_done" if state == tasklist.DONE else "task_marked_not_done")
         await self.toast(client, query, label)
         rows = []
@@ -6055,7 +6109,11 @@ def _slot_answer(raw: str, ids: set[int]) -> dict | None:
         mine = _slot_ids(x.get("ids"), ids)
         if not mine:
             return None
-        steps.append({"text": str(x["text"]).strip(), "ids": mine})
+        step = {"text": str(x["text"]).strip(), "ids": mine}
+        named = x.get("dishes") if isinstance(x.get("dishes"), list) else []
+        if dishes := [m.groups() for d in named if (m := SLOT_DISH.fullmatch(str(d).strip()))]:
+            step["dishes"] = [list(d) for d in dishes]
+        steps.append(step)
         said |= set(mine)
     dropped = _slot_ids(got.get("dropped"), ids)
     if dropped is None:
@@ -6065,11 +6123,7 @@ def _slot_answer(raw: str, ids: set[int]) -> dict | None:
     return {"steps": steps, "dropped": dropped}
 
 
-def _same_words(text: str) -> str:
-    """A reminder's words without case, accents, punctuation or spacing, to tell a repeat."""
-    plain = unicodedata.normalize("NFKD", str(text or "").casefold())
-    plain = "".join(c for c in plain if not unicodedata.combining(c))
-    return " ".join(re.sub(r"[^\w]+", " ", plain).split())
+_same_words = tasklist.plain  # a reminder's words, to tell a repeat
 
 
 def _asks(line: str) -> bool:

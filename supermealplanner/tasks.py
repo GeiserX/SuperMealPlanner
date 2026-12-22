@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from zoneinfo import ZoneInfo
 
@@ -80,8 +82,48 @@ def state(db: DB, key: str) -> str:
     return db.task_states([key]).get(key, UNKNOWN)
 
 
+def together(said: dict[str, str], keys: list[str]) -> str:
+    """What the answers to a step's parts come to: not done when one was not, done when all were,
+    else unknown."""
+    states = {said.get(k, UNKNOWN) for k in keys}
+    if NOT_DONE in states:
+        return NOT_DONE
+    return DONE if states == {DONE} else UNKNOWN
+
+
 def session_key(day: dt.date, morning: bool) -> str:
     return f"cook:{day.isoformat()}:{'am' if morning else 'pm'}"
+
+
+def session_path(day: dt.date, morning: bool) -> str:
+    """That session's place on the cooking sheet's page."""
+    return f"/batch?d={day.isoformat()}#{session_key(day, morning)}"
+
+
+def named(data: Data, text: str, recipes: list[str]) -> list[str]:
+    """The dishes among `recipes` (a session's) that `text` names: by the first word of a dish's
+    name no other dish of them has ("lasagne", never "chicken" with two chicken dishes). A dish it
+    says in other words is not found, so what is not found is never taken as said."""
+    said = set(plain(text).split())
+    words = {
+        rid: [w for w in plain(data.recipes[rid].name).split() if len(w) >= 4]
+        for rid in dict.fromkeys(recipes)
+        if rid in data.recipes
+    }
+    out = []
+    for rid, mine in words.items():
+        rest = {w for other, ws in words.items() if other != rid for w in ws}
+        first = next((w for w in mine if w not in rest), None)
+        if first in said:
+            out.append(rid)
+    return out
+
+
+def plain(text: str) -> str:
+    """Words without case, accents, punctuation or spacing, to compare two texts."""
+    flat = unicodedata.normalize("NFKD", str(text or "").casefold())
+    flat = "".join(c for c in flat if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^\w]+", " ", flat).split())
 
 
 def since(db: DB) -> dt.date | None:
@@ -198,7 +240,7 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
                 "task_cook",
                 when=when,
                 dishes=", ".join(b.recipe.name for b in sheet),
-                url=bot.link(t("link_sheet"), f"/batch?d={day.isoformat()}"),
+                url=bot.link(t("link_sheet"), session_path(day, s.morning)),
             )
             line = bot.sheet_text(sheet)
         out.append(
@@ -220,8 +262,9 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
             dates = eaten[x.recipe.id]
             first = min(dates, default=None)
             text = line = ""
-            if bot:
-                dish = bot.recipe_url(x.recipe.id, first, x.recipe.name) if first else x.recipe.name
+            if bot:  # the dish on the sheet: its recipe page is sized for one meal
+                cooked = next(b for b in sheet if b.recipe.id == x.recipe.id)
+                dish = bot.sheet_url(cooked, x.recipe.name) if first else x.recipe.name
                 words = {"name": x.ingredient.name, "amount": x.amount, "dish": dish}
                 text, line = t("task_soak", **words), t("reminder_soak_item", **words)
             out.append(
