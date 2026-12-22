@@ -198,6 +198,9 @@ class Walk:
                 for iid, q in self.uses(d).items():
                     # what goes off first is cooked first; the freezer waits
                     for lot in sorted(stock.get(iid, []), key=_first):
+                        # An early shop covers its own list, even if this week uses the same food.
+                        if shortages is not None and d < monday and lot.week == monday:
+                            continue
                         take = min(lot.qty, q)
                         lot.qty -= take
                         q -= take
@@ -275,22 +278,27 @@ def covered(
 
 
 def shortfalls(data, db, monday, today, walk=None) -> dict[str, float]:
-    """Reopen only the unmet balance of recorded purchases. Old ticks with no lot
-    have no known quantity. Other weeks' stock and chat corrections still expire."""
+    """Reopen only the unmet balance of a purchase or a newer stock correction.
+    A tick alone, without a quantity or a later count, stays checked."""
     start, end = max(monday, today), monday + dt.timedelta(days=7)
     ticked = db.ticked(monday)
     if start >= end or not ticked:
         return {}
-    bought = {
-        x["ingredient"]
-        for x in db.lots()
-        if x["week"] == str(monday) and x["source"] in ("tick", "purchase")
-    }
-    if not bought:
+    # A later stock count replaces the purchase lot in the database. It is
+    # still a known quantity, even when the household said nothing was left.
+    times = db.tick_times(monday)
+    known = set()
+    for lot in db.lots():
+        iid = lot["ingredient"]
+        if (lot["week"] == str(monday) and lot["source"] in ("tick", "purchase")) or (
+            lot["source"] == "set" and iid in times and lot["at"] > times[iid]
+        ):
+            known.add(iid)
+    if not known:
         return {}
     missing = {}
     (walk or Walk(data, db)).run(end, skip_from=end, shortages=missing, start=start)
-    return {i: missing[i] for i in ticked & bought & missing.keys()}
+    return {i: missing[i] for i in ticked & known & missing.keys()}
 
 
 def unbought(data: Data, db: DB, plan, day: dt.date) -> list[tuple[Ingredient, Recipe]]:

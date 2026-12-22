@@ -474,3 +474,93 @@ def test_concurrent_topup_buys_once(kitchen):
             f.result()
     assert len(state.db.lots()) == 2
     assert not pantry.shortfalls(state.data, state.db, COOK, FIRST)
+
+
+def test_sunday_purchase_for_next_week_survives_sundays_meals(kitchen, data_dir):
+    from supermealplanner import pantry
+    from supermealplanner.portions import needs
+
+    from .test_app_api import auth, pair
+
+    client, state, plan = kitchen
+    sunday = COOK - dt.timedelta(days=1)
+    previous = Plan(
+        COOK - dt.timedelta(days=7),
+        1,
+        2,
+        [Day(sunday, "desayuno-a", RID, sunday, "ensalada-1", "merienda-a")],
+        [],
+    )
+    previous.save(plans_dir(state.data) / "previous.yaml")
+    plan.days.insert(0, Day(COOK, "desayuno-a", "", COOK, "", ""))
+    plan.save(plans_dir(state.data) / "example.yaml")
+    state.now = lambda: dt.datetime.combine(sunday, dt.time(10), dt.UTC)
+    assert pantry.Walk(state.data, state.db).uses(sunday)["yogur"] > 0
+    h = auth(pair(client, data_dir)["token"])
+    args = {"ingredient": "yogur", "d": str(COOK)}
+    checked = 'data-item="yogur" checked'
+
+    def tick(on):
+        return client.post("/api/v1/list/tick", headers=h, json={**args, "on": on}).json()
+
+    assert "yogur" in tick(True)["ticked"]
+    assert checked in client.get(f"/list?d={COOK}").text
+    first = state.db.lots()
+    assert len(first) == 1
+    assert "yogur" in tick(True)["ticked"] and state.db.lots() == first
+    for _ in range(2):
+        assert "yogur" not in tick(False)["ticked"]
+        assert not state.db.lots()
+
+    # Sunday still uses ordinary stock, so it cannot cover extra guests next week.
+    pantry.correct(state.data, state.db, {"yogur": 100}, state.now() - dt.timedelta(hours=1))
+    tick(True)
+    state.data.household.guests[f"{SECOND}_breakfast"] = 2
+    assert checked not in client.get(f"/list?d={COOK}").text
+    balance = needs(state.data, state.db, plan, COOK)["yogur"] - first[0]["qty"]
+    assert "yogur" in tick(True)["ticked"]
+    assert balance <= state.db.lots()[-1]["qty"] < balance + 10
+    assert "yogur" not in tick(False)["ticked"]
+    assert [x["source"] for x in state.db.lots()] == ["set", "tick"]
+
+
+def test_none_left_reopens_the_remaining_meals_and_allows_repurchase(kitchen, data_dir):
+    from supermealplanner import context, pantry
+
+    from .test_app_api import auth, pair
+
+    client, state, _ = kitchen
+    headers = auth(pair(client, data_dir)["token"])
+    args = {"item": "yogur", "week": str(COOK)}
+    checked = 'data-item="yogur" checked'
+    client.post("/list/tick", data=args)
+    assert checked in client.get(f"/list?d={COOK}").text
+    at = dt.datetime.combine(SECOND, dt.time(9), dt.UTC)
+    pantry.correct(state.data, state.db, {"yogur": 0}, at)
+    assert [x["source"] for x in state.db.lots()] == ["set"]
+    state.now = lambda: at + dt.timedelta(hours=1)
+    assert checked not in client.get(f"/list?d={COOK}").text
+    assert "to buy" in next(
+        s for s in context.list_now(state.data, state.db, SECOND) if "[yogur]" in s
+    )
+    poll = client.get(f"/api/v1/list/ticks?d={COOK}", headers=headers).json()
+    remaining = pantry.Walk(state.data, state.db).uses(SECOND)["yogur"]
+    assert poll["reopened"]["yogur"]["qty"] == round(remaining, 2)
+    for _ in range(2):
+        client.post("/list/tick", data=args)
+    assert checked in client.get(f"/list?d={COOK}").text
+    assert [x["source"] for x in state.db.lots()] == ["set", "tick"]
+    assert remaining <= state.db.lots()[-1]["qty"] < remaining + 10
+    client.post("/list/tick", data={**args, "on": "0"})
+    assert checked not in client.get(f"/list?d={COOK}").text
+    assert [x["source"] for x in state.db.lots()] == ["set"]
+
+
+def test_correction_before_a_tick_without_a_lot_does_not_reopen_it(kitchen):
+    from supermealplanner import pantry
+
+    _, state, _ = kitchen
+    at = dt.datetime.combine(FIRST, dt.time(9), dt.UTC)
+    pantry.correct(state.data, state.db, {"yogur": 0}, at)
+    state.db.tick(COOK, "yogur", True, at + dt.timedelta(hours=1))
+    assert not pantry.shortfalls(state.data, state.db, COOK, FIRST)
