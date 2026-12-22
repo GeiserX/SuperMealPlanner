@@ -352,6 +352,10 @@ TASK_CHANGE_DAYS = 31  # how far back a change block may say a task was done (a 
 SPOKEN = "_spoken"
 SPOKEN_TTL = 3600
 SPOKEN_MAX = 2000  # the longest thing anyone says in one go, as characters
+# an id of several words, as the AI writes one in a text: «salmon-bake», «(salmon-bake)»
+_RECIPE_ID = re.compile(
+    r"(?P<open>\s*[(\[]`?)?(?<![\w/#-])(?P<id>[a-z0-9]+(?:-[a-z0-9]+)+)(?![\w-])(?P<close>`?[)\]])?"
+)
 SLOT_DISH = re.compile(r"([a-z0-9][a-z0-9-]*)\s+(\d{4}-\d{2}-\d{2})")  # a step's dish, its day
 SLOT_SYSTEM = """Reminders set in a household's chat at different times, by different answers, go
 out together as one message to the person who does them. They can repeat each other, contradict
@@ -4130,8 +4134,10 @@ class Bot:
             if not rid or rid not in data.recipes:
                 return None
             rec = data.recipes[rid]
-            where = ""
+            where, cook = "", ""
             if r.meal == "lunch":
+                cook = tasklist.unconfirmed_cook(db, Plans(data), d)
+            if r.meal == "lunch" and cook != tasklist.NOT_DONE and not rec.has("out"):
                 gap = (day - d.lunch_cook).days
                 where = (
                     t("lunch_fresh")
@@ -4147,8 +4153,9 @@ class Bot:
                 dish=self.recipe_url(rid, day, rec.name),
                 where=where,
             )
-            if r.meal == "lunch" and tasklist.unconfirmed_cook(db, Plans(data), d):
-                text += "\n" + t("reminder_if_cooked", date=t.date(d.lunch_cook))
+            text = text.rstrip()  # no word of where it comes from: a dinner, a lunch not cooked
+            if cook:
+                text += "\n" + tasklist.cook_note(t, cook, d.lunch_cook)
             return text + (f"\n▶ {rec.video}" if rec.video else "")
         if r.kind == "pills_lunch":
             todo = []
@@ -4232,7 +4239,8 @@ class Bot:
             return cook
         for s, sheet in session_sheets(self.data, self.state.db, Plans(self.data), cook.day):
             if tasklist.session_key(s.date, s.morning) == cook.key:
-                left = [b for b in sheet if b.recipe.id not in told]
+                cooks = {rid for rid, _ in cook.dishes} - set(told)
+                left = [b for b in sheet if b.recipe.id in cooks]
                 return tasklist.cook_task(self.data, s, left, self) if left else None
         return cook
 
@@ -4377,6 +4385,7 @@ class Bot:
     def sheet_text(self, sheet) -> str:
         """A batch sheet's dishes for the chat, one block each, with each recipe's page."""
         names = {p.id: p.name for p in self.data.household.people}
+        names["guests"] = self.t("guests_name")
         return "\n\n".join(
             batch_dish_text(self.t, b, names) + "\n" + self.sheet_url(b)
             if b.containers
@@ -4410,7 +4419,7 @@ class Bot:
                 picks.append(rec.name)
                 continue
             line = f"{ICONS[meal]} {t('meal_' + meal)}: {rec.name}"
-            if meal == "lunch":
+            if meal == "lunch" and not rec.has("out"):
                 gap = (day - d.lunch_cook).days
                 where = (
                     t("lunch_fresh")
@@ -4420,9 +4429,11 @@ class Bot:
                         date=t.date(d.lunch_cook),
                     )
                 )
-                line += f" · {where.lower()}"
-                if tasklist.unconfirmed_cook(self.state.db, Plans(data), d):
-                    line += "\n" + t("reminder_if_cooked", date=t.date(d.lunch_cook))
+                cook = tasklist.unconfirmed_cook(self.state.db, Plans(data), d)
+                if cook != tasklist.NOT_DONE:  # it is not in the fridge when nobody cooked it
+                    line += f" · {where.lower()}"
+                if cook:
+                    line += "\n" + tasklist.cook_note(t, cook, d.lunch_cook)
             lines.append(line)
         if picks:
             lines.append(f"{ICONS['nibble']} {t('nibble_title')}: {', '.join(picks)}")
@@ -4484,7 +4495,12 @@ class Bot:
             once = await self.live_once(client, once)
             # the morning's day message asks about what nobody marked in the last days
             fresh = self.unanswered(day) if any(r.kind == "day" for r in rs) else []
-            ask = [x for x in fresh if x.key not in {y.key for y in own}]
+            # each says its day: its words are of then («Tonight, leave to soak»)
+            ask = [
+                replace(x, text=self.t("task_ask_day", date=self.t.date(x.day), what=x.text))
+                for x in fresh
+                if x.key not in {y.key for y in own}
+            ]
             steps, texts, together, dropped = self.once_steps(once, now.timestamp())
             lines, rows = self.task_buttons(own + steps + ask, together)
             if own and len(lines) > 1:
@@ -4639,7 +4655,8 @@ class Bot:
                 )
                 continue
             person = self._remind_for(r.get("person"), who)
-            item = {"at": at.timestamp(), "text": r["text"], "person": person, "done": None}
+            text = self._plain_ids(r["text"])
+            item = {"at": at.timestamp(), "text": text, "person": person, "done": None}
             if not self._person(r.get("person")):
                 item["default"] = True
             if r.get("set"):
@@ -4650,6 +4667,18 @@ class Bot:
                     item["kind"] = r["kind"]
             out.append(item)
         return out
+
+    def _plain_ids(self, text: str) -> str:
+        """A reminder's words without the recipe ids the AI copied from its data: the household
+        reads the dish's name. One in brackets goes, the words before it say the dish."""
+
+        def name(m: re.Match) -> str:
+            rec = self.data.recipes.get(m["id"])
+            if rec is None:
+                return m[0]
+            return "" if m["open"] and m["close"] else m[0].replace(m["id"], rec.name)
+
+        return _RECIPE_ID.sub(name, text).strip() or text
 
     def _sound_cancels(self, listed: list[dict], items: list[dict]) -> list[int]:
         """The ids of the reminders an answer cancels that may go. When one of its new reminders
@@ -5693,8 +5722,11 @@ class Bot:
         has one that says the same to the same person within MERGE_S, ("join", HH:MM) when it goes out with another
         (one of the chat's, or the app's own message of that time), None when alone."""
         zone, key = self._zone(), _same_words(text)
-        near = [r for r in self.state.db.reminders(chat_id) if abs(r["at"] - at) <= MERGE_S]
-        for r in near:
+        db = self.state.db
+        near = [r for r in db.reminders(chat_id) if abs(r["at"] - at) <= MERGE_S]
+        # one that went out early, with another, is said already though its time is to come
+        early = [r for r in db.reminders(chat_id, "sent") if r["at"] > time.time()]
+        for r in [*near, *(r for r in early if abs(r["at"] - at) <= MERGE_S)]:
             if _same_words(r["text"]) == key and person in (None, self._remind_for(r["person"])):
                 return "same", f"{dt.datetime.fromtimestamp(r['at'], zone):%H:%M}"
         if near:

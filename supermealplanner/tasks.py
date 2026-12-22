@@ -152,7 +152,10 @@ def untracked(db: DB, day: dt.date) -> bool:
 
 
 def session_keys(plans: Plans, day) -> list[str]:
-    """The task keys of the sessions on a lunch's cook date that cook it for that day."""
+    """The task keys of the sessions on a lunch's cook date that cook it for that day: none for a
+    lunch eaten out or brought by guests, which nobody cooks."""
+    if _out(plans.data, day.lunch):
+        return []
     return [
         session_key(s.date, s.morning)
         for _, s in plans.sessions_on(day.lunch_cook)
@@ -160,15 +163,33 @@ def session_keys(plans: Plans, day) -> list[str]:
     ]
 
 
-def unconfirmed_cook(db: DB, plans: Plans, day) -> bool:
-    """A lunch cooked in a session before its day (a plan's Day) when nobody said that session
-    was done: what is said of its container says "if", and its message carries the session's
-    buttons, so the warning can be cleared where it is read."""
-    if day is None or not day.lunch or day.lunch_cook >= day.date:
-        return False
+def _out(data: Data, recipe: str | None) -> bool:
+    """A meal eaten out or brought by guests (tag `out`): nothing to cook, soak or take out."""
+    return (r := data.recipes.get(recipe or "")) is not None and r.has("out")
+
+
+def unconfirmed_cook(db: DB, plans: Plans, day) -> str:
+    """What is known of the session that cooks a lunch before its day (a plan's Day), when it is
+    not that it was done: unknown (nobody said) or not_done; "" when there is nothing to say (it
+    was done, or a chat reminder to cook that lunch was). What is said of its container says so
+    (cook_note), and its message carries the session's buttons, so the warning can be cleared
+    where it is read."""
+    if day is None or not day.lunch or day.lunch_cook >= day.date or _out(plans.data, day.lunch):
+        return ""
     if untracked(db, day.lunch_cook):
-        return False
-    return DONE not in db.task_states(session_keys(plans, day)).values()
+        return ""
+    dish = (day.lunch, day.date.isoformat(), "cook")
+    cooks = [r for r in db.reminders(state="sent") if (r["recipe"], r["date"], r["kind"]) == dish]
+    if DONE in db.task_states([f"r:{r['id']}" for r in cooks]).values():
+        return ""
+    said = db.task_states(session_keys(plans, day)).values()
+    return "" if DONE in said else NOT_DONE if NOT_DONE in said else UNKNOWN
+
+
+def cook_note(t, state: str, date: dt.date) -> str:
+    """The warning of a lunch whose session was not done, or nobody said (unconfirmed_cook)."""
+    key = "reminder_not_cooked" if state == NOT_DONE else "reminder_if_cooked"
+    return t(key, date=t.date(date))
 
 
 def tasks_for(
@@ -360,7 +381,8 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
     evening = (times(data, "batch", day) or [EVENING])[0]
     out = []
     for s, sheet in session_sheets(data, db, plans, day):
-        if not sheet:  # every dish deleted: nothing to cook yet
+        sheet = [b for b in sheet if not b.recipe.has("out")]
+        if not sheet:  # every dish deleted, or eaten out: nothing to cook
             continue
         out.append(cook_task(data, s, sheet, bot))
     for x in soaks_before(data, db, plans, day):  # soaked the evening before its session
@@ -425,10 +447,12 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
             )
     nxt = later.day(tomorrow) if later else None
     r = data.recipes.get(nxt.lunch) if nxt else None
-    if r and (nxt.date - nxt.lunch_cook).days > r.fridge_days:  # a lunch from the freezer
+    if (
+        r and not r.has("out") and (nxt.date - nxt.lunch_cook).days > r.fridge_days
+    ):  # a lunch from the freezer
         text = t("reminder_defrost", dish=bot.recipe_url(r.id, tomorrow, r.name)) if bot else ""
-        if bot and unconfirmed_cook(db, plans, nxt):  # nobody said it was cooked
-            text += "\n" + t("reminder_if_cooked", date=t.date(nxt.lunch_cook))
+        if bot and (cook := unconfirmed_cook(db, plans, nxt)):  # not done, or nobody said
+            text += "\n" + cook_note(t, cook, nxt.lunch_cook)
         out.append(
             Task(
                 key=f"defrost:{tomorrow.isoformat()}:{r.id}",
@@ -504,9 +528,11 @@ def tasks_now(
             "`marked` (or after `when`, for unknown), that says otherwise (it was cooked after "
             "all, some of it is left) replaces the older state, and so does it over a review "
             "that only read the state. When someone says in words whether it was done, record it "
-            "with `tasks` and its key."
+            "with `tasks` and its key. sent: this reminder went out already, maybe before its "
+            "`when`, with another: never set it again."
         ),
     ]
+    sent = {r["id"] for r in db.reminders(state="sent")}
     open_since = []  # when each task not done or unanswered was marked or due
     for x in found:
         row = {
@@ -535,6 +561,8 @@ def tasks_now(
         if x.source == "chat":
             row["reminder"] = x.reminder
             row["text"] = x.text.removeprefix("⏰ ")
+            if x.reminder in sent:
+                row["sent"] = True
         out.append("- " + json.dumps(row, ensure_ascii=False))
     return out + said_since(data, db, min(open_since)) if said and open_since else out
 

@@ -309,6 +309,8 @@ def _lunches(
         if day is None or day.lunch not in data.recipes:
             continue
         r, cook = data.recipes[day.lunch], day.lunch_cook
+        if r.has("out"):  # eaten out or brought by guests: nobody cooks it
+            continue
         nxt = plans.day(d + dt.timedelta(days=1)) if d + dt.timedelta(days=1) in dates else None
         if nxt and nxt.lunch == day.lunch and nxt.lunch_cook != cook:
             one = [

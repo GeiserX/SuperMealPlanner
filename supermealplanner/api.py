@@ -421,7 +421,7 @@ def router(state) -> APIRouter:
         # every plan's sessions that day (one may come before its own plan starts)
         sessions = session_sheets(state.data, state.db, Plans(state.data), date)
         sheet = [b for _, dishes in sessions for b in dishes]
-        names = {p.id: p.name for p in state.data.household.people}
+        names = {p.id: p.name for p in state.data.household.people} | {"guests": t("guests_name")}
         total = session_minutes(sheet)
         return {
             "day": date.isoformat(),
