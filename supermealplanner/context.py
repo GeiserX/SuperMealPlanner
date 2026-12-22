@@ -888,8 +888,8 @@ def limits() -> list[str]:
             f"settings.llm.instructions at most {INSTRUCTIONS_MAX} characters"
         ),
         (
-            f"  - reminders block: at most {REMINDERS_MAX} per answer, {REMINDER_CHARS} characters "
-            "each"
+            f"  - reminders block: keep to {REMINDERS_MAX} per answer, {REMINDER_CHARS} characters "
+            "each; a longer text, or one more step someone has to do, is still set whole"
         ),
     ]
 

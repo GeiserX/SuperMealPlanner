@@ -376,7 +376,7 @@ class DB:
                     chat,
                     person,
                     at,
-                    text[:500],
+                    text,
                     by,
                     dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
                     recipe if recipe and date else None,
@@ -424,12 +424,12 @@ class DB:
                 cur = c.execute(
                     "UPDATE reminder SET text=?, recipe=?, date=?, kind=? "
                     "WHERE id=? AND state='pending'",
-                    (new["text"][:500], new["recipe"], new.get("date"), new.get("kind"), rid),
+                    (new["text"], new["recipe"], new.get("date"), new.get("kind"), rid),
                 )
             else:
                 cur = c.execute(
                     "UPDATE reminder SET text=? WHERE id=? AND state='pending'",
-                    (new["text"][:500], rid),
+                    (new["text"], rid),
                 )
             return cur.rowcount == 1
 
@@ -439,7 +439,7 @@ class DB:
         with self.conn() as c:
             cur = c.execute(
                 "UPDATE reminder SET at=?, person=?, text=? WHERE id=? AND state='pending'",
-                (new["at"], new.get("person"), new["text"][:500], rid),
+                (new["at"], new.get("person"), new["text"], rid),
             )
             return cur.rowcount == 1
 

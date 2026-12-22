@@ -2059,13 +2059,15 @@ class Bot:
             # copy first, and a change that would leave the week worse is not made (pre_check)
             held = await self.pre_check(chat_id, change, offering)
             if held:
-                # only the menu waits: the pantry still goes, and so do the cancels of stale
-                # reminders; the new reminders may be written for the menu that is not made, so
+                # only the menu waits: the pantry still goes, and so do the cancels of an answer
+                # with no new reminder; the new reminders may be written for the menu that is not made, so
                 # the follow-up is told to list again the ones still needed. The answer's own
                 # words tell of the change as made: the held line says it instead
                 change = {k: v for k, v in change.items() if k not in ("plan", "asked")}
                 change = {**change, "asked": True} if change else None
-                listed, offering = [r for r in listed if "cancel" in r], []
+                # a cancel may be the old half of a new one that is not set: it waits with it
+                lost = {"refused": True} if offering else {}
+                listed, offering = [{**r, **lost} for r in listed if "cancel" in r], []
                 text = ""
                 # never told: the AI hears it, and a quiet fix tries again, told what held this
                 # one, until one goes through or FIX_TRIES are held in a row
@@ -2094,7 +2096,8 @@ class Bot:
         if listed:
             if not made or (change is not None and not now):
                 if change is not None and not now:
-                    cancels = [r["cancel"] for r in listed if "cancel" in r]
+                    items = self._offered(offering, covered[-1].who)
+                    cancels = self._sound_cancels(listed, items)
                 listed = [r for r in listed if "cancel" not in r]
             items = await self.settle_reminders(
                 client,
@@ -2368,7 +2371,8 @@ class Bot:
         said = (
             "Your last menu change was NOT made: checked on a copy before making it, it adds these "
             "problems to the week. Make a change that fixes what you wanted without them. The new "
-            "reminders of that answer were not set either: list again the ones still needed."
+            "reminders of that answer were not set either: list again the ones still needed. A "
+            "reminder it cancelled beside a new one is still set: cancel it again if it is wrong."
         )
         return [said, *problems]
 
@@ -4565,8 +4569,12 @@ class Bot:
             try:
                 at = dt.datetime.strptime(r["when"], "%Y-%m-%d %H:%M").replace(tzinfo=zone)
             except (KeyError, TypeError, ValueError):
+                log.warning("a reminder of an answer was not kept: its time cannot be read")
                 continue
             if not now + 60 <= at.timestamp() <= now + REMIND_DAYS * 86400:
+                log.warning(
+                    "a reminder of an answer was not kept: %s is past or too far", r["when"]
+                )
                 continue
             person = self._remind_for(self._person(r.get("person")) or who)
             item = {"at": at.timestamp(), "text": r["text"], "person": person, "done": None}
@@ -4578,6 +4586,27 @@ class Bot:
                     item["kind"] = r["kind"]
             out.append(item)
         return out
+
+    def _sound_cancels(self, listed: list[dict], items: list[dict]) -> list[int]:
+        """The ids of the reminders an answer cancels that may go. When one of its new reminders
+        could not be read or kept (`items` are the ones that were), it may be the one that takes a
+        cancelled one's place, and the step would be lost: then only a cancel whose step a kept one
+        says goes, or one at the same time, and the rest stay as they are."""
+        cancels = [r for r in listed if "cancel" in r]
+        ids = [int(r["cancel"]) for r in cancels]
+        if len(items) == len(listed) - len(cancels) and not any(r.get("refused") for r in cancels):
+            return ids
+        sound = []
+        for rid in ids:
+            old = self.state.db.reminder(rid)
+            if old and any(self._same_step(old, r) or abs(old["at"] - r["at"]) < 60 for r in items):
+                sound.append(rid)
+        if len(sound) < len(ids):
+            log.warning(
+                "reminders %s stay: a new reminder listed with their cancel was not kept",
+                sorted(set(ids) - set(sound)),
+            )
+        return sound
 
     def _links(self, recipe: str, date) -> bool:
         """A dish link the menu backs: that recipe on that day. A wrong one is dropped, so the
@@ -4686,6 +4715,7 @@ class Bot:
         """Cancel the ones the answer cancels (only this chat's) and set the ones the person asked
         for ("set") at once, saying both in one message, or in `tail` (the answer's message).
         fixes: the bot's follow-up, which cancels any of the chat's reminders its answer made wrong.
+        A cancel stays undone when a new reminder of the answer could not be set (_sound_cancels).
         A cancelled reminder listed again at the same time for the same dish is the same step in
         other words: it keeps its place with the new words (reword), never cancelled and offered
         again. auto: a turn nobody asked for: the new words wait for a tap on the offer, and the
@@ -4700,7 +4730,7 @@ class Bot:
         # a member's tap would: it moves or cancels a step anyone set, never adds a second beside it
         member = fixes or (self.direct and uid is None) or self.person_of(uid or 0) is not None
         items = self._offered(offering, covered[-1].who if covered else None)
-        cancels = [r["cancel"] for r in listed if "cancel" in r]
+        cancels = self._sound_cancels(listed, items)
         cancels, items, said = self.reword(chat_id, cancels, items, uid, member, auto)
         done += said
         done += self.cancel_reminders(chat_id, cancels, uid, member)
