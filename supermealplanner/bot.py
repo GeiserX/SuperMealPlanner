@@ -125,8 +125,10 @@ class TelegramError(Exception):
         self.rest = ""
 
 
-UNSENT = "bot.unsent"  # [{chat, text, buttons, ts}]: the rest of reminders partly delivered
-UNSENT_TTL = 86400
+# [{chat, text, buttons, asked, day, ts}]: the rest of reminders partly delivered, with the steps
+# the morning message of `day` asks about in it
+REST = "bot.rest"
+REST_TTL = 86400
 ANNOUNCED = "bot.announced_version"  # the last version the bot told its admins about
 
 
@@ -709,38 +711,44 @@ class Bot:
         return await self.call(client, "sendMessage", text=chunk, **params)
 
     async def _send_notice(
-        self, client, chat_id: int, text: str, keep: bool = False, **kwargs
+        self, client, chat_id: int, text: str, keep: dict | None = None, **kwargs
     ) -> bool:
         """A notice retried by its caller. A partial send settles it and returns False; keep: a
-        reminder, whose undelivered rest waits for the next tick (send_rest)."""
+        reminder, whose undelivered rest waits for the next tick (send_rest) with these fields."""
         try:
             await self.send(client, chat_id, text, **kwargs)
         except TelegramError as e:
             if not e.partly_sent:
                 raise
             log.warning("Telegram only accepted part of a notice: %s", safe(e))
-            if keep:
-                rest = {"chat": chat_id, "text": e.rest, "buttons": kwargs.get("buttons")}
-                waiting = self.state.db.get_kv(UNSENT) or []
-                self.state.db.set_kv(UNSENT, [*waiting, {**rest, "ts": time.time()}])
+            if keep is not None:
+                rest = {**keep, "chat": chat_id, "text": e.rest, "buttons": kwargs.get("buttons")}
+                waiting = self.state.db.get_kv(REST) or []
+                self.state.db.set_kv(REST, [*waiting, {**rest, "ts": time.time()}])
             return False
         return True
 
     async def send_rest(self, client) -> None:
         """What Telegram did not take of a long reminder, with its buttons: the part that arrived
-        is not said again. Given up after UNSENT_TTL, or when the chat is gone."""
+        is not said again. The steps a morning message asks about count as asked once it is there.
+        Given up after REST_TTL, or when the chat is gone."""
         db = self.state.db
-        for x in db.get_kv(UNSENT) or []:
-            again = []
+        for x in db.get_kv(REST) or []:
+            again, arrived = [], False
             try:
-                if time.time() - x["ts"] <= UNSENT_TTL:
+                if time.time() - x["ts"] <= REST_TTL:
                     await self.send(client, x["chat"], x["text"], buttons=x["buttons"])
+                    arrived = True
             except TelegramError as e:
                 if e.partly_sent:
                     again = [{**x, "text": e.rest}]
                 elif e.code not in (400, 403):
                     raise
-            db.set_kv(UNSENT, [*again, *(y for y in db.get_kv(UNSENT) or [] if y != x)] or None)
+            db.set_kv(REST, [*again, *(y for y in db.get_kv(REST) or [] if y != x)] or None)
+            if arrived and x.get("asked"):
+                day = dt.date.fromisoformat(x["day"])
+                fresh = [y for y in self.unanswered(day) if y.key in x["asked"]]
+                await self.asked(client, x["chat"], fresh, day)
 
     def quiet(self, chat_id: int, text: str) -> None:
         """A line the chat never reads (a reminder set, moved or cancelled): kept in the chat's
@@ -4562,8 +4570,9 @@ class Bot:
             if said:
                 more = {"buttons": rows} if rows else {}
                 try:
+                    keep = {"asked": [x.key for x in fresh], "day": day.isoformat()}
                     complete = await self._send_notice(
-                        client, chat, "\n\n".join(said), keep=True, **more
+                        client, chat, "\n\n".join(said), keep=keep, **more
                     )
                 except TelegramError as e:
                     if e.code in (400, 403):  # the folded ones fail with it, like on their own
@@ -4573,9 +4582,13 @@ class Bot:
             self.settle_slot(once, dropped)  # only after Telegram took it
             for r in rs:
                 self.state.db.mark_sent(r.id, day, at)
-            if fresh and complete:  # the buttons are under the last chunk
-                self.mark_asked(fresh, day)
-                await self.reorganise_unanswered(client, chat, fresh, day)
+            if fresh and complete:  # else once its rest arrives (send_rest)
+                await self.asked(client, chat, fresh, day)
+
+    async def asked(self, client, chat, fresh: list[tasklist.Task], day: dt.date) -> None:
+        """The morning's question is in the chat, buttons and all."""
+        self.mark_asked(fresh, day)
+        await self.reorganise_unanswered(client, chat, fresh, day)
 
     async def reorganise_unanswered(self, client, chat, fresh: list[tasklist.Task], day) -> None:
         """A turn about the steps just asked about, only those a dish still to come counts on
@@ -5341,7 +5354,7 @@ class Bot:
                     [f"⏰ {names}".rstrip()] + [f"{n}. {x}" for n, x in enumerate(texts, 1)]
                 )
             try:
-                await self._send_notice(client, first["chat"], text, keep=True, buttons=rows)
+                await self._send_notice(client, first["chat"], text, keep={}, buttons=rows)
             except TelegramError as e:
                 if e.code in (400, 403):
                     log.warning("a reminder could not be posted: %s", safe(e))

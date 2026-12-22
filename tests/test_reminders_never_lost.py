@@ -191,4 +191,4 @@ def test_the_part_of_a_long_reminder_telegram_did_not_take_goes_later(
         assert "Then cook" not in one["text"] and not one.get("reply_markup")
         assert two["text"] == last.strip()
         assert [x["text"] for x in buttons(two)] == ["✅ Done", "✗ Not done"]
-    assert db.get_kv(botmod.UNSENT) is None
+    assert db.get_kv(botmod.REST) is None

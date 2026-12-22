@@ -15,6 +15,7 @@ from .conftest import MONDAY
 from .test_chains import at
 from .test_reminders import ahead, setup
 from .test_reminders_never_lost import ask
+from .test_settings_stores_bot import run
 from .test_step_links import session
 from .test_task_done import DAY, tick
 from .test_turns import sends
@@ -117,6 +118,40 @@ def test_the_morning_question_says_the_day_each_step_was_for(data_dir, tmp_path)
     asked = [x for x in text.splitlines() if x.strip()]
     assert f"From {b.t.date(day)}: ⏰ Tonight, soak it" in text
     assert asked and all("From " in x for x in asked)
+
+
+def test_a_morning_question_telegram_took_in_part_is_asked_once(data_dir, tmp_path, monkeypatch):
+    """Its rest goes at the next tick: the steps it asks about are asked from then on, and the week
+    is reorganised around them, instead of all of it asked again the next day."""
+    b, db = setup(data_dir, tmp_path)
+    day, _ = session(b, db)
+    db.settle_reminder(db.add_reminder(-100, "ana", at(day, "21:30"), "Soak it", 7), "sent")
+    monkeypatch.setattr(b, "reminder_text", lambda r, d: "The menu. " * 400)
+    real, down, turns = b.call, [True], []
+
+    async def call(client, method, *a, **params):
+        if down[0] and method == "sendMessage" and "Nobody said" in params["text"]:
+            raise botmod.TelegramError(method, "down", None)
+        return await real(client, method, *a, **params)
+
+    monkeypatch.setattr(b, "call", call)
+    monkeypatch.setattr(b, "reorganise", lambda *a, **k: turns.append(a))
+    morning = day + ONE
+    due = {x.key for x in b.unanswered(morning)}
+    session_ = tasks.session_key(day, False)
+    assert session_ in due and len(due) > 1
+    tick(b, morning, "08:00", DAY)
+    assert {x.key for x in b.unanswered(morning)} == due and turns == []  # nobody read it yet
+    answered = next(k for k in due if k.startswith("r:"))
+    db.mark_task(answered, tasks.DONE, "ana")  # said meanwhile: the week is not asked about it
+    down[0] = False
+    run(b.send_rest(None))
+    assert b.unanswered(morning) == [] and b.unanswered(morning + ONE) != due
+    assert not {x.key for x in b.unanswered(morning + ONE)} & due
+    ((*_, words),) = turns
+    assert session_ in words and answered not in words
+    run(b.send_rest(None))
+    assert len(turns) == 1 and db.get_kv(botmod.REST) is None
 
 
 @pytest.mark.parametrize(("locale", "word"), [("en", "guests"), ("es", "invitados")])
