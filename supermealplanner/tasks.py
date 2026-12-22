@@ -91,6 +91,14 @@ def together(said: dict[str, str], keys: list[str]) -> str:
     return DONE if states == {DONE} else UNKNOWN
 
 
+def still_open(db: DB, jobs: list[Task]) -> list[Task]:
+    """The tasks a reminder still has to say: not the ones done, nor a session someone said was
+    not done (it was called off, and the rest of the week is reorganised around it). Any other
+    step not done often means not yet, so it is said again."""
+    said = db.task_states([x.key for x in jobs])
+    return [x for x in jobs if said.get(x.key) != DONE and not (x.kind == "cook" and x.key in said)]
+
+
 def session_key(day: dt.date, morning: bool) -> str:
     return f"cook:{day.isoformat()}:{'am' if morning else 'pm'}"
 
@@ -221,6 +229,49 @@ def _chat(key: str, when: dt.datetime, r: dict, rid: int | None) -> Task:
     )
 
 
+def cook_task(data: Data, s, sheet: list, bot=None) -> Task:
+    """A cooking session as a task, with the dishes of `sheet` (all of its own, or what is left)."""
+    at = session_at(data, s.date, s.morning)
+    text = line = ""
+    if bot:
+        text = bot.t(
+            "task_cook",
+            when=session_when(bot.t, s.morning, at),
+            dishes=", ".join(b.recipe.name for b in sheet),
+            url=bot.link(bot.t("link_sheet"), session_path(s.date, s.morning)),
+        )
+        line = bot.sheet_text(sheet)
+    mine = {b.recipe.id for b in sheet}
+    return Task(
+        key=session_key(s.date, s.morning),
+        day=s.date,
+        at=at,
+        kind="cook",
+        text=text,
+        line=line,
+        dishes=tuple((x.recipe, e) for x in s.dishes if x.recipe in mine for e in x.eat),
+    )
+
+
+def told(data: Data, cook: Task, rows: list[dict]) -> dict[str, list[dict]]:
+    """The dishes of a session that some of the chat's reminders (`rows`) already have someone
+    cook: recipe id -> those reminders. The dish a reminder is linked to, and the others its words
+    name (named) when it is about that session or about food for a later day: one reminder often
+    says the whole session, and it is stored with one dish."""
+    dishes, out = {(r, e.isoformat()) for r, e in cook.dishes}, {}
+    ids = [r for r, _ in cook.dishes]
+    for r in rows:
+        if (r.get("kind") or "cook") != "cook" or not r.get("recipe") or not r.get("date"):
+            continue
+        linked = (r["recipe"], r["date"]) in dishes
+        found = [r["recipe"]] if linked else []
+        if linked or (r.get("kind") and r["date"] > cook.day.isoformat()):
+            found += named(data, r["text"], ids)
+        for rid in dict.fromkeys(found):
+            out.setdefault(rid, []).append(r)
+    return out
+
+
 def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
     """The planner's own tasks done on `day`."""
     t = bot.t if bot else None
@@ -231,29 +282,7 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
     for s, sheet in session_sheets(data, db, plans, day):
         if not sheet:  # every dish deleted: nothing to cook yet
             continue
-        half = "am" if s.morning else "pm"
-        at = session_at(data, day, s.morning)
-        text = line = ""
-        if bot:
-            when = session_when(t, s.morning, at)
-            text = t(
-                "task_cook",
-                when=when,
-                dishes=", ".join(b.recipe.name for b in sheet),
-                url=bot.link(t("link_sheet"), session_path(day, s.morning)),
-            )
-            line = bot.sheet_text(sheet)
-        out.append(
-            Task(
-                key=f"cook:{day.isoformat()}:{half}",
-                day=day,
-                at=at,
-                kind="cook",
-                text=text,
-                line=line,
-                dishes=tuple((x.recipe, e) for x in s.dishes for e in x.eat),
-            )
-        )
+        out.append(cook_task(data, s, sheet, bot))
     for _, sheet in session_sheets(data, db, plans, tomorrow):  # soaked the evening before
         eaten: dict[str, list[dt.date]] = {}
         for b in sheet:

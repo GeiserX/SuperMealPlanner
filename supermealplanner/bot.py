@@ -4109,7 +4109,11 @@ class Bot:
             return r.text.format(names=names, today=t.date(day))
         if r.kind in ("shopping", "defrost"):  # the day's tasks (tasks.py), as the pages list them
             kind = "shop" if r.kind == "shopping" else "defrost"
-            said = [x.text for x in self.kitchen_tasks(day, day) if x.kind == kind]
+            said = [
+                x.text
+                for x in tasklist.still_open(self.state.db, self.kitchen_tasks(day, day))
+                if x.kind == kind
+            ]
             return "\n".join(dict.fromkeys(said)) or None
         if r.kind == "batch":
             return self.batch_message(day)
@@ -4164,10 +4168,10 @@ class Bot:
         return tasklist.tasks_for(self.data, self.state.db, first, last, bot=self)
 
     def batch_message(self, day: dt.date) -> str | None:
-        """The evening batch reminder, from the day's tasks: today's afternoon session and
+        """The evening batch reminder, from the day's tasks (batch_jobs: nothing already answered,
+        nor a dish the chat's own reminders have someone cook): today's afternoon session and
         tomorrow morning's (a session cooked the morning a lunch is eaten is said the evening
-        before, or nobody hears of it; not when the chat already set its own reminder about it for
-        that evening), the dried pulses to leave in water tonight and what to take out of the
+        before, or nobody hears of it), the dried pulses to leave in water tonight and what to take out of the
         freezer for tomorrow, even when today is paused."""
         t = self.t
         tomorrow = day + dt.timedelta(days=1)
@@ -4193,21 +4197,64 @@ class Bot:
         return "\n\n".join(said) or None
 
     def batch_jobs(self, day: dt.date) -> list[tasklist.Task]:
-        """The tasks the evening batch reminder says (batch_message), in its order."""
+        """The tasks the evening batch reminder says (batch_message), in its order, as they stand
+        now: a session done, called off or already said by the chat's reminders is not said again."""
         tomorrow = day + dt.timedelta(days=1)
-        jobs = self.kitchen_tasks(day, tomorrow)
-        out = [x for x in jobs if x.key == f"cook:{day.isoformat()}:pm"]
-        out += [
-            x
-            for x in jobs
-            if x.key == f"cook:{tomorrow.isoformat()}:am" and not self._session_reminded(x, day)
-        ]
+        jobs = tasklist.still_open(self.state.db, self.kitchen_tasks(day, tomorrow))
+        sessions = (tasklist.session_key(day, False), tasklist.session_key(tomorrow, True))
+        cooks = [next((x for x in jobs if x.key == key), None) for key in sessions]
+        out = [left for x in cooks if x and (left := self.left_to_say(x, day))]
         tonight = [x for x in jobs if x.day == day and x.source == "auto"]
         return (
             out
             + [x for x in tonight if x.kind == "soak"]
             + [x for x in tonight if x.kind == "thaw"]
         )
+
+    def left_to_say(self, cook: tasklist.Task, day: dt.date) -> tasklist.Task | None:
+        """A session without the dishes the chat's own reminders of that afternoon or evening
+        already have someone cook (tasks.told): moved to another hour in the chat, or started, it
+        is not announced a second time. None when they say all of it."""
+        start = dt.datetime.combine(day, dt.time(12, 0), self._zone()).timestamp()
+        rows = [r for r in self.chat_rows_of(day) if r["at"] >= start]
+        told = tasklist.told(self.data, cook, rows)
+        if not told:
+            return cook
+        for s, sheet in session_sheets(self.data, self.state.db, Plans(self.data), cook.day):
+            if tasklist.session_key(s.date, s.morning) == cook.key:
+                left = [b for b in sheet if b.recipe.id not in told]
+                return tasklist.cook_task(self.data, s, left, self) if left else None
+        return cook
+
+    def chat_rows_of(self, day: dt.date) -> list[dict]:
+        """The household chat's reminders of that day, sent or still to come."""
+        db, zone = self.state.db, self._zone()
+        rows = [*db.reminders(self.chat_id), *db.reminders(self.chat_id, "sent")]
+        return [r for r in rows if dt.datetime.fromtimestamp(r["at"], zone).date() == day]
+
+    def close_sessions(self, keys: list[str], who) -> None:
+        """A chat reminder just answered may be about a session the app asks about too: once every
+        dish of it is in a reminder marked done, the session is done; and one of them not done
+        after all takes that back, so the morning asks."""
+        db, zone = self.state.db, self._zone()
+        rows = [db.reminder(int(k[2:])) for k in keys if k.startswith("r:") and k[2:].isdigit()]
+        for day in {dt.datetime.fromtimestamp(r["at"], zone).date() for r in rows if r}:
+            mine = self.chat_rows_of(day)
+            said = db.task_states([f"r:{r['id']}" for r in mine])
+            for x in self.kitchen_tasks(day, day):
+                told = tasklist.told(self.data, x, mine) if x.kind == "cook" else {}
+                touched = {f"r:{r['id']}" for rs in told.values() for r in rs}
+                if x.source != "auto" or not touched & set(keys):
+                    continue
+                states = {said.get(k, tasklist.UNKNOWN) for k in touched}
+                whole = {rid for rid, _ in x.dishes} <= set(told)
+                if whole and states == {tasklist.DONE}:
+                    db.mark_task(x.key, tasklist.DONE, who)
+                elif (
+                    any(said.get(k) == tasklist.NOT_DONE for k in touched & set(keys))
+                    and tasklist.state(db, x.key) == tasklist.DONE
+                ):
+                    db.mark_task(x.key, tasklist.UNKNOWN, who)
 
     def reminder_tasks(self, r, day: dt.date) -> list[tasklist.Task]:
         """The tasks a reminder of the settings says on that day, each to be marked done. A message
@@ -4244,7 +4291,17 @@ class Bot:
         found = tasklist.tracked(self.data, db, first, day - dt.timedelta(days=1), bot=self)
         said = db.task_states([x.key for x in found])
         asked = db.get_kv(TASK_ASKED) or {}
-        return [x for x in found if x.key not in said and x.key not in asked]
+        # a chat reminder to cook a dish of that day's session is the session: asked once
+        cooks = {
+            (x.day, *d) for x in found if x.kind == "cook" and x.source == "auto" for d in x.dishes
+        }
+        return [
+            x
+            for x in found
+            if x.key not in said
+            and x.key not in asked
+            and not (x.source == "chat" and x.kind == "cook" and (x.day, x.recipe, x.eat) in cooks)
+        ]
 
     def task_what(self, x: tasklist.Task) -> str:
         """A task in one line of plain words, for the list its buttons number. Whole: the app never
@@ -4300,21 +4357,6 @@ class Bot:
         user = {"first_name": self.t("task_who")} | ({"id": uid} if uid is not None else {})
         self.take(chat, user, who, None, text, True, auto=True)
         self.spawn(self.drive(client, chat))
-
-    def _session_reminded(self, cook: tasklist.Task, day: dt.date) -> bool:
-        """A reminder set in the chat about one of the session's dishes (its recipe and a day it
-        is eaten), due the evening of `day`: the chat already said it."""
-        zone = self._zone()
-        start = dt.datetime.combine(day, dt.time(12, 0), zone).timestamp()
-        end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), zone).timestamp()
-        dishes = {(rid, e.isoformat()) for rid, e in cook.dishes}
-        rows = [
-            *self.state.db.reminders(self.chat_id),
-            *self.state.db.reminders(self.chat_id, "sent"),
-        ]
-        return any(
-            start <= r["at"] < end and (r.get("recipe"), r.get("date")) in dishes for r in rows
-        )
 
     def batch_text(self, data, plan, day: dt.date, session) -> str:
         """The session's dishes, one block each: servings, cooking time, lunches, split by person."""
@@ -4422,8 +4464,7 @@ class Bot:
                     said.append(text)
                     own |= {x.key: x for x in self.reminder_tasks(r, day)}
             own = list(own.values())
-            marked = self.state.db.task_states([x.key for x in own])
-            own = [x for x in own if x.key not in marked]
+            own = tasklist.still_open(self.state.db, own)
             # the chat's own reminders due within MERGE_S go in the same message
             h, m = (int(x) for x in at.split(":"))
             start = dt.datetime.combine(day, dt.time(h, m), now.tzinfo).timestamp()
@@ -5927,6 +5968,10 @@ class Bot:
             if not parts and n == 0:
                 before = old
         label = t("task_marked_done" if state == tasklist.DONE else "task_marked_not_done")
+        try:
+            self.close_sessions(keys, who)
+        except Exception as e:  # noqa: BLE001  a broken plan: the answer itself is stored
+            log.warning("could not match a reminder to its session: %s", safe(e))
         await self.toast(client, query, label)
         rows = []
         for row in (message.get("reply_markup") or {}).get("inline_keyboard") or []:

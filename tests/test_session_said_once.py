@@ -1,0 +1,151 @@
+"""A cooking session is announced once, as it stands now: not after it was done, called off, started
+or moved to another hour in the chat. The evening message was written from the plan alone, and the
+answers only took its buttons away, so a cook who had finished, or had called it off, was told to
+cook it all."""
+
+import datetime as dt
+
+from supermealplanner import tasks
+from supermealplanner.model import Reminder
+from supermealplanner.planner import Plans
+
+from .test_chains import at
+from .test_reminders import setup
+from .test_step_links import rename, session
+from .test_task_done import BATCH, DAY, DEFROST, press, tick
+from .test_turns import buttons, sends
+
+HEAD = "Batch cooking today"
+
+
+def said(b, day):
+    return b.batch_message(day) or ""
+
+
+def cook(db, day, hm, dish, text="Cook it", kind="cook", state="sent"):
+    """A chat reminder about a dish of the session."""
+    rid = db.add_reminder(
+        -100, "ana", at(day, hm), text, 7, dish.recipe.id, str(dish.containers[0].eat), kind
+    )
+    if state != "pending":
+        db.settle_reminder(rid, state)
+    return rid
+
+
+def test_a_session_done_or_called_off_is_not_said_again(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, _ = session(b, db)
+    key = tasks.session_key(day, False)
+    assert HEAD in said(b, day)
+    for state in (tasks.DONE, tasks.NOT_DONE):
+        db.mark_task(key, state, "ana")
+        assert HEAD not in said(b, day)
+        assert key not in {x.key for x in b.batch_jobs(day)}
+    db.mark_task(key, "unknown", None)  # the answer taken back
+    assert HEAD in said(b, day)
+
+
+def test_nothing_is_sent_when_nothing_is_left(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, _ = session(b, db)
+    for x in b.batch_jobs(day):
+        db.mark_task(x.key, tasks.DONE, "ana")
+    tick(b, day, "21:30", BATCH)
+    assert sends(b, -100) == []
+
+
+def test_a_session_the_chat_moved_to_the_afternoon_is_not_said_again_at_night(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rename(b, sheet, "Lasaña de carne", "Curry de garbanzos")
+    words = "Session: lasana filling, then the curry"
+    for state in ("sent", "pending"):  # started, or still to come tonight
+        rid = cook(db, day, "16:00", sheet[0], words, state=state)
+        assert HEAD not in said(b, day)
+        db.settle_reminder(rid, "cancelled")
+        with db.conn() as c:
+            c.execute("UPDATE reminder SET state='cancelled' WHERE id=?", (rid,))
+        assert HEAD in said(b, day)  # no longer in the chat: the app says it
+    # linked to a dish of another day the session prepares, it names what it cooks all the same
+    other = {"kind": "cook", "recipe": "ensalada-0", "date": str(day + dt.timedelta(days=2))}
+    rid = db.add_reminder(-100, "ana", at(day, "16:30"), words, 7, **other)
+    assert HEAD not in said(b, day)
+
+
+def test_only_the_dishes_the_chat_did_not_say_are_left(data_dir, tmp_path):
+    """One dish brought forward says nothing of the others: they are never lost."""
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rename(b, sheet, "Lasaña de carne", "Curry de garbanzos")
+    one, two = sheet[:2]
+    cook(db, day, "17:00", one)
+    text = said(b, day)
+    assert HEAD in text and two.recipe.name in text and one.recipe.name not in text
+    (job,) = [x for x in b.batch_jobs(day) if x.kind == "cook"]
+    assert two.recipe.name in job.text and one.recipe.name not in job.text
+
+
+def test_a_reminder_that_does_not_cook_it_leaves_the_session_said(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    for hm, kind in (("16:00", "thaw"), ("17:00", "buy"), ("09:00", "cook")):
+        cook(db, day, hm, sheet[0], kind=kind)
+    assert sheet[0].recipe.name in said(b, day)
+    db.add_reminder(
+        -200,
+        "ana",
+        at(day, "17:00"),
+        "x",
+        7,
+        sheet[0].recipe.id,
+        str(sheet[0].containers[0].eat),
+        "cook",
+    )  # another chat
+    assert sheet[0].recipe.name in said(b, day)
+
+
+def test_done_on_the_chats_reminders_of_a_session_closes_the_session_and_back(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rename(b, sheet, "Lasaña de carne", "Curry de garbanzos")
+    one, two = sheet[:2]
+    key = tasks.session_key(day, False)
+    a, c = cook(db, day, "16:00", one), cook(db, day, "18:00", two)
+    b.task_buttons(b.once_tasks([db.reminder(a), db.reminder(c)]))
+    _, rows = b.task_buttons(b.once_tasks([db.reminder(a), db.reminder(c)]))
+    keys = {"inline_keyboard": [[{"text": x, "callback_data": d} for x, d in r] for r in rows]}
+    sent = {"chat_id": -100, "reply_markup": keys}
+    assert len(buttons(sent)) == 4
+    press(b, sent, "1. ✅ Done", 7)
+    assert tasks.state(db, key) == tasks.UNKNOWN  # the other dish is not said to be done
+    press(b, sent, "2. ✅ Done", 7)
+    assert tasks.state(db, key) == tasks.DONE
+    press(b, sent, "2. ✗ Not done", 7)
+    assert tasks.state(db, key) == tasks.UNKNOWN
+    db.mark_task(key, tasks.DONE, "ana")  # said of the whole session: one more done keeps it
+    press(b, sent, "1. ✗ Not done", 7)
+    db.mark_task(key, tasks.DONE, "ana")
+    press(b, sent, "1. ✅ Done", 7)
+    assert tasks.state(db, key) == tasks.DONE
+
+
+def test_the_morning_asks_about_a_session_once(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rid = cook(db, day, "16:00", sheet[0])
+    asked = {x.key for x in b.unanswered(day + dt.timedelta(days=1))}
+    assert tasks.session_key(day, False) in asked and f"r:{rid}" not in asked
+
+
+def test_a_container_moved_or_the_shopping_done_is_not_said_again(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    shop = Reminder(id="shop", kind="shopping", at=["09:00", "18:00"])
+    b.data.settings.reminders = [shop, DEFROST, DAY]
+    day = session(b, db)[0]
+    key = f"shop:{day}"
+    assert b.reminder_text(shop, day)
+    db.mark_task(key, tasks.NOT_DONE, "ana")  # not yet: the second time still says it
+    assert b.reminder_text(shop, day)
+    db.mark_task(key, tasks.DONE, "ana")
+    assert b.reminder_text(shop, day) is None
+    assert Plans(b.data).day(day)

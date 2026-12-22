@@ -21,6 +21,7 @@ from . import access
 from .db import DB
 from .i18n import Translator
 from .render import link_labels
+from .tasks import still_open
 
 log = logging.getLogger("supermealplanner")
 MAX_SUBSCRIPTIONS = 50
@@ -172,7 +173,7 @@ def send_due(db: DB, vapid: Vapid, now: dt.datetime, locale: str, kitchen_tasks)
             at = dt.datetime.combine(job.day, dt.time.fromisoformat(job.at), zone).astimezone(
                 dt.UTC
             )
-            if not earliest < at <= now_utc:
+            if not earliest < at <= now_utc or not still_open(db, [job]):
                 continue
             # Keep link labels as on the page. Each character uses at most six bytes in JSON.
             body = link_labels(job.text)[:600]
