@@ -305,8 +305,8 @@ def test_a_change_made_with_its_step_offered_says_nothing_is_missing(data_dir, t
 
 def test_an_automatic_turns_change_that_cannot_be_made_is_told_only_to_the_ai(data_dir, tmp_path):
     """The plan check's turn marks a new ingredient as at home: the ingredient is dropped (nobody
-    asked for it), so the pantry line points at nothing. The chat hears no «couldn't make that
-    change» right after the text; the AI reads why in the chat's record."""
+    asked for it), so the pantry line points at nothing. The chat hears which part was not saved,
+    never the text that told of it as done; the AI reads why in the chat's record."""
     from .test_conversations import refusals
 
     b, db = vsetup(data_dir, tmp_path)
@@ -320,7 +320,7 @@ def test_an_automatic_turns_change_that_cannot_be_made_is_told_only_to_the_ai(da
     who = {"first_name": b.t("plan_check_who")}
     own_turn(b, lambda: b.take(-100, who, None, None, b.t("plan_check_turn"), True, review=True))
     said = "\n".join(p["text"] for p in sends(b, -100))
-    assert "Lo apunto." in said
+    assert "Lo apunto." not in said and "Not saved: «Pasta corta»" in said
     assert b.t("change_invalid") not in said
     assert any("no ingredient pasta-corta" in r for r in refusals(db))
 

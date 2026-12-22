@@ -85,6 +85,7 @@ import unicodedata
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -489,6 +490,10 @@ class Bot:
         self.asks: dict[str, dict] = {}  # open asks of the provider, by key
         self.resting: dict[int, float] = {}  # chat -> clock() its answer waits for (busy provider)
         self.again: set[int] = set()  # chats whose next turn rewrites an answer that was not sent
+        # chats whose next turn writes again an answer whose change was not made, with the reason
+        self.unmade: dict[int, str] = {}
+        # and what that answer said was done of a step, which was recorded all the same
+        self.recorded: dict[int, dict[str, str]] = {}
         # bot.answer_scope all: the people's messages of a turn that failed before anything reached
         # the chat; they join the chat's next turn, so its answer covers them (hold)
         self.held: dict[int, list[Item]] = {}
@@ -1812,6 +1817,8 @@ class Bot:
         reply, deferred, again, failed = None, False, False, False
         rewrite = chat_id in self.again  # this turn rewrites an answer that was not sent
         self.again.discard(chat_id)
+        unmade = self.unmade.pop(chat_id, None)  # why the last answer's change was not made
+        recorded = self.recorded.pop(chat_id, {})
         typer = None
         try:
             # lines without a mention only (bot.answer_scope all): the answer is often nothing, so
@@ -1886,7 +1893,9 @@ class Bot:
                 "conversation": conv.get("id"),
                 "rules": self.rules(),
                 "context": facts,
-                "new": _messages(fresh, unmarked) + ([_unsent(fresh)] if rewrite else []),
+                "new": _messages(fresh, unmarked)
+                + ([_unsent(fresh)] if rewrite else [])
+                + ([_unsent(fresh, UNMADE.format(why=unmade))] if unmade else []),
                 "history": _messages([r for r in rows if r not in fresh], unmarked),
                 "files": await asyncio.to_thread(_files, data.root),
                 "attachments": attachments,
@@ -1947,6 +1956,8 @@ class Bot:
                     self.again.add(chat_id)
                 elif reply is not None and missed:  # the next turn sends them, at the head
                     self.queues[chat_id] = [*missed, *self.queues.get(chat_id, [])]
+            if unmade and (deferred or again):  # that turn still has to hear why
+                self.unmade[chat_id], self.recorded[chat_id] = unmade, recorded
             if failed:
                 self.hold(chat_id, [*items, *turn_state.pulled])
             self.running.pop(chat_id, None)
@@ -1970,11 +1981,37 @@ class Bot:
         # a turn only the bot asked itself (a step not done, the weekly review, the plan check, a
         # follow-up): nobody asked for anything, so it fixes only the days ahead (AUTO_KEYS)
         automatic = all(i.auto or i.review or i.followup for i in covered)
+        silent = all(i.silent for i in covered)  # the fix the chat never hears of (fix_quietly)
+
+        def write_again(why: str) -> list[Item]:
+            """The answer tells of a change that was not made, so nothing of it goes out: the same
+            messages go again at once, told why. Once in a row (unmade)."""
+            conv_ = {"id": reply.conversation, "seen": seen, "done": sorted(done)}
+            db.set_kv(key, conv_ if reply.conversation else None)
+            with self.qlock:
+                self.queues[chat_id] = [*covered, *self.queues.get(chat_id, [])]
+            self.unmade[chat_id] = why
+            log.info("an answer whose change was not made is written again")
+            return AGAIN
+
+        left_out = ""  # what an automatic turn may not change, said when it wrote it twice
         if automatic and isinstance(change, dict):
-            dropped = sorted(k for k in change if k not in AUTO_KEYS)
+            dropped = {k: v for k, v in change.items() if k not in (*AUTO_KEYS, "asked")}
             if dropped:
-                log.info("an automatic turn's change block left out: %s", dropped)
+                log.info("an automatic turn's change block left out: %s", sorted(dropped))
+                if not silent and not unmade:
+                    return write_again(AUTO_WHY.format(keys=", ".join(sorted(dropped))))
+                left_out = changes.unsaved(dropped, data, self.t) or self.t("change_part_unnamed")
             change = {k: v for k, v in change.items() if k in AUTO_KEYS} or None
+        if recorded and isinstance(change, dict) and isinstance(change.get("tasks"), dict):
+            # told again by the second try: a button tapped since then is newer, and stays
+            tapped = {k for k, v in recorded.items() if tasklist.state(db, k) != v}
+            tasks = {k: v for k, v in change["tasks"].items() if k not in tapped}
+            change = {**change, "tasks": tasks}
+            if not tasks:
+                del change["tasks"]
+            if not any(k != "asked" for k in change):
+                change = None
         # a change and a proposal wait for the person whose request they answer
         decider, clear = self.decider(covered, whose)
         text, acts = gestures.extract(text, data.settings.bot.photo_hosts, self.t("file_name"))
@@ -1984,8 +2021,7 @@ class Bot:
         listed = reply.reminders or listed
         acted = acts["react"] or acts["sticker"] or acts["photos"] or acts["documents"]
         followup = all(i.followup for i in covered)
-        # the fix the chat never hears of (fix_quietly): no gesture, nothing that waits for a tap
-        silent = all(i.silent for i in covered)
+        # a quiet fix: no gesture, nothing that waits for a tap
         if silent and (acted or reply.proposals or offered):
             log.info("a quiet fix's gestures, choices and proposals left out")
             acts = {**acts, "react": None, "sticker": None, "photos": [], "documents": []}
@@ -2039,13 +2075,28 @@ class Bot:
         if silent and change is not None and not now:  # a tap would tell the chat: not made
             log.info("a quiet fix's change that waits for a tap left out")
             change = None
+        refusal: dict = {}  # filled when the app did not make the change (refused)
         if isinstance(change, dict) and not now and change.get("tasks"):
             # what the household said happened is a fact, never a decision waiting for a tap: it
             # is recorded now, and only the rest of the change waits
             told = {"asked": True, "tasks": change["tasks"]}
             change = {k: v for k, v in change.items() if k != "tasks"} or None
-            item = {"change": told, "asker": decider.who, "chat": chat_id}
-            tail.append(await self.apply(item, asked=True))
+            item = {"change": told, "asker": decider.who, "chat": chat_id, "refusal": refusal}
+            item["reminders"] = bool(listed)
+            line = await self.apply(item, asked=True)
+            if refusal and text and not (silent or unmade or refusal.get("final")):
+                return write_again(refusal["why"])
+            tail.append(line)
+        if isinstance(change, dict) and not now and not followup:
+            # a change that waits for a yes and can never be made: refused before the answer goes,
+            # like one made at once, never in a message after it
+            unfit = self.unfit(change, decider.who, own)
+            if unfit and text and not unmade and (own or decider.who):
+                if tail:
+                    self.recorded[chat_id] = told["tasks"]
+                self.refused({"change": change, "chat": chat_id}, unfit)
+                return write_again(unfit + (f". Only this was made: {tail[0]}" if tail else ""))
+            now = bool(unfit)
         # reviewed once sent, against the problems there before it changed anything. The answer
         # of a turn only the bot asked itself (a follow-up included) is never reviewed: automatic
         # turns never chain
@@ -2085,10 +2136,24 @@ class Bot:
                 offered=offering,
                 quiet=automatic,
                 silent=silent,
+                refusal=refusal,
+                reminders=bool(listed),
             )
+            if refusal and not (silent or unmade or refusal.get("final")) and text:
+                return write_again(refusal["why"])
             if automatic and made and isinstance(change, dict) and change.get("plan"):
                 # its judgment: the plan check of the changed plan, at the next tick
                 db.set_kv(verifier.PLAN_RETRY, True)
+        if (refusal or left_out) and not silent:
+            # written again and still not made: the answer's words tell of it as made, so only the
+            # app's line of what was not saved goes out
+            text, offered, acted = "", None, None
+            lost = self.t("change_part_reminders") if listed and not refusal.get("named") else ""
+            if left_out or lost:
+                what = ", ".join(x for x in (left_out, lost) if x)
+                tail.append(self.t("change_not_saved", what=what))
+        if refusal or (left_out and not silent):  # an answer nobody saw sets and cancels nothing
+            listed, check = [], False
         items: list[dict] = []
         cancels: list = []  # what a change that waits for a yes cancels, once it is made
         if listed:
@@ -2108,9 +2173,15 @@ class Bot:
                 automatic=automatic,
             )
         if silent:  # what the app made goes to the AI only; the chat reads only the AI's question
-            # only a line that asks goes out: the rest would tell of the fix
-            asks = [x for x in text.splitlines() if _asks(x)]
-            told = [x for x in text.splitlines() if x.strip() and not _asks(x)]
+            # only a line that asks goes out, or one that says what someone asked for cannot be done
+            # (context.NOT_DONE): the rest would tell of the fix
+            lines = [x.strip() for x in text.splitlines() if x.strip()]
+            asks = [
+                x.removeprefix(context.NOT_DONE).strip()
+                for x in lines
+                if _asks(x) or x.startswith(context.NOT_DONE)
+            ]
+            told = [x for x in lines if not (_asks(x) or x.startswith(context.NOT_DONE))]
             tail = [*(["\n".join(told)] if told else []), *tail]
             text = "\n".join(asks)
             if tail:
@@ -2800,6 +2871,17 @@ class Bot:
         return incoming
 
     # ------------------------------------------------------------- settings changes
+    def unfit(self, change: dict, asker: str | None, own: bool) -> str | None:
+        """Why the app would refuse a change that waits for a yes, before it is shown; None when
+        it can be shown."""
+        if asker is None and not own:
+            return "members only"
+        try:
+            proposal = changes.parse(change, self.data, asker)
+        except changes.ChangeError as e:
+            return str(e)
+        return UNREADABLE if self.describe(proposal, {"change": change}) is None else None
+
     async def propose(
         self,
         client,
@@ -2814,6 +2896,8 @@ class Bot:
         offered: list[dict] | tuple = (),
         quiet: bool = False,
         silent: bool = False,
+        refusal: dict | None = None,
+        reminders: bool = False,
     ) -> bool:
         """Make a change the person asked for at once; show one the AI came up with on its own and
         wait for a yes from the person it answered. In the bot's own turn (the morning plan check:
@@ -2824,7 +2908,9 @@ class Bot:
         that answer still waiting for the same yes (changes.merge) instead of replacing it.
         offered: the reminders the same answer offers, which the checkup counts as set. quiet: the
         bot's own turn, whose change nobody asked for: one that cannot be made is told only to the
-        AI, never to the chat. True when the change is made now."""
+        AI, never to the chat. refusal: filled with why the app did not make it (refused), `final`
+        when writing it again would not help. reminders: the answer sets or cancels some, which
+        fall with a change that is not made (not_saved). True when the change is made now."""
         t = self.t
         own = asker is None and user_id is None and chat_id < 0
         if merge and isinstance(change, dict):
@@ -2835,6 +2921,8 @@ class Bot:
                 change = changes.merge(waiting[-1]["change"], change)
                 cancels = [*waiting[-1].get("cancels", []), *(cancels or [])]
         pending = {"change": change, "asker": asker, "chat": chat_id}
+        if refusal is not None:
+            pending |= {"refusal": refusal, "reminders": reminders}
 
         async def say(text: str) -> None:
             if tail is None:
@@ -2846,6 +2934,7 @@ class Bot:
             await say(self.refused(pending, change))
             return False
         if asker is None and not own:
+            pending.get("refusal", {}).update(why="members only", final=True)
             await say(t("change_members_only"))
             return False
         try:
@@ -2862,7 +2951,7 @@ class Bot:
             before = await self.problem_keys(offered)
             line = await self.apply(item, asked=True)
             # the bot's own turn making its change at once: a refusal is the AI's to hear only
-            if item.get("applied") or not (quiet and self.direct):
+            if item.get("applied") or item.get("half") or not (quiet and self.direct):
                 await say(line)
             if item.get("applied"):
                 # a change still waiting for a yes on what this one just set is outdated now,
@@ -3413,7 +3502,33 @@ class Bot:
         """Make a change and say what came of it, in one line naming what it touched and the page
         that shows it (changes.summary), never the values. Settings and recipes are one git commit
         in the data repo; menu changes are written under state/. asked: nobody saw the change yet;
-        the field by field lines go into the commit either way."""
+        the field by field lines go into the commit either way. One change at a time, from its
+        first check to its last write: another one in between would make half of it wrong. A stop
+        waits for it too: a commit goes on in its thread, so the rest of the change must follow."""
+        work = asyncio.create_task(self._apply(pending, asked))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.wait([work])
+            if pending.get("chat") is not None and not work.cancelled() and not work.exception():
+                self.quiet(pending["chat"], work.result())  # nobody is left to say it
+            raise
+
+    async def _apply(self, pending: dict, asked: bool) -> str:
+        async with self.writing:
+            return await self._make(pending, asked)
+
+    def _store(self, proposal: changes.Proposal, who: str | None) -> None:
+        """The pantry and what was done of a step, in the database: all of it or none."""
+        db = self.state.db
+        with db.whole():
+            if proposal.pantry:
+                pantry.correct(self.data, db, proposal.pantry)
+            # what someone said in words of a step, as its buttons would store it
+            for key, state in proposal.tasks.items():
+                db.mark_task(key, state, who)
+
+    async def _make(self, pending: dict, asked: bool) -> str:
         t = self.t
         try:
             # the data may have moved on since the proposal
@@ -3437,7 +3552,18 @@ class Bot:
             gone = sorted(set(proposal.tasks) - known)
             if gone:
                 return self.refused(pending, f"no task {', '.join(gone)}; use the keys under Tasks")
-        out, sha = [], None
+        out, sha, fresh = [], None, True
+
+        def half(made: changes.Proposal, *left: str) -> str:
+            """Only part of the change was saved before the rest broke: says which part is in and
+            which is not. Never tried again: a second try would make the first part twice."""
+            pending.get("refusal", {}).update(why="only part was saved", final=True)
+            pending["half"] = True
+            rest = {k: v for k, v in pending["change"].items() if k in left}
+            done = changes.summary(made, self.data, t)
+            return "\n".join([done, *out, self.not_saved(pending, rest)])
+
+        author = pending.get("author", "person")
         retired = changes.retired(proposal, self.data)
         if (
             proposal.edits
@@ -3449,6 +3575,8 @@ class Bot:
             token = os.environ.get("SMP_GIT_WRITE_TOKEN", "")
             if not token:
                 by_hand = t("change_manual") + "\n\n" + "\n".join(changes.manual(proposal))
+                # nothing the AI writes again would save it: only the lines to copy go out
+                pending.get("refusal", {}).update(why="no token to save files", final=True)
                 # what is at home of a food the data does not have yet waits for that food: its
                 # lot would belong to no ingredient
                 later = [iid for iid in proposal.pantry if iid in proposal.ingredients]
@@ -3456,6 +3584,10 @@ class Bot:
                     names = ", ".join(proposal.ingredients[i].get("name") or i for i in later)
                     by_hand += "\n\n" + t("change_manual_pantry", foods=names)
                     proposal.pantry = {k: v for k, v in proposal.pantry.items() if k not in later}
+                # what is told as done below is only what the app can save without the token
+                proposal = replace(
+                    proposal, edits=[], recipe=None, recipes={}, notes=[], ingredients={}
+                )
                 if not (proposal.plan or proposal.pantry or proposal.tasks):
                     return by_hand
                 out.append(by_hand)
@@ -3470,24 +3602,40 @@ class Bot:
                     f"chat: {subject[:120]}\n\nAsked by {pending.get('name', '?')} in the chat"
                     f"{how}.\n\n" + "\n".join(saved) + "\n"
                 )
+                rehearsal = None
+                if proposal.plan:  # all or nothing: the menu is written after the commit
+                    rehearsal = partial(
+                        changes.rehearse, self.data, proposal, self.state.today(), author
+                    )
                 try:
-                    async with self.writing:
-                        sha = await asyncio.to_thread(
-                            changes.apply, self.data.root, proposal, message, token
-                        )
+                    sha = await asyncio.to_thread(
+                        changes.apply, self.data.root, proposal, message, token, rehearsal
+                    )
+                    try:
                         await asyncio.to_thread(self.state.reload)
+                    except Exception as e:  # noqa: BLE001  saved all the same: the next sync loads it
+                        log.warning("reload after a saved change failed: %s", safe(e))
+                        fresh = False
                 except changes.ChangeError as e:
                     log.warning("settings change failed: %s", e)
+                    if isinstance(e, changes.GitError):  # no other change would go through either
+                        pending.get("refusal", {})["final"] = True
                     return self.refused(pending, e, saving=True)
                 except Exception as e:  # noqa: BLE001
                     log.warning("settings change failed: %s", safe(e))
+                    pending.get("refusal", {})["final"] = True  # broken, not refused: no second try
                     return self.refused(pending, type(e).__name__, saving=True)
                 log.info("change saved as %s", sha)
         if retired and sha:
             # the recipe left a meal: the days already planned from tomorrow on lose it too
             try:
                 start = self.state.today() + dt.timedelta(days=1)
-                n = await asyncio.to_thread(menu.retire, self.data, retired, start)
+                # on data that could not be read again, the menu would be drawn as before the change
+                n = (
+                    await asyncio.to_thread(menu.retire, self.data, retired, start)
+                    if fresh
+                    else None
+                )
             except Exception as e:  # noqa: BLE001  the recipe is saved; the plan keeps it for now
                 log.warning("replacing a retired recipe failed: %s", safe(e))
                 n = None
@@ -3495,26 +3643,32 @@ class Bot:
                 out.append(t("recipe_replan_failed"))
             elif n:
                 out.append(t("recipe_replanned", n=n))
+        if proposal.plan and not fresh:
+            return half(replace(proposal, plan=[], pantry={}, tasks={}), *AUTO_KEYS)
         if proposal.plan:
             try:
-                async with self.writing:
-                    await asyncio.to_thread(
-                        menu.apply,
-                        self.data,
-                        proposal.plan,
-                        self.state.today(),
-                        pending.get("author", "person"),
-                    )
-            except menu.MenuError as e:
-                return "\n".join([*out, self.refused(pending, e)])
+                await asyncio.to_thread(
+                    menu.apply, self.data, proposal.plan, self.state.today(), author
+                )
             except Exception as e:  # noqa: BLE001
-                log.warning("menu change failed: %s", safe(e))
-                return "\n".join([*out, self.refused(pending, type(e).__name__, saving=True)])
-        if proposal.pantry:  # the database, like the menu: no token needed
-            await asyncio.to_thread(pantry.correct, self.data, self.state.db, proposal.pantry)
-        if proposal.tasks:  # what someone said in words of a step, as its buttons would store it
-            for key, state in proposal.tasks.items():
-                self.state.db.mark_task(key, state, pending.get("asker"))
+                known = isinstance(e, menu.MenuError)
+                if not known:
+                    log.warning("menu change failed: %s", safe(e))
+                    pending.get("refusal", {})["final"] = True
+                line = self.refused(pending, e if known else type(e).__name__, saving=not known)
+                if sha:  # the files are saved all the same: say so, and what was not
+                    return half(replace(proposal, plan=[], pantry={}, tasks={}), *AUTO_KEYS)
+                return "\n".join([*out, line])
+        try:
+            if proposal.pantry or proposal.tasks:  # like the menu: no token needed
+                await asyncio.to_thread(self._store, proposal, pending.get("asker"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("saving the pantry or a step failed: %s", safe(e))
+            pending.get("refusal", {})["final"] = True
+            line = self.refused(pending, type(e).__name__, saving=True)
+            if sha or proposal.plan:
+                return half(replace(proposal, pantry={}, tasks={}), "pantry", "tasks")
+            return "\n".join([*out, line])
         if sha or proposal.plan or proposal.pantry or proposal.tasks:
             done = changes.summary(proposal, self.data, t)
             link = self.change_link(proposal)
@@ -3546,13 +3700,31 @@ class Bot:
 
     def refused(self, pending: dict, error, saving: bool = False) -> str:
         """What the chat reads when a change could not be made: a plain line in the household's
-        language. The reason (often the app's own words, in English) goes only to the AI, through
-        the chat's record, so it can fix the change in the next answer."""
+        language, naming what was not saved. The reason (often the app's own words, in English)
+        goes only to the AI, through the chat's record, so it can fix the change in the next
+        answer."""
         chat = pending.get("chat")
         if chat is not None:
-            self.state.db.add_chat(chat, "assistant", None, f"[the change was refused: {error}]")
+            also = "; nor were its reminders set or cancelled" if pending.get("reminders") else ""
+            note = f"[the change was refused: {error}{also}]"
+            self.state.db.add_chat(chat, "assistant", None, note)
         log.info("change refused: %s", error)
-        return self.t("change_failed" if saving else "change_invalid")
+        if "refusal" in pending:
+            pending["refusal"]["why"] = str(error)
+        line = self.t("change_failed" if saving else "change_invalid")
+        what = self.not_saved(pending, pending.get("change"))
+        return f"{what} {line}" if what else line
+
+    def not_saved(self, pending: dict, raw) -> str:
+        """The line that names what was not saved of a change block; "" when nothing of it can be
+        named. The answer's reminders fall with it: they were written for a change nobody made."""
+        what = changes.unsaved(raw, self.data, self.t)
+        if pending.get("reminders"):
+            what = ", ".join(
+                [what or self.t("change_part_unnamed"), self.t("change_part_reminders")]
+            )
+            pending.get("refusal", {})["named"] = True
+        return self.t("change_not_saved", what=what) if what else ""
 
     # ------------------------------------------------------------- proposals
     async def offer(self, client, chat_id, reply_to, asker, user_id, proposal: dict) -> None:
@@ -3835,6 +4007,8 @@ class Bot:
             with self.qlock:
                 self.queues.pop(chat_id, None)
                 self.queued(chat_id)
+            self.unmade.pop(chat_id, None)
+            self.recorded.pop(chat_id, None)
             self.again.discard(chat_id)
         if conv.get("id"):
             try:
@@ -5030,7 +5204,7 @@ class Bot:
         if not live and not any(waiting.values()):
             return
         before = await self.problem_keys()
-        refusal = {t("change_invalid"), t("change_failed")}
+        refusal = (t("change_invalid"), t("change_failed"))
         said: dict[int, list[str]] = {}
         # chats where only reminders were set: nothing to say there, still checked
         quiet: set[int] = set()
@@ -5050,7 +5224,7 @@ class Bot:
                     gone = self.cancel_reminders(chat, item["cancels"], None, True)
                     if gone:
                         self.quiet(chat, "\n".join(gone))
-                elif not item.get("applied") and line in refusal:
+                elif not item.get("applied") and line.endswith(refusal):
                     line = t("auto_accept_dropped")
                 label = t("auto_accept_label") if item.get("applied") else None
                 await self.unbutton(client, chat, item.get("msg"), label)
@@ -5988,9 +6162,20 @@ UNSENT = (
 )
 
 
-def _unsent(fresh: list[dict]) -> dict:
+# the same, for an answer whose change the app did not make
+UNMADE = (
+    "(bot) Your last answer was never sent: its change was not made ({why}). "
+    "Nobody saw it. Answer again now, in one message. Send a change that fits that reason, "
+    "or another way to do what they asked, or none. Nor was any reminder of that answer set or "
+    "cancelled: list again every one that still applies. Say in plain words what could not be saved, and "
+    "never that something is noted, saved or changed unless the change block of this answer does it."
+)
+AUTO_WHY = "nobody asked for this turn, so its change block takes only plan, pantry and tasks, never {keys}"
+
+
+def _unsent(fresh: list[dict], text: str = UNSENT) -> dict:
     """The line that tells a turn it rewrites an answer the chat never saw."""
-    return {"role": "user", "content": UNSENT, "ids": [], "ts": fresh[-1]["ts"] if fresh else None}
+    return {"role": "user", "content": text, "ids": [], "ts": fresh[-1]["ts"] if fresh else None}
 
 
 def _slot_key(rs: list[dict]) -> str:

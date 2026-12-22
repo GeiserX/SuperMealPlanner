@@ -173,7 +173,7 @@ def test_an_answer_in_words_is_stored_by_a_change_block_and_a_wrong_key_is_refus
     assert tasks.state(db, key) == tasks.UNKNOWN
     assert (
         answer({"tasks": {"cook:2020-01-01:pm": "done"}})
-        == "I couldn't make that change; nothing was changed."
+        == "Not saved: what was done. I couldn't make that change; nothing was changed."
     )
     assert tasks.state(db, "cook:2020-01-01:pm") == tasks.UNKNOWN
 

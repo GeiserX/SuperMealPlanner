@@ -63,7 +63,6 @@ import hashlib
 import json
 import logging
 import re
-import shutil
 import tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -330,14 +329,7 @@ def structural(
         before = {p.key for p in doctor.problems(data, db, today)}
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "data"
-        shutil.copytree(data.root, copy, ignore=shutil.ignore_patterns(".git", "state"))
-        for name in ("plans", "menu-undo", "paused.yaml"):
-            src = data.root / "state" / name
-            if src.is_dir():
-                shutil.copytree(src, copy / "state" / name)
-            elif src.exists():
-                (copy / "state").mkdir(exist_ok=True)
-                shutil.copy2(src, copy / "state" / name)
+        changes.stage(data.root, copy)
         sim = data
         for n, block in enumerate(blocks):
             try:

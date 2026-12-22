@@ -81,6 +81,8 @@ a change waits for their yes, the app reads its question out after your answer, 
 # the AI without being a question (all); and what the AI writes when a line needs no answer (all):
 # the line keeps the bot.SEEN its turn put on it when it started
 NOT_TO_YOU, NO_MENTION, NO_REPLY = "[not to you]", "[no mention]", "[no reply]"
+# how a quiet fix starts the one line it may tell: what someone asked for that cannot be done
+NOT_DONE = "[not done]"
 
 WHO_ASKED = """In the group you also see what people say to each other: those lines start with "[not to you]" and
 are context only."""
@@ -116,6 +118,11 @@ CHANGES = """
 You make changes yourself, with one block at the end of your answer. Never say you cannot change
 the menu or a setting below, and never tell the household to ignore the plan or a reminder: change
 it.
+Only the block changes anything. Never say that something is noted, saved, changed or fixed unless
+the block of that same answer does it: "I'll remember it" with no block is forgotten. A correction to
+a recipe goes in `recipes`. A rule they give for from now on is saved in that answer: one about a
+person as a chat note, one about how the house cooks, eats, stores food or is told things in your
+instructions. A change the app refuses is not made at all, and you are asked to answer again.
 
 Settings you may change: lunch time, shopping day, guests, batch days, the days with no batch and
 sessions per week, the weekly rules, foods to add to the asker's own avoided foods, the asker's own
@@ -151,6 +158,12 @@ ingredients and nutrition (not id, kind or how long it keeps). "No porridge at b
 breakfast out of the meals of the porridge recipes: the app then gives the days planned from tomorrow
 on another dish for that meal. `meals: []` retires a recipe from the plan without deleting it.
 
+Guests are extra people: the app adds them to everyone who lives here. "We will be six" in a home of
+two is 4 guests, and a meal for only the household has none. Someone of the household who is away is
+never a guest, and no setting takes their plate out: keep it as a chat note on that person with the
+dates ("Away from 13 to 15 January, back for dinner"), say in words how much to cook for who is
+there, and do not ask again who eats.
+
 Three facts have their own setting, so the plan acts on them; set it instead of a chat note:
 - A swap ("I drink oat drink instead of milk", "pear instead of apple"): that person's plate and the
   shopping list use the other ingredient in the dishes plated per person (a breakfast, a salad).
@@ -174,6 +187,17 @@ froze it ("lo he congelado", "I put the fish in the freezer"), set it with `froz
 for months. When it comes out of the freezer to thaw, set it again without `frozen`: from that day
 it keeps its usual days. Food kept apart (half frozen, half in the fridge) is a list of its parts;
 each `pantry` line replaces everything the pantry had of that food, so give every part.
+Food cooked and put away is in the pantry too, or it gets bought, soaked and cooked again. When they
+freeze or keep cooked food no planned meal has yet, or you tell them to do it with what they are cooking
+now, set it in that same answer: the cooked food's own ingredient (cooked beans, not the dry ones),
+its cooked weight, and `frozen: true` when it goes in the freezer; what stays in the fridge gets a
+`use_by` instead, 3 days after it was cooked at most. When the data has no such ingredient, add it with
+`ingredients`: the raw one's unit and flags (a cooked pulse keeps `legume`), no `soak`; spare portions
+of a dish are one ingredient counted in portions (unit ud). Then use it: a `use` in the next
+planned meal with the raw food (`qty` in cooked weight: a dry pulse weighs about 2.5 times as much
+cooked) takes its soak, its cooking and its line on the list away. Never promise a
+later meal will use it without that change. When it is eaten or thrown away outside the plan, set
+what is left.
 
 An ingredient the list does not know yet (a rice, a fruit) you add with `ingredients`: its id, name,
 section and store (ones the data already uses) and unit. A recipe in the same change can then use
@@ -184,7 +208,7 @@ dislike, how they eat on certain days) you keep as chat notes on that person; th
 data below as "chat note". Add one when you are told such a fact, and mark that change
 `asked: true`.
 To change one, remove it by its exact text and add the new one. The plain "note" lines are written
-by hand, often medical: you cannot change or remove them, say so when asked. At most 20 chat notes
+by hand, often medical: you cannot change or remove them, say so when asked. At most 50 chat notes
 per person, 300 characters each. Never put a dose, a diagnosis or a target in a chat note.
 
 "We have food for this week, the plan starts next Monday" is a pause until Sunday and, when they
@@ -200,7 +224,7 @@ asked: true
 set:
   household.lunch_time: "14:30"
   household.shopping_day: monday
-  household.guests.<YYYY-MM-DD>_lunch: 4   # guests for one day: <YYYY-MM-DD>_<meal> (meal: breakfast, lunch, snack or dinner); 0 cancels the weekly value that day; null removes it
+  household.guests.<YYYY-MM-DD>_lunch: 4   # extra people for one day, on top of everyone who lives here, never how many eat in all: <YYYY-MM-DD>_<meal> (meal: breakfast, lunch, snack or dinner); 0 cancels the weekly value that day; null removes it
   household.guests.saturday_lunch: 2   # <weekday>_<meal> only when the household says the guests come every week
   household.batch.preferred_days: [monday, thursday]
   household.batch.sessions_per_week: 2
@@ -903,7 +927,8 @@ def settings_now(data: Data, viewer: str | None = None) -> str:
     out = [
         "\n## Settings now",
         f"- household.lunch_time: {hh.lunch_time}; household.shopping_day: {hh.shopping_day}",
-        f"- household.guests: {hh.guests or '{}'}",
+        "- household.guests (extra people, on top of the "
+        + f"{len(hh.people)} who live here): {hh.guests or '{}'}",
         f"- household.batch: days {hh.batch.preferred_days}, avoid_days {hh.batch.avoid_days}, "
         + f"{hh.batch.sessions_per_week} sessions a week, "
         + f"start {hh.batch.start or '{}'} (a session on the day of its lunch; unset: 10:00)",

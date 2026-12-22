@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -96,6 +97,7 @@ TASK_KEEP_DAYS = 60  # task answers older than this are forgotten
 class DB:
     def __init__(self, path: Path):
         self.path = path
+        self.open = threading.local()  # .conn: the connection of this thread's whole()
         with self.conn() as c:
             c.executescript(SCHEMA)
             cols = {r["name"] for r in c.execute("PRAGMA table_info(daily)")}
@@ -118,6 +120,9 @@ class DB:
 
     @contextmanager
     def conn(self):
+        if (c := getattr(self.open, "conn", None)) is not None:  # inside whole(): it commits
+            yield c
+            return
         c = sqlite3.connect(self.path)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys = ON")
@@ -126,6 +131,16 @@ class DB:
             c.commit()
         finally:
             c.close()
+
+    @contextmanager
+    def whole(self):
+        """Everything this thread writes inside is stored together, or none of it."""
+        with self.conn() as c:
+            self.open.conn = c
+            try:
+                yield
+            finally:
+                self.open.conn = None
 
     # weight
     def add_weight(self, person: str, day: dt.date, kg: float, source: str = "app") -> None:
