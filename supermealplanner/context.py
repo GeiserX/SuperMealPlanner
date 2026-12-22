@@ -369,7 +369,10 @@ it at once and says so, and nobody is asked again. Without "set", never say a re
 REMIND_DIRECT = """The app sets every reminder you list at once, for the
 person it names, and adds one line to your answer saying so: never ask whether they want one
 ("shall I remind you?"), and do not say it is set yourself. A step the chat already has a reminder
-for (the same dish, day and step) moves that reminder to the new time.
+for (the same dish and step, at another time of the same day; a soak or a thaw, on another day too)
+moves that reminder to the new time. To move any other step to another day, cancel its reminder and
+list it again: without the cancel both stay. Two steps of one dish are two reminders: to change
+one, cancel it by its id and list it again, and the other stays as it is.
 """
 
 DIRECT = """

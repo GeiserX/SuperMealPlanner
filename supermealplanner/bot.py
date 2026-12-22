@@ -4793,9 +4793,12 @@ class Bot:
         cancels = self._sound_cancels(listed, items)
         cancels, items, said = self.reword(chat_id, cancels, items, uid, member, auto)
         done += said
+        mine = {r["id"]: r for r in db.reminders(chat_id)}
+        old = [mine[rid] for rid in cancels if rid in mine]
         done += self.cancel_reminders(chat_id, cancels, uid, member)
         if self.direct:  # nothing is offered: each one is set now, as a tap on «here» sets it
-            done += self.move_same_steps(chat_id, items, uid, member)
+            gone = [r for r in old if (db.reminder(r["id"]) or r)["state"] == "cancelled"]
+            done += self.move_same_steps(chat_id, items, uid, member, gone)
             for r in items:
                 r["set"] = True
             # an offer still open in the chat is retired: nothing waits for a tap any more
@@ -4828,23 +4831,33 @@ class Bot:
             await self.checkup(client, chat_id, before, reply_to, tail, offering, not automatic)
         return [r for r in items if not ((uid or self.direct) and r.get("set"))]
 
-    def move_same_steps(self, chat_id: int, items: list[dict], uid, member: bool) -> list[str]:
-        """bot.ask_first off: a listed reminder for a step the chat already has pending (the same
-        dish, day and kind, or the same words: _same_step) moves that one to its time and words
-        instead of a second one beside it. Takes those out of `items`; what it says of each."""
+    def move_same_steps(
+        self, chat_id: int, items: list[dict], uid, member: bool, gone: list[dict] | tuple = ()
+    ) -> list[str]:
+        """bot.ask_first off: a listed reminder for a step the chat already has pending
+        (_moves) moves that one, the nearest in time, to its time and words instead of a second
+        one beside it. gone: the ones the same answer cancelled; a listed reminder that takes the
+        place of one of those moves no other. Takes the moved ones out of `items`; what it says
+        of each."""
         db, said, taken = self.state.db, [], set()
         for r in list(items):
-            old = next(
-                (
-                    o
-                    for o in db.reminders(chat_id)
-                    if o["id"] not in taken and (member or uid == o["by"]) and self._same_step(o, r)
-                ),
-                None,
-            )
-            if old is None:
+            found = [
+                o
+                for o in [*db.reminders(chat_id), *gone]
+                if o["id"] not in taken and (member or uid == o["by"]) and self._moves(o, r)
+            ]
+            if not found:
                 continue
+            cancelled = {o["id"] for o in gone}
+
+            def rank(o: dict, r: dict = r, cancelled: set = cancelled) -> tuple:
+                away = abs(o["at"] - r["at"])
+                return away >= 60, o["id"] not in cancelled, away
+
+            old = min(found, key=rank)
             taken.add(old["id"])
+            if old["id"] in cancelled:
+                continue
             items.remove(r)
             if abs(old["at"] - r["at"]) < 60 and _same_words(old["text"]) == _same_words(r["text"]):
                 at = dt.datetime.fromtimestamp(old["at"], self._zone())
@@ -4942,12 +4955,20 @@ class Bot:
         old = [o for o in live if o.get("chat") == chat_id]
         stay, edited = [], []
         if correction:
-            for o in old:
-                gone = [
+            given = []  # what each corrected step takes the place of: the nearest one, no other
+            for n in items:
+                open_ = [
                     r
+                    for o in old
                     for r in o.get("items") or []
-                    if not r.get("done") and any(self._same_step(r, n) for n in items)
+                    if not r.get("done")
+                    and not any(r is x for x in given)
+                    and self._same_step(r, n)
                 ]
+                if open_:
+                    given.append(min(open_, key=lambda r, n=n: abs(r["at"] - n["at"])))
+            for o in old:
+                gone = [r for r in o.get("items") or [] if any(r is x for x in given)]
                 for r in gone:
                     r["done"] = "replaced"
                 if any(not r.get("done") for r in o.get("items") or []):
@@ -4974,6 +4995,16 @@ class Bot:
             return " ".join(str(r.get("text") or "").lower().split())
 
         return words(a) == words(b)
+
+    def _moves(self, old: dict, new: dict) -> bool:
+        """A new reminder that is a pending one at another time: the same step (_same_step), on
+        the same day. A dish can take two steps of a kind (its tray made ready the night before,
+        baked the next day), and one never takes the other's place. A soak or a thaw happens once,
+        so it moves to another day too."""
+        zone = self._zone()
+        days = {dt.datetime.fromtimestamp(r["at"], zone).date() for r in (old, new)}
+        once = new.get("recipe") and new.get("kind") in (*doctor.SOAKS, "thaw")
+        return self._same_step(old, new) and bool(once or len(days) == 1)
 
     async def retire_offer(self, client, offer: dict) -> None:
         """A replaced offer leaves the chat: a message of its own is deleted, an answer that
