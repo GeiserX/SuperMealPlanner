@@ -145,14 +145,17 @@ def _section(lines: list, order: list[str], times: dict[str, str]) -> list[dict]
     ]
 
 
-def _ticks(db, m: dt.date) -> dict:
+def _ticks(state, m: dt.date, reopened=None) -> dict:
     """The week's ticks: the ids sorted (as ever), in tick order, and when each was ticked."""
-    order = db.tick_order(m)
+    db = state.db
+    if reopened is None:
+        reopened = pantry.shortfalls(state.data, db, m, state.today())
+    order = [i for i in db.tick_order(m) if i not in reopened]
     return {
         "monday": m.isoformat(),
         "ticked": sorted(order),
         "ticked_order": order,
-        "ticked_at": db.tick_times(m),
+        "ticked_at": {i: at for i, at in db.tick_times(m).items() if i in order},
     }
 
 
@@ -518,7 +521,7 @@ def router(state) -> APIRouter:
             if plans.shops(m)
             else None
         )
-        ticks = _ticks(state.db, m)
+        ticks = _ticks(state, m, shop.reopened if shop else set())
         return {
             "monday": m.isoformat(),
             "view": store,
@@ -555,7 +558,7 @@ def router(state) -> APIRouter:
         """Only the week's ticks: cheap enough for an open list to ask every few seconds, so a tick
         made on another phone or on the web page shows without reloading the whole list."""
         device(request)
-        return {"ok": True} | _ticks(state.db, _monday(_day(d, state.today())))
+        return {"ok": True} | _ticks(state, _monday(_day(d, state.today())))
 
     @api.post("/list/tick")
     def tick(body: dict, request: Request):
@@ -567,8 +570,8 @@ def router(state) -> APIRouter:
         if ingredient not in state.data.ingredients:
             raise HTTPException(400, "unknown ingredient")
         m = _monday(_day(body.get("d"), state.today()))
-        pantry.tick(state.data, state.db, m, ingredient, bool(body.get("on", True)))
-        return {"ok": True} | _ticks(state.db, m)
+        pantry.tick(state.data, state.db, m, ingredient, bool(body.get("on", True)), state.now())
+        return {"ok": True} | _ticks(state, m)
 
     @api.post("/list/have")
     def have(body: dict, request: Request):

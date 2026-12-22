@@ -738,7 +738,7 @@ def list_now(data: Data, db: DB, today: dt.date) -> list[str]:
     if not plans.shops(monday):
         return []
     shop = shopping_list(data, db, plans, monday, today=today)
-    ticked = db.ticked(monday)
+    ticked = db.ticked(monday) - shop.reopened
     head = "\n## Shopping list this week (bought = ticked on the list; after a shop, what is still "
     out = [head + "to buy was not found or not bought yet)"]
     for s in shop.stores:

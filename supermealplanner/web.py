@@ -375,7 +375,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 monday=m,
                 shop=shop,
                 store=store,
-                ticked=state.db.tick_order(m),
+                ticked=[i for i in state.db.tick_order(m) if not shop or i not in shop.reopened],
                 ticked_last=ticked_last,
                 pantry=pantry.now(state.data, state.db, state.today()),
                 one_day=dt.timedelta(days=1),
@@ -397,7 +397,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             m = monday(dt.date.fromisoformat(week))
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
-        pantry.tick(state.data, state.db, m, item, on == "1")
+        pantry.tick(state.data, state.db, m, item, on == "1", state.now())
         return JSONResponse({"ok": True})
 
     @app.post("/list/have")

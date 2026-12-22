@@ -150,3 +150,90 @@ def test_container_storage_overrides_free_text(kitchen):
             assert "Ignore any storage advice in the steps" in page
             assert page.index("Ignore any storage advice") < page.index("Freeze leftovers.")
             assert storage in page.lower()
+
+
+def test_old_tick_reopens_only_the_difference_and_undo_keeps_original(data_dir, data):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from supermealplanner import context, pantry
+
+    from .test_app_api import auth, pair
+
+    # Before 0.42 the pantry had no use_by or frozen columns. No tick timestamp either.
+    at = dt.datetime.combine(COOK, dt.time(10), dt.UTC)
+    with closing(sqlite3.connect(data.state / "supermealplanner.db")) as old, old:
+        old.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        old.execute(
+            "INSERT INTO kv VALUES ('shop.ticked', ?)", (json.dumps({str(COOK): ["yogur"]}),)
+        )
+        old.execute(
+            "CREATE TABLE pantry (id INTEGER PRIMARY KEY AUTOINCREMENT, ingredient TEXT NOT NULL, qty REAL NOT NULL, at TEXT NOT NULL, source TEXT NOT NULL, week TEXT)"
+        )
+        old.execute(
+            "INSERT INTO pantry VALUES (NULL, 'yogur', 1500, ?, 'tick', ?)",
+            (at.isoformat(), str(COOK)),
+        )
+    app, plan = example(data_dir)
+    client, state = TestClient(app), app.state.smp
+    db = state.db
+    before = db.lots()
+    headers = auth(pair(client, data_dir)["token"])
+    url = f"/list?d={COOK}"
+    checked = 'data-item="yogur" checked'
+    assert checked in client.get(url).text
+    state.data.household.guests[f"{SECOND}_breakfast"] = 2
+    assert checked not in client.get(url).text
+    assert "to buy" in next(s for s in context.list_now(state.data, db, FIRST) if "[yogur]" in s)
+    for endpoint in ("list", "list/ticks"):
+        assert (
+            "yogur"
+            not in client.get(f"/api/v1/{endpoint}?d={COOK}", headers=headers).json()["ticked"]
+        )
+    from supermealplanner.portions import needs
+
+    short = needs(state.data, db, plan, COOK)["yogur"] - 1500
+    lines = client.get("/api/v1" + url, headers=headers).json()["stores"]
+    item = next(
+        x
+        for s in lines
+        for sec in s["sections"]
+        for x in sec["lines"]
+        if x["ingredient"] == "yogur"
+    )
+    assert not item["ticked"] and item["qty"] == round(short, 2)
+    state.data.household.guests.clear()
+    assert checked in client.get(url).text
+    state.data.household.guests[f"{SECOND}_breakfast"] = 2
+    for _ in range(2):
+        client.post("/list/tick", data={"item": "yogur", "week": str(COOK)})
+    assert checked in client.get(url).text and len(db.lots()) == 2
+    assert short <= db.lots()[-1]["qty"] < short + 10
+    for _ in range(2):
+        client.post("/list/tick", data={"item": "yogur", "week": str(COOK), "on": "0"})
+    assert db.lots() == before and checked not in client.get(url).text
+    assert "yogur" in {i.id for i, _ in pantry.unbought(state.data, db, plan, SECOND)}
+
+
+def test_expiring_tick_only_covers_uses_before_expiry(kitchen):
+    from supermealplanner.portions import shopping_list
+
+    client, state, plan = kitchen
+    state.data.ingredients["yogur"].keeps_days = 1
+    at = dt.datetime.combine(FIRST, dt.time(10), dt.UTC)
+    state.db.tick(COOK, "yogur", True, at)
+    state.db.add_lot("yogur", 2000, at, "tick", COOK)
+    page = client.get(f"/list?d={COOK}").text
+    assert 'data-item="yogur" checked' not in page
+    shop = shopping_list(state.data, state.db, plan, COOK, today=FIRST)
+    assert (
+        600 < next(x.qty for s in shop.stores for x in s.lines if x.ingredient.id == "yogur") < 800
+    )
+    assert "Buy from Wednesday 8 Jan" in page
+    client.post("/list/tick", data={"item": "yogur", "week": str(COOK)})
+    assert len(state.db.lots()) == 1
+    state.now = lambda: dt.datetime.combine(SECOND, dt.time(10))
+    client.post("/list/tick", data={"item": "yogur", "week": str(COOK)})
+    assert len(state.db.lots()) == 2
+    assert 'data-item="yogur" checked' in client.get(f"/list?d={COOK}").text

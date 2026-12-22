@@ -568,14 +568,15 @@ class DB:
         week: dt.date | None = None,
         use_by: dt.date | None = None,
         frozen: bool = False,
+        append: bool = False,
     ) -> None:
-        """A tick's entry replaces that week's earlier one for the ingredient. use_by: the last day
+        """A top-up appends to the earlier tick, preserving each purchase date. use_by: the last day
         it is good, from its label; frozen: it is in the freezer. An entry a later 'set' of its
         ingredient replaced is dropped, and so are entries older than PANTRY_DAYS, so the table
         never grows, except those of an ingredient with one still good: a frozen one within
         FROZEN_DAYS, or one whose use_by has not passed."""
         with self.conn() as c:
-            if week is not None:
+            if week is not None and not append:
                 c.execute(
                     "DELETE FROM pantry WHERE source='tick' AND week=? AND ingredient=?",
                     (week.isoformat(), ingredient),
@@ -613,12 +614,16 @@ class DB:
                 ),
             )
 
-    def drop_tick_lot(self, week: dt.date, ingredient: str) -> None:
+    def drop_tick_lot(self, week: dt.date, ingredient: str) -> dt.datetime | None:
+        """Undo the last purchase only, restoring the preceding tick's time if any."""
         with self.conn() as c:
-            c.execute(
-                "DELETE FROM pantry WHERE source='tick' AND week=? AND ingredient=?",
+            rows = c.execute(
+                "SELECT id, at FROM pantry WHERE source='tick' AND week=? AND ingredient=? ORDER BY id DESC LIMIT 2",
                 (week.isoformat(), ingredient),
-            )
+            ).fetchall()
+            if rows:
+                c.execute("DELETE FROM pantry WHERE id=?", (rows[0]["id"],))
+            return dt.datetime.fromisoformat(rows[1]["at"]) if len(rows) > 1 else None
 
     def drop_set_at(self, ingredient: str, at: dt.datetime) -> None:
         """A new statement about an ingredient replaces one made in the same second: the parts of

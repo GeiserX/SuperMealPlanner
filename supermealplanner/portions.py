@@ -282,6 +282,7 @@ class ShopLine:
     qty: float
     locale: str = "en"
     pick: object | None = None  # stores.Pick for the store being shown
+    buy_from: dt.date | None = None
     alternative: object | None = None  # stores.Pick at the alternative store
 
     @property
@@ -320,6 +321,7 @@ class Shopping:
     views: list[tuple[str, str]]  # (store id, label) the user can switch to
     labels: dict[str, str] = field(default_factory=dict)
     have: list[Ingredient] = field(default_factory=list)  # needed, but already at home
+    reopened: set[str] = field(default_factory=set)
     stocked: list[Ingredient] = field(default_factory=list)  # needed, the pantry has enough
 
 
@@ -458,6 +460,15 @@ def ingredients_of(data: Data, servings: dict[str, dict[str, float]]) -> dict[st
     return need
 
 
+def purchase_window(ing, missing, today):
+    """Buy only what will keep until use. If none would, show the next shopping date."""
+    if not ing.keeps_days:
+        return sum(missing.values()), None
+    first = max(today, min(missing) - dt.timedelta(days=ing.keeps_days - 1))
+    qty = sum(q for d, q in missing.items() if (d - first).days < ing.keeps_days)
+    return qty, first if first > today else None
+
+
 def shopping_list(
     data: Data,
     db: DB,
@@ -493,10 +504,13 @@ def shopping_list(
     at_home = holding(data, db, today or monday, last_use(data, db, plans, monday))
     have: list[Ingredient] = []
     stocked: list[Ingredient] = []
+    missing = {}
     if today is not None:
-        from .pantry import Walk, covered
+        from .pantry import Walk, covered, shortfalls
 
-        in_pantry = covered(data, db, monday, today, Walk(data, db, plans))
+        replay = Walk(data, db, plans)
+        in_pantry = covered(data, db, monday, today, replay)
+        missing = shortfalls(data, db, monday, today, replay)
     else:
         in_pantry = set()
     for iid, q in sorted(
@@ -509,8 +523,11 @@ def shopping_list(
         if iid in in_pantry:
             stocked.append(ing)
             continue
+        buy_from = None
+        if iid in missing:
+            q, buy_from = purchase_window(ing, missing[iid], today)
         store = view or ing.store
-        line = ShopLine(ing, q, data.locale)
+        line = ShopLine(ing, q, data.locale, buy_from=buy_from)
         if store in cats:
             line.pick = pick(cats[store], iid, q, ing.unit)
         for a in alt_ids:
@@ -537,7 +554,13 @@ def shopping_list(
         stores.append(sl)
     views = [(sid, labels.get(sid, sid)) for sid in cats]
     return Shopping(
-        view=view, stores=stores, views=views, labels=labels, have=have, stocked=stocked
+        view=view,
+        stores=stores,
+        reopened=set(missing),
+        views=views,
+        labels=labels,
+        have=have,
+        stocked=stocked,
     )
 
 

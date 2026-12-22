@@ -35,7 +35,7 @@ from zoneinfo import ZoneInfo
 from .db import DB, FROZEN_DAYS
 from .model import WEEKDAYS, Data, Ingredient, Recipe
 from .planner import Plans
-from .portions import fmt_qty, ingredients_of, needs, servings_on
+from .portions import fmt_qty, ingredients_of, needs, purchase_window, servings_on
 from .targets import current_kcal
 
 EPS = 1e-6
@@ -159,7 +159,7 @@ class Walk:
         return self._uses[d]
 
     def run(
-        self, until: dt.date, skip_from: dt.date | None = None
+        self, until: dt.date, skip_from: dt.date | None = None, *, shortages=None, start=dt.date.min
     ) -> tuple[dict[str, list[Lot]], list[tuple[Lot, dt.date]]]:
         """The lots left on day `until` (everything that came in up to that day, the cooking of the
         days before it taken out) and the lots that went off on the way with food left, with the
@@ -193,6 +193,8 @@ class Walk:
                         q -= take
                         if q <= EPS:
                             break
+                    if shortages is not None and d >= start and q > EPS:
+                        shortages.setdefault(iid, {})[d] = q
                 for lot in [x for x in today if x.late]:
                     self._put(stock, lot)
             stock = {k: [x for x in v if x.qty > EPS] for k, v in stock.items()}
@@ -260,6 +262,23 @@ def covered(
     return out
 
 
+def shortfalls(data, db, monday, today, walk=None) -> dict[str, dict[dt.date, float]]:
+    """Reopen only the unmet balance of recorded purchases. Old ticks with no lot
+    have no known quantity. Replay in cooking order so an early use can beat expiry."""
+    start, end = max(monday, today), monday + dt.timedelta(days=7)
+    ticked = db.ticked(monday)
+    if start >= end or not ticked:
+        return {}
+    bought = {
+        x["ingredient"] for x in db.lots() if x["week"] == str(monday) and x["source"] == "tick"
+    }
+    if not bought:
+        return {}
+    missing = {}
+    (walk or Walk(data, db)).run(end, skip_from=end, shortages=missing, start=start)
+    return {i: missing[i] for i in ticked & bought & missing.keys()}
+
+
 def unbought(data: Data, db: DB, plan, day: dt.date) -> list[tuple[Ingredient, Recipe]]:
     """What a dish of `day` needs that its week's list still asks for, unticked, once that week's
     shopping day has passed, and that the pantry does not hold enough of for that day's cooking:
@@ -274,7 +293,9 @@ def unbought(data: Data, db: DB, plan, day: dt.date) -> list[tuple[Ingredient, R
         return []
     plans = Plans.of(data, plan)
     shop = shopping_list(data, db, plans, monday, today=day)
-    asked = {x.ingredient.id for s in shop.stores for x in s.lines} - db.ticked(monday)
+    asked = {x.ingredient.id for s in shop.stores for x in s.lines} - (
+        db.ticked(monday) - shop.reopened
+    )
     asked -= at_home(data, db, day)
     walk = Walk(data, db, plans)
     stock, _ = walk.run(day)
@@ -313,14 +334,14 @@ def going_off(
     return [(lot, d) for (iid, d), lot in left.items() if lot.qty + EPS >= serving.get(iid, 0) / 2]
 
 
-def bought(data: Data, db: DB, monday: dt.date, iid: str) -> float | None:
+def bought(data: Data, db: DB, monday: dt.date, iid: str, need=None) -> float | None:
     """What a tick on a week's list line brings in: the packs (or kilos) the store's catalogue
     sells for it, else the line's amount as the list rounds it. None when the week's list does not
     have that ingredient."""
     from .stores import catalogs, pick
 
-    plans = Plans(data)
-    need = needs(data, db, plans, monday).get(iid)  # every plan's cooking that week
+    if need is None:
+        need = needs(data, db, Plans(data), monday).get(iid)  # every plan's cooking that week
     if not need:
         return None
     ing = data.ingredients[iid]
@@ -337,15 +358,26 @@ def tick(
     """A tick on a week's list, from the web page or a phone: the list keeps it, and the pantry
     gets what it bought. Unticking takes it out of the pantry again. A tick that changes nothing (a
     phone retrying) leaves both alone, so the purchase keeps its day and what cooking took from it."""
-    if on == (iid in db.ticked(monday)):
-        return
     at = at or dt.datetime.now(dt.UTC)
-    db.tick(monday, iid, on, at)
-    qty = bought(data, db, monday, iid) if on else None
-    if qty:
-        db.add_lot(iid, qty, at, "tick", monday)
+    today = at.astimezone(ZoneInfo(data.household.timezone)).date()
+    ticked = iid in db.ticked(monday)
+    missing = shortfalls(data, db, monday, today).get(iid) if ticked else None
+    if on == (ticked and not missing):
+        return
+    if on:
+        need = None
+        if missing:
+            # A retry cannot buy a second lot for a day after this one would expire.
+            need, later = purchase_window(data.ingredients[iid], missing, today)
+            if later:
+                return
+        qty = bought(data, db, monday, iid, need)
+        if qty:
+            db.add_lot(iid, qty, at, "tick", monday, append=bool(missing))
+        db.tick(monday, iid, True, at)
     else:
-        db.drop_tick_lot(monday, iid)
+        previous = db.drop_tick_lot(monday, iid)
+        db.tick(monday, iid, previous is not None, previous)
 
 
 def correct(
