@@ -47,7 +47,7 @@ class Lot:
     qty: float
     day: dt.date  # the household's date it came in
     expires: dt.date | None  # the first day it is no longer good
-    source: str  # tick | set
+    source: str  # tick | purchase (earlier tick) | set
     week: dt.date | None  # the list's week, for a tick
     late: bool = False  # said from lunch time on: what is left after that day's cooking
     frozen: bool = False
@@ -100,7 +100,7 @@ def at_home(data: Data, db: DB, today: dt.date, last: dict[str, dt.date] | None 
     return out
 
 
-def _lots(data: Data, db: DB, skip_from: dt.date | None = None) -> list[Lot]:
+def _lots(data: Data, db: DB, skip_from: dt.date | None = None, *, rounding=None) -> list[Lot]:
     """The stored entries as lots. skip_from: leave out the ticks of that week's list and later."""
     zone = ZoneInfo(data.household.timezone)
     out = []
@@ -109,7 +109,7 @@ def _lots(data: Data, db: DB, skip_from: dt.date | None = None) -> list[Lot]:
         if ing is None:
             continue
         week = dt.date.fromisoformat(r["week"]) if r["week"] else None
-        if skip_from and r["source"] == "tick" and week and week >= skip_from:
+        if skip_from and r["source"] in ("tick", "purchase") and week and week >= skip_from:
             continue
         when = dt.datetime.fromisoformat(r["at"]).astimezone(zone)
         day, keeps = when.date(), ing.keeps_days
@@ -124,7 +124,7 @@ def _lots(data: Data, db: DB, skip_from: dt.date | None = None) -> list[Lot]:
         out.append(
             Lot(
                 r["ingredient"],
-                float(r["qty"]),
+                float(r["qty"]) + (rounding or {}).get(str(r["id"]), 0),
                 day,
                 expires,
                 r["source"],
@@ -164,7 +164,10 @@ class Walk:
         """The lots left on day `until` (everything that came in up to that day, the cooking of the
         days before it taken out) and the lots that went off on the way with food left, with the
         day they went off."""
-        lots = _lots(self.data, self.db, skip_from)
+        # The catalogue may intentionally round down a pack. Only the shortage
+        # calculation credits that difference. Stock always reports actual purchases.
+        rounding = self.db.get_kv("shop.rounding") if shortages is not None else None
+        lots = _lots(self.data, self.db, skip_from, rounding=rounding)
         stock: dict[str, list[Lot]] = {}
         gone: list[tuple[Lot, dt.date]] = []
         if not lots:
@@ -270,7 +273,9 @@ def shortfalls(data, db, monday, today, walk=None) -> dict[str, dict[dt.date, fl
     if start >= end or not ticked:
         return {}
     bought = {
-        x["ingredient"] for x in db.lots() if x["week"] == str(monday) and x["source"] == "tick"
+        x["ingredient"]
+        for x in db.lots()
+        if x["week"] == str(monday) and x["source"] in ("tick", "purchase")
     }
     if not bought:
         return {}
@@ -368,24 +373,37 @@ def tick(
     """A tick on a week's list, from the web page or a phone: the list keeps it, and the pantry
     gets what it bought. Unticking takes it out of the pantry again. A tick that changes nothing (a
     phone retrying) leaves both alone, so the purchase keeps its day and what cooking took from it."""
-    at = at or dt.datetime.now(dt.UTC)
+    with db.tick_transaction() as transaction:
+        _tick(data, transaction, monday, iid, on, at or dt.datetime.now(dt.UTC), store)
+
+
+def _tick(data, db, monday, iid, on, at, store):
     today = at.astimezone(ZoneInfo(data.household.timezone)).date()
     ticked = iid in db.ticked(monday)
     missing = shortfalls(data, db, monday, today).get(iid) if ticked else None
-    if on == (ticked and not missing):
-        return
+    need, later = (
+        purchase_window(data.ingredients[iid], missing, today) if missing else (None, None)
+    )
     if on:
-        need = None
-        if missing:
-            # A retry cannot buy a second lot for a day after this one would expire.
-            need, later = purchase_window(data.ingredients[iid], missing, today)
-            if later:
-                return
+        if ticked and (not missing or later):
+            return
+        if need is None:
+            need = needs(data, db, Plans(data), monday).get(iid, 0)
         qty = bought(data, db, monday, iid, need, store)
         if qty:
-            db.add_lot(iid, qty, at, "tick", monday, append=bool(missing))
+            row = db.add_lot(iid, qty, at, "tick", monday, append=bool(missing))
+            if need > qty + EPS:
+                # Bound metadata to surviving lots. IDs are never reused.
+                rounding = db.get_kv("shop.rounding") or {}
+                rounding[str(row)] = need - qty
+                ids = {str(x["id"]) for x in db.lots()}
+                db.set_kv("shop.rounding", {k: v for k, v in rounding.items() if k in ids})
         db.tick(monday, iid, True, at)
     else:
+        # A later shopping window can be outstanding even immediately after buying.
+        # Once this window is uncovered, a repeated undo must leave older lots alone.
+        if not ticked or (missing and not later):
+            return
         previous = db.drop_tick_lot(monday, iid)
         db.tick(monday, iid, previous is not None, previous)
 

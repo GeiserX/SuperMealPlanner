@@ -278,3 +278,150 @@ def test_stale_recipe_offers_next_serving_then_previous(kitchen):
     save_paused(state.data, set())
     assert "Not on the menu" not in client.get(RECIPE).text
     assert "Not on the menu" not in client.get(f"/recipe/{RID}").text
+
+
+def test_two_topups_undo_retry_and_older_writer(kitchen, data_dir):
+    from supermealplanner import context, pantry
+
+    from .test_app_api import auth, pair
+
+    client, state, _ = kitchen
+    db = state.db
+    headers = auth(pair(client, data_dir)["token"])
+    args = {"item": "yogur", "week": str(COOK)}
+
+    def buy():
+        client.post("/list/tick", data=args)
+
+    def undo():
+        client.post("/list/tick", data={**args, "on": "0"})
+
+    for n in (0, 1, 2):
+        state.data.household.guests[f"{SECOND}_breakfast"] = n
+        buy()
+    assert len(db.lots()) == 3
+    undo()
+    undo()
+    assert len(db.lots()) == 2
+    buy()
+    buy()
+    assert len(db.lots()) == 3
+    assert "yogur" not in pantry.covered(state.data, db, COOK, FIRST)
+    assert "bought" in next(x for x in context.list_now(state.data, db, FIRST) if "[yogur]" in x)
+    total = sum(x["qty"] for x in db.lots())
+    stock = client.get("/api/v1/pantry", headers=headers).json()["items"]
+    assert stock[0]["qty"] == total
+    state.data.ingredients["yogur"].keeps_days = 1
+    assert not pantry.now(state.data, db, SECOND)
+    state.data.ingredients["yogur"].keeps_days = None
+    # An older writer undoes every 'tick' for this week. Earlier purchases must survive.
+    with db.conn() as c:
+        c.execute(
+            "DELETE FROM pantry WHERE source='tick' AND week=? AND ingredient=?",
+            (str(COOK), "yogur"),
+        )
+    assert len(db.lots()) == 2
+    assert pantry.now(state.data, db, FIRST)[0].qty == sum(x["qty"] for x in db.lots())
+
+
+def test_deferred_balance_does_not_prevent_undo(kitchen, data_dir):
+    from .test_app_api import auth, pair
+
+    client, state, _ = kitchen
+    state.data.ingredients["yogur"].keeps_days = 1
+    state.db.tick(COOK, "yogur", True, state.now())
+    state.db.add_lot("yogur", 100, state.now(), "tick", COOK)
+    args = {"item": "yogur", "week": str(COOK)}
+    client.post("/list/tick", data=args)
+    assert len(state.db.lots()) == 2
+    h = auth(pair(client, data_dir)["token"])
+    poll = client.get(f"/api/v1/list/ticks?d={COOK}", headers=h).json()
+    assert poll["reopened"]["yogur"]["buy_from"] == str(SECOND)
+    stores = client.get(f"/api/v1/list?d={COOK}", headers=h).json()["stores"]
+    item = next(
+        x
+        for s in stores
+        for sec in s["sections"]
+        for x in sec["lines"]
+        if x["ingredient"] == "yogur"
+    )
+    assert item["buy_from"] == str(SECOND)
+    assert item["qty"] == poll["reopened"]["yogur"]["qty"]
+    for _ in range(2):
+        client.post("/list/tick", data={**args, "on": "0"})
+    assert [r["qty"] for r in state.db.lots()] == [100]
+
+
+def test_catalogue_rounding_is_not_another_purchase(kitchen, data_dir):
+    import yaml
+
+    from supermealplanner.portions import needs
+
+    from .test_app_api import auth, pair
+
+    client, state, plan = kitchen
+    h = auth(pair(client, data_dir)["token"])
+    need = needs(state.data, state.db, plan, COOK)["yogur"]
+    pack = need / 1.04
+    folder = state.root / "stores"
+    folder.mkdir()
+    product = {"name": "Tub", "pack": {"qty": pack, "unit": "g"}}
+    (folder / "market.yaml").write_text(
+        yaml.safe_dump({"store": "market", "products": {"yogur": [product]}})
+    )
+    args = {"ingredient": "yogur", "store": "market", "d": str(COOK)}
+    for _ in range(2):
+        response = client.post("/api/v1/list/tick", headers=h, json=args)
+        assert "yogur" in response.json()["ticked"]
+    assert [r["qty"] for r in state.db.lots()] == [pack]
+    state.data.household.guests[f"{SECOND}_breakfast"] = 1
+    assert 'data-item="yogur" checked' not in client.get(f"/list?d={COOK}").text
+
+
+def test_combined_thaw_keeps_dinner_link(kitchen):
+    client, state, _ = kitchen
+    state.data.settings.base_url = "https://example.org"
+    state.data.ingredients["garbanzo"].frozen = True
+    state.data.recipes["ensalada-1"].ingredients[0].id = "garbanzo"
+    page = client.get(f"/tasks?d={COOK}").text
+    assert f"/recipe/ensalada-1?d={FIRST}" in page
+    assert f"/batch?d={COOK}#{RID}-{COOK}-{FIRST}" in page
+
+
+def test_interrupted_tick_rolls_back_the_purchase(kitchen, monkeypatch):
+    from supermealplanner import pantry
+    from supermealplanner.db import DB
+
+    _, state, _ = kitchen
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(DB, "tick", interrupt)
+    with pytest.raises(RuntimeError):
+        pantry.tick(state.data, state.db, COOK, "yogur", True, state.now())
+    assert not state.db.lots()
+
+
+def test_concurrent_topup_buys_once(kitchen):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from supermealplanner import pantry
+
+    _, state, _ = kitchen
+    args = (state.data, state.db, COOK, "yogur", True, state.now())
+    pantry.tick(*args)
+    state.data.household.guests[f"{SECOND}_breakfast"] = 2
+    start = threading.Barrier(2)
+
+    def buy():
+        start.wait(timeout=5)
+        pantry.tick(*args)
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(buy) for _ in range(2)]
+        for f in futures:
+            f.result()
+    assert len(state.db.lots()) == 2
+    assert not pantry.shortfalls(state.data, state.db, COOK, FIRST)

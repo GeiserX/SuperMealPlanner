@@ -6,7 +6,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 SCHEMA = """
@@ -526,6 +526,13 @@ class DB:
             marks.pop(ingredient, None)
         self.set_kv(HAVE, dict(sorted(marks.items())))
 
+    @contextmanager
+    def tick_transaction(self):
+        """Serialize the shortage check, purchase and tick metadata across workers."""
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            yield _TickDB(c)
+
     def ticked(self, monday: dt.date) -> set[str]:
         return set(self.tick_order(monday))
 
@@ -569,19 +576,26 @@ class DB:
         use_by: dt.date | None = None,
         frozen: bool = False,
         append: bool = False,
-    ) -> None:
+    ) -> int:
         """A top-up appends to the earlier tick, preserving each purchase date. use_by: the last day
         it is good, from its label; frozen: it is in the freezer. An entry a later 'set' of its
         ingredient replaced is dropped, and so are entries older than PANTRY_DAYS, so the table
         never grows, except those of an ingredient with one still good: a frozen one within
         FROZEN_DAYS, or one whose use_by has not passed."""
         with self.conn() as c:
-            if week is not None and not append:
+            if append:
+                # Older versions delete all 'tick' rows on undo. Only the newest purchase
+                # may have that source. Earlier lots remain ordinary stock even on rollback.
+                c.execute(
+                    "UPDATE pantry SET source='purchase' WHERE source='tick' AND week=? AND ingredient=?",
+                    (week.isoformat(), ingredient),
+                )
+            elif week is not None:
                 c.execute(
                     "DELETE FROM pantry WHERE source='tick' AND week=? AND ingredient=?",
                     (week.isoformat(), ingredient),
                 )
-            c.execute(
+            inserted = c.execute(
                 "INSERT INTO pantry(ingredient, qty, at, source, week, use_by, frozen) "
                 "VALUES (?,?,?,?,?,?,?)",
                 (
@@ -614,16 +628,21 @@ class DB:
                 ),
             )
 
+            return inserted.lastrowid
+
     def drop_tick_lot(self, week: dt.date, ingredient: str) -> dt.datetime | None:
         """Undo the last purchase only, restoring the preceding tick's time if any."""
         with self.conn() as c:
             rows = c.execute(
-                "SELECT id, at FROM pantry WHERE source='tick' AND week=? AND ingredient=? ORDER BY id DESC LIMIT 2",
+                "SELECT id, at FROM pantry WHERE source IN ('tick','purchase') AND week=? AND ingredient=? ORDER BY id DESC LIMIT 2",
                 (week.isoformat(), ingredient),
             ).fetchall()
             if rows:
                 c.execute("DELETE FROM pantry WHERE id=?", (rows[0]["id"],))
-            return dt.datetime.fromisoformat(rows[1]["at"]) if len(rows) > 1 else None
+            if len(rows) > 1:
+                c.execute("UPDATE pantry SET source='tick' WHERE id=?", (rows[1]["id"],))
+                return dt.datetime.fromisoformat(rows[1]["at"])
+            return None
 
     def drop_set_at(self, ingredient: str, at: dt.datetime) -> None:
         """A new statement about an ingredient replaces one made in the same second: the parts of
@@ -834,3 +853,13 @@ class DB:
                 (key, *address, generation, now),
             )
             return row.rowcount == 1
+
+
+class _TickDB(DB):
+    """Reuse one caller-owned connection for a single shopping transaction."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def conn(self):
+        return nullcontext(self.connection)

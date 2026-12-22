@@ -118,6 +118,7 @@ def _line(x) -> dict:
         "name": x.ingredient.name,
         "section": x.ingredient.section,
         "amount": x.amount,
+        "buy_from": x.buy_from.isoformat() if x.buy_from else None,
         "qty": round(x.qty, 2),
         "unit": x.ingredient.unit,
         "product": getattr(pick, "name", None),
@@ -148,12 +149,17 @@ def _section(lines: list, order: list[str], times: dict[str, str]) -> list[dict]
 def _ticks(state, m: dt.date, reopened=None) -> dict:
     """The week's ticks: the ids sorted (as ever), in tick order, and when each was ticked."""
     db = state.db
+    changed = {}
     if reopened is None:
         reopened = pantry.shortfalls(state.data, db, m, state.today())
+        for iid, missing in reopened.items():
+            qty, later = pantry.purchase_window(state.data.ingredients[iid], missing, state.today())
+            changed[iid] = {"qty": round(qty, 2), "buy_from": later.isoformat() if later else None}
     order = [i for i in db.tick_order(m) if i not in reopened]
     return {
         "monday": m.isoformat(),
         "ticked": sorted(order),
+        "reopened": changed,
         "ticked_order": order,
         "ticked_at": {i: at for i, at in db.tick_times(m).items() if i in order},
     }
@@ -570,7 +576,18 @@ def router(state) -> APIRouter:
         if ingredient not in state.data.ingredients:
             raise HTTPException(400, "unknown ingredient")
         m = _monday(_day(body.get("d"), state.today()))
-        pantry.tick(state.data, state.db, m, ingredient, bool(body.get("on", True)), state.now())
+        store = body.get("store")
+        if store is not None and not isinstance(store, str):
+            raise HTTPException(400, "invalid store")
+        pantry.tick(
+            state.data,
+            state.db,
+            m,
+            ingredient,
+            bool(body.get("on", True)),
+            state.now(),
+            store=store,
+        )
         return {"ok": True} | _ticks(state, m)
 
     @api.post("/list/have")
