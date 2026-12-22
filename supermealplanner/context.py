@@ -190,7 +190,8 @@ each `pantry` line replaces everything the pantry had of that food, so give ever
 Food cooked and put away is in the pantry too, or it gets bought, soaked and cooked again. When they
 freeze or keep cooked food no planned meal has yet, or you tell them to do it with what they are cooking
 now, set it in that same answer: the cooked food's own ingredient (cooked beans, not the dry ones),
-its cooked weight and `frozen: true`. When the data has no such ingredient, add it with
+its cooked weight, and `frozen: true` when it goes in the freezer; what stays in the fridge gets a
+`use_by` instead, 3 days after it was cooked at most. When the data has no such ingredient, add it with
 `ingredients`: the raw one's unit and flags (a cooked pulse keeps `legume`), no `soak`; spare portions
 of a dish are one ingredient counted in portions (unit ud). Then use it: a `use` in the next
 planned meal with the raw food (`qty` in cooked weight: a dry pulse weighs about 2.5 times as much

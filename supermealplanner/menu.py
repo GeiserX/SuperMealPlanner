@@ -970,12 +970,22 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
         if not touched and paused == was:
             return  # nothing changes: the copy for undo stays the one of the last real change
         _snapshot(data, by)
-        for p in touched:
-            if p in plans:
-                plans[p].save(p)
-            else:
-                p.unlink(missing_ok=True)
-        if paused != was:
-            # days long gone are dropped, so the file never grows
-            save_paused(data, {d for d in paused if d >= today - dt.timedelta(days=35)})
-        _seal(data)
+        files = [*touched, data.state / "paused.yaml"]
+        old = {p: p.read_bytes() if p.exists() else None for p in files}
+        try:
+            for p in touched:
+                if p in plans:
+                    plans[p].save(p)
+                else:
+                    p.unlink(missing_ok=True)
+            if paused != was:
+                # days long gone are dropped, so the file never grows
+                save_paused(data, {d for d in paused if d >= today - dt.timedelta(days=35)})
+            _seal(data)
+        except Exception:  # half written: put back, or a second try would move the days twice
+            for p, raw in old.items():
+                if raw is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    p.write_bytes(raw)
+            raise

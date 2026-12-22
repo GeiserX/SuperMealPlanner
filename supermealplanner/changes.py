@@ -736,7 +736,7 @@ def unsaved(raw, data: Data, t) -> str:
             parts.append(_setting(label, arg, data, t))
     notes = raw["notes"] if isinstance(raw.get("notes"), list) else []
     told = [a for n in notes if isinstance(n, dict) for a in n.values() if isinstance(a, dict)]
-    names = dict.fromkeys(people[a["person"]] for a in told if str(a.get("person")) in people)
+    names = dict.fromkeys(people[str(a["person"])] for a in told if str(a.get("person")) in people)
     if names:
         parts.append(t("change_part_notes", names=", ".join(names)))
     for iid, fields in part("ingredients").items():
@@ -1049,7 +1049,8 @@ def validate(root: Path, texts: dict[str, str]) -> None:
 
 
 def stage(root: Path, copy: Path) -> None:
-    """A copy of the data folder to try a change on: the files, and of the state only the menu."""
+    """A copy of the data folder to try a change on: the files, and of the state the menu and a
+    link to the database."""
     shutil.copytree(root, copy, ignore=shutil.ignore_patterns(".git", "state"))
     for name in ("plans", "menu-undo", "paused.yaml"):
         src = root / "state" / name
@@ -1058,6 +1059,10 @@ def stage(root: Path, copy: Path) -> None:
         elif src.exists():
             (copy / "state").mkdir(exist_ok=True)
             shutil.copy2(src, copy / "state" / name)
+    if (db := root / "state" / "supermealplanner.db").exists():
+        # a redraw reads there what was cooked; the menu never writes to it
+        (copy / "state").mkdir(exist_ok=True)
+        (copy / "state" / db.name).symlink_to(db.resolve())
 
 
 def rehearse(data: Data, p: Proposal, today: dt.date, by: str) -> None:

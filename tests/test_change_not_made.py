@@ -7,16 +7,18 @@ import datetime as dt
 import pytest
 import yaml
 
-from supermealplanner import changes, context, menu
+from supermealplanner import changes, context, menu, tasks
 from supermealplanner.db import DB
+from supermealplanner.i18n import Translator
 from supermealplanner.model import load
 
 from .conftest import MONDAY
 from .test_act_without_asking import direct
-from .test_conversations import ChatBot, block, git, plugin_data, refusals, reply
+from .test_conversations import ChatBot, block, git, plugin_data, refusals, reply, turns
 from .test_menu import committed
 from .test_quiet_turns import own_turn
 from .test_settings_stores_bot import bot_data, msg, run
+from .test_task_done import evening_session
 from .test_turns import cfg, lines, sends
 from .test_verifier import say, vsetup
 
@@ -174,6 +176,99 @@ def test_a_menu_that_fails_after_the_files_were_saved_says_which_half_is_in(
     assert "All done." not in said and b.t("change_failed") not in said
     assert "Done: guests (Sun, lunch)" in said and "Not saved: the menu." in said
     assert load(data_dir).household.guests == {"sunday_lunch": 2}
+
+
+def test_a_change_that_broke_half_way_is_put_back_and_never_tried_again(
+    data_dir, tmp_path, monkeypatch
+):
+    """The disk fails after the menu was written: the plans go back, and the AI is not asked to
+    send again a change that would move the days twice."""
+    data, _remote = committed(data_dir, tmp_path, monkeypatch)
+    b = direct(ChatBot(data, DB(tmp_path / "b.db")))
+    plans = {p: p.read_text() for p in (data_dir / "state" / "plans").glob("*.yaml")}
+
+    def broken(_data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(menu, "_seal", broken)
+    day = str(MONDAY + dt.timedelta(days=2))
+    swap = {"set": {"date": day, "meal": "dinner", "recipe": "merluza-cena-1"}}
+    reply(data_dir, text="Moved.\n" + block({"asked": True, "plan": [swap]}))
+    run(b.handle(None, msg("@chefbot hake on Wednesday", user=8)))
+    assert texts(b) == [f"Not saved: the menu. {b.t('change_failed')}"]
+    assert len(turns(data_dir)) == 1
+    assert plans and {p: p.read_text() for p in plans} == plans
+
+
+def test_files_saved_with_a_reload_that_fails_are_told_as_saved(data_dir, tmp_path, monkeypatch):
+    data, _remote = committed(data_dir, tmp_path, monkeypatch)
+    b = direct(ChatBot(data, DB(tmp_path / "b.db")))
+
+    def broken():
+        raise OSError("busy")
+
+    b.state.reload = broken
+    raw = {"asked": True, "set": {"household.guests.sunday_lunch": 2}}
+    reply(data_dir, text="Two guests.\n" + block(raw))
+    run(b.handle(None, msg("@chefbot two guests on Sunday", user=8)))
+    (said,) = texts(b)
+    assert said.startswith("Two guests.") and "Done: guests (Sun, lunch)" in said
+    assert len(turns(data_dir)) == 1
+    assert load(data_dir).household.guests == {"sunday_lunch": 2}
+
+
+def test_without_a_token_only_the_lines_to_copy_by_hand_go_out(data_dir, tmp_path, monkeypatch):
+    monkeypatch.delenv("SMP_GIT_WRITE_TOKEN", raising=False)
+    b = direct(ChatBot(plugin_data(data_dir), DB(tmp_path / "b.db")))
+    raw = {"asked": True, "set": {"household.guests.sunday_lunch": 2}}
+    reply(data_dir, text="Saved for good.\n" + block(raw))
+    run(b.handle(None, msg("@chefbot two guests on Sunday", user=8)))
+    (said,) = texts(b)
+    assert "Saved for good." not in said and said.startswith(b.t("change_manual"))
+    assert len(turns(data_dir)) == 1  # another try would save nothing either
+
+
+def test_the_rehearsal_reads_what_was_cooked_from_the_apps_database(data_dir, monkeypatch):
+    """A redraw keeps the lunches already cooked, and the database knows which: a copy without it
+    could refuse a change the real menu takes."""
+    data = load(data_dir)
+    data.state.mkdir(exist_ok=True)
+    DB(data.state / "supermealplanner.db").mark_task("cook:2026-10-12:am", tasks.DONE, "ana")
+    seen = []
+
+    def look(sim, *_a):
+        assert sim.state != data.state
+        seen.append(tasks.state(DB(sim.state / "supermealplanner.db"), "cook:2026-10-12:am"))
+
+    monkeypatch.setattr(menu, "apply", look)
+    p = changes.parse({"set": {"household.guests.sunday_lunch": 2}}, data, "ana")
+    changes.rehearse(data, p, MONDAY, "person")
+    assert seen == [tasks.DONE]
+    assert tasks.state(DB(data.state / "supermealplanner.db"), "cook:2026-10-12:am") == tasks.DONE
+
+
+def test_what_was_done_is_recorded_when_the_rest_of_the_change_is_refused(data_dir, tmp_path):
+    """With a change that waits for a yes, what someone said they did never waits for the second
+    try, which may leave it out."""
+    b, db = vsetup(data_dir, tmp_path)
+    s = evening_session(b.data)
+    key = tasks.session_key(s.date, False)
+    cfg(
+        data_dir,
+        text="Noted.\n" + block({"tasks": {key: "done"}, "pantry": {"unicorn": 200}}),
+        revised="Which food is it?",
+    )
+    say(b, "@chefbot cooked, and there is unicorn left")
+    assert texts(b) == ["Which food is it?"]
+    assert tasks.state(db, key) == tasks.DONE
+    assert "Only this was made" in lines(data_dir, "turns.jsonl")[1]["new"][-1]
+
+
+def test_a_refused_note_names_a_person_whose_id_came_as_a_number(data):
+    data.household.people[0].id = "1"
+    name = data.household.people[0].name
+    note = {"notes": [{"add": {"person": 1, "text": "x"}}]}
+    assert changes.unsaved(note, data, Translator("en")) == f"notes on {name}"
 
 
 # ---------------------------------------------------------------- room for one more rule

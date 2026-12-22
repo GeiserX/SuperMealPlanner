@@ -2063,14 +2063,6 @@ class Bot:
             log.info("a quiet fix's change that waits for a tap left out")
             change = None
         refusal: dict = {}  # filled when the app did not make the change (refused)
-        unfit = None
-        if isinstance(change, dict) and not now and not followup:
-            # a change that waits for a yes and can never be made: refused before the answer goes,
-            # like one made at once, never in a message after it
-            unfit = self.unfit(change, decider.who, own)
-            if unfit and text and not unmade and (own or decider.who):
-                self.refused({"change": change, "chat": chat_id}, unfit)
-                return write_again(unfit)
         if isinstance(change, dict) and not now and change.get("tasks"):
             # what the household said happened is a fact, never a decision waiting for a tap: it
             # is recorded now, and only the rest of the change waits
@@ -2081,7 +2073,14 @@ class Bot:
             if refusal and text and not (silent or unmade):
                 return write_again(refusal["why"])
             tail.append(line)
-        now = now or bool(unfit)
+        if isinstance(change, dict) and not now and not followup:
+            # a change that waits for a yes and can never be made: refused before the answer goes,
+            # like one made at once, never in a message after it
+            unfit = self.unfit(change, decider.who, own)
+            if unfit and text and not unmade and (own or decider.who):
+                self.refused({"change": change, "chat": chat_id}, unfit)
+                return write_again(unfit + (f". Only this was made: {tail[0]}" if tail else ""))
+            now = bool(unfit)
         # reviewed once sent, against the problems there before it changed anything. The answer
         # of a turn only the bot asked itself (a follow-up included) is never reviewed: automatic
         # turns never chain
@@ -3517,6 +3516,8 @@ class Bot:
             token = os.environ.get("SMP_GIT_WRITE_TOKEN", "")
             if not token:
                 by_hand = t("change_manual") + "\n\n" + "\n".join(changes.manual(proposal))
+                # nothing the AI writes again would save it: only the lines to copy go out
+                pending.get("refusal", {}).update(why="no token to save files", final=True)
                 # what is at home of a food the data does not have yet waits for that food: its
                 # lot would belong to no ingredient
                 later = [iid for iid in proposal.pantry if iid in proposal.ingredients]
@@ -3547,12 +3548,16 @@ class Bot:
                         sha = await asyncio.to_thread(
                             changes.apply, self.data.root, proposal, message, token
                         )
-                        await asyncio.to_thread(self.state.reload)
+                        try:
+                            await asyncio.to_thread(self.state.reload)
+                        except Exception as e:  # noqa: BLE001  saved all the same: the next sync loads it
+                            log.warning("reload after a saved change failed: %s", safe(e))
                 except changes.ChangeError as e:
                     log.warning("settings change failed: %s", e)
                     return self.refused(pending, e, saving=True)
                 except Exception as e:  # noqa: BLE001
                     log.warning("settings change failed: %s", safe(e))
+                    pending.get("refusal", {})["final"] = True  # broken, not refused: no second try
                     return self.refused(pending, type(e).__name__, saving=True)
                 log.info("change saved as %s", sha)
         if retired and sha:
@@ -3581,6 +3586,7 @@ class Bot:
                 known = isinstance(e, menu.MenuError)
                 if not known:
                     log.warning("menu change failed: %s", safe(e))
+                    pending.get("refusal", {})["final"] = True
                 line = self.refused(pending, e if known else type(e).__name__, saving=not known)
                 if sha:  # the files are saved all the same: say so, and what was not
                     pending.get("refusal", {})["final"] = True
@@ -6075,7 +6081,7 @@ UNSENT = (
 
 # the same, for an answer whose change the app did not make
 UNMADE = (
-    "(bot) Your last answer was never sent: its change was not made, not even in part ({why}). "
+    "(bot) Your last answer was never sent: its change was not made ({why}). "
     "Nobody saw it. Answer again now, in one message. Send a change that fits that reason, "
     "or another way to do what they asked, or none. Say in plain words what could not be saved, and "
     "never that something is noted, saved or changed unless the change block of this answer does it."
