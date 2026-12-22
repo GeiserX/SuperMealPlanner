@@ -112,3 +112,30 @@ def test_session_anchor_and_week_tabs(kitchen):
         for target in ("week", "tasks", "batch", "list"):
             assert f'href="/{target}?d={COOK}"' in nav
         assert 'href="/"' in nav
+
+
+def test_session_state_is_explicit_and_reversible(kitchen):
+    client, state, _ = kitchen
+    key = f"cook:{COOK}:pm"
+    for answer, label in [
+        ("unknown", "Planned"),
+        ("done", "Confirmed"),
+        ("not_done", "Not done"),
+        ("unknown", "Planned"),
+    ]:
+        state.db.mark_task(key, answer, None)
+        page = client.get(f"/?d={FIRST}").text
+        assert label in page
+        assert label in Bot(state).menu_text(kitchen[2], FIRST)
+        assert ("From the fridge" in page) == (answer == "done")
+        for path in ("/tasks", "/batch"):
+            assert label in client.get(f"{path}?d={COOK}").text
+
+
+def test_dish_answer_does_not_confirm_the_session(kitchen):
+    client, state, _ = kitchen
+    state.data.settings.bot.chat_id = 1
+    rid = add_job(state, "cook")
+    state.db.mark_task(f"r:{rid}", "done", None)
+    assert "Confirmed" in client.get(f"/?d={FIRST}").text
+    assert "Planned" in client.get(f"/?d={SECOND}").text

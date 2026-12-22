@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass, field, replace
+from zoneinfo import ZoneInfo
 
 from .db import DB
 from .model import WEEKDAYS, Data, Ingredient, Recipe
@@ -32,6 +33,32 @@ def times(data: Data, kind: str, day: dt.date) -> list[str]:
         ):
             out += r.at
     return sorted(out)
+
+
+def lunch_status(data, db, plans, day, t):
+    """Latest answer for this session or this exact dish. A date alone proves nothing."""
+    from . import tasks
+
+    keys = tasks.session_keys(plans, day)
+    if group := tasks.household_chat(data, db):
+        for status in ("pending", "sent"):
+            keys.extend(
+                f"r:{row['id']}"
+                for row in db.reminders(group, status)
+                if row["kind"] == "cook"
+                and row["recipe"] == day.lunch
+                and row["date"] == str(day.date)
+                and dt.datetime.fromtimestamp(row["at"], ZoneInfo(data.household.timezone)).date()
+                == day.lunch_cook
+            )
+    stamps = db.task_times(keys)
+    answer = tasks.state(db, max(stamps, key=stamps.get)) if stamps else tasks.UNKNOWN
+    date = t.date(day.lunch_cook)
+    if answer == tasks.DONE:
+        where = t("lunch_" + day.storage(data), date=date)
+    else:
+        where = f"{date} · {t('storage_' + day.storage(data))}"
+    return answer, f"{t('status_' + answer)} · {where}"
 
 
 def session_at(data: Data, day: dt.date, morning: bool) -> str:

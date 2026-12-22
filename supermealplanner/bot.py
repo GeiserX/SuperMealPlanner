@@ -4346,17 +4346,14 @@ class Bot:
                 continue
             line = f"{ICONS[meal]} {t('meal_' + meal)}: {rec.name}"
             if meal == "lunch":
-                gap = (day - d.lunch_cook).days
-                where = (
-                    t("lunch_fresh")
-                    if gap == 0
-                    else t(
-                        "lunch_fridge" if gap <= rec.fridge_days else "lunch_freezer",
-                        date=t.date(d.lunch_cook),
-                    )
-                )
-                line += f" · {where.lower()}"
-                if tasklist.unconfirmed_cook(self.state.db, Plans(data), d):
+                from .portions import lunch_status
+
+                plans = Plans(data)
+                answer, where = lunch_status(data, self.state.db, plans, d, t)
+                line += f" · {where}"
+                if answer == tasklist.UNKNOWN and tasklist.unconfirmed_cook(
+                    self.state.db, plans, d
+                ):
                     line += "\n" + t("reminder_if_cooked", date=t.date(d.lunch_cook))
             lines.append(line)
         if picks:

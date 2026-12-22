@@ -40,6 +40,7 @@ from .portions import (
     batch_split_text,
     duration_text,
     guests_at,
+    lunch_status,
     person_days,
     plate,
     session_at,
@@ -139,6 +140,10 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             "request": request,
             "hh": data.household,
             "task_link": task_link,
+            "states": state.db.task_states()
+            if kw.get("tab") in ("today", "tasks", "batch")
+            else {},
+            "lunch_status": lambda day: lunch_status(data, state.db, Plans(data), day, t)[1],
             "link_labels": render.link_labels,
             "session_key": tasklist.session_key,
             "selected": kw.get("monday") or kw.get("day") or state.today(),
