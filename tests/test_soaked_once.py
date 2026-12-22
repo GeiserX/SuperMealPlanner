@@ -75,6 +75,56 @@ def test_a_soak_set_in_the_chat_is_the_task_and_the_app_does_not_ask_again(data_
     assert soaks(b, day - ONE) == []
 
 
+@pytest.fixture
+def two_soaks(data_dir, tmp_path):
+    """A dish with two foods to soak, and a soak of the chat for it in those words."""
+    b, db, day, x = eve_of(data_dir, tmp_path)
+    foods = b.data.ingredients
+    recipe = b.data.recipes[x.recipe]
+    other = next(i.id for i in recipe.ingredients if i.id != x.ingredient)
+    foods[other].soak = True
+    foods[x.ingredient].name, foods[other].name = "Alubia blanca seca", "Alubia roja seca"
+
+    def left(text=None, state=None):
+        rid = None
+        if text:
+            chat = tasks.household_chat(b.data, db)
+            when = at(day - ONE, "16:00")
+            rid = db.add_reminder(chat, "ana", when, text, 7, x.recipe, str(x.eat), "soak")
+        if state:
+            db.mark_task(f"r:{rid}", state, "ana")
+        found = {y.ingredient for y in soaks(b, day - ONE) if y.recipe == x.recipe}
+        if rid:
+            db.settle_reminder(rid, "cancelled")
+        return {"white" if i == x.ingredient else "red" for i in found}
+
+    return left
+
+
+def test_a_chat_soak_for_one_food_of_a_dish_leaves_the_dishs_other_soak(two_soaks):
+    assert two_soaks() == {"white", "red"}
+    assert two_soaks("Pon en remojo las alubias blancas") == {"red"}
+    assert two_soaks("Remojo: alubias rojas") == {"white"}
+    assert two_soaks("Alubias blancas y rojas en agua") == set()
+    # in doubt the app asks for both
+    assert two_soaks("Pon las alubias en remojo") == {"white", "red"}
+    assert two_soaks("Remoja la alubia blanca, no la roja") == {"white", "red"}
+
+
+def test_a_chat_soak_not_done_brings_the_apps_own_back(two_soaks, data_dir, tmp_path):
+    text = "Pon en remojo las alubias blancas"
+    assert two_soaks(text, tasks.DONE) == {"red"}
+    assert two_soaks(text, tasks.NOT_DONE) == {"white", "red"}
+
+
+def test_a_chat_reminder_not_to_soak_leaves_the_dishs_only_soak(data_dir, tmp_path):
+    b, db, day, x = eve_of(data_dir, tmp_path)
+    chat = tasks.household_chat(b.data, db)
+    text = "No pongas nada en remojo"
+    db.add_reminder(chat, "ana", at(day - ONE, "16:00"), text, 7, x.recipe, str(x.eat), "soak")
+    assert [y.key for y in soaks(b, day - ONE)] == [x.key]
+
+
 def test_a_soak_for_another_meal_or_another_session_does_not_count(data_dir, tmp_path):
     b, db, day, x = eve_of(data_dir, tmp_path)
     chat_soak(b, db, x, at(day - ONE, "16:00"), eat=x.eat + dt.timedelta(days=60))

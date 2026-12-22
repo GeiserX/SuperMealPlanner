@@ -356,6 +356,18 @@ def says_not(text) -> bool:
     return bool(_NOT & set(opens))
 
 
+def _soaks_it(text, food: str, others: list[str]) -> bool:
+    """A chat reminder to soak for a dish has this food of it soaked: the dish's only one, or the
+    one its text names by the first word none of the `others` has. In doubt it does not, and the
+    app asks for the food itself: said twice is better than a pulse nobody left in water."""
+    if not others:
+        return not says_not(text)
+    said = set(plain(text).split())
+    rest = {w for o in others for w in plain(o).split()}
+    name = next((w for w in plain(food).split() if len(w) >= 4 and w not in rest), None)
+    return bool(name) and not _NOT & said and any(w.startswith(name) for w in said)
+
+
 @dataclass
 class Soaking:
     """A dried pulse one dish leaves in water, for every session of a day that cooks the dish."""
@@ -402,8 +414,9 @@ def _soaked_for(db: DB, plans: Plans, x: Soaking, day: dt.date) -> dt.date | Non
 
 
 def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
-    """What the sessions of `day` need soaked, less the dishes the chat has a soak reminder for:
-    one linked to the dish on a day that session cooks it for, at most SOAK_BEFORE_H before it.
+    """What the sessions of `day` need soaked, less the foods the chat has a soak reminder for
+    (_soaks_it): one linked to the dish on a day that session cooks it for, at most SOAK_BEFORE_H
+    before it, and not marked not done.
     A session done or called off needs nothing more: its amount is not added, and a food only
     such sessions cook is `over` (it stays in the list, for the pages and the checks; Telegram,
     the app's day and web push do not ask for it)."""
@@ -415,23 +428,26 @@ def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
         if r.get("kind") in ("soak", "soak-fridge") and r.get("recipe") and r.get("date")
     ]
     said = db.task_states()
+    asked = [r for r in asked if said.get(f"r:{r['id']}") != NOT_DONE]
     live: dict[tuple[str, str], Soaking] = {}
     past: dict[tuple[str, str], Soaking] = {}
     for s, sheet in session_sheets(data, db, plans, day):
         key = session_key(day, s.morning)
         at = dt.time.fromisoformat(session_at(data, day, s.morning))
         start = dt.datetime.combine(day, at, zone).timestamp()
-        near = {
-            (r["recipe"], r["date"])
-            for r in asked
-            if start - SOAK_BEFORE_H * 3600 <= r["at"] < start
-        }
+        near = [r for r in asked if start - SOAK_BEFORE_H * 3600 <= r["at"] < start]
         for b in sheet:
-            eat = [c.eat for c in b.containers]
-            if b.recipe.has("out") or near & {(b.recipe.id, e.isoformat()) for e in eat}:
+            if b.recipe.has("out"):
                 continue
+            eat = [c.eat for c in b.containers]
             over = key in said or dish_key(key, b.recipe.id) in said
-            for x in soaks_in(data, [b]):
+            days = {(b.recipe.id, e.isoformat()) for e in eat}
+            texts = [r["text"] for r in near if (r["recipe"], r["date"]) in days]
+            foods = soaks_in(data, [b])
+            for x in foods:
+                others = [y.ingredient.name for y in foods if y is not x]
+                if any(_soaks_it(w, x.ingredient.name, others) for w in texts):
+                    continue
                 old = (past if over else live).setdefault(
                     (b.recipe.id, x.ingredient.id),
                     Soaking(b.recipe, x.ingredient, 0, "", [], b, over),
