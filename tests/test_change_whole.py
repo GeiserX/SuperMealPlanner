@@ -410,6 +410,22 @@ def test_a_pantry_that_fails_alone_changed_nothing_and_says_so(data_dir, tmp_pat
     assert len(turns(data_dir)) == 1
 
 
+def test_the_bots_own_change_saved_by_half_is_told_too(data_dir, tmp_path, monkeypatch):
+    """A refusal of the bot's own change is the AI's to hear only, but a menu that did move is not."""
+    b, _db = vsetup(data_dir, tmp_path)
+    direct(b)
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pantry, "correct", broken)
+    plan = [{"set": {"date": "2026-10-16", "meal": "dinner", "recipe": "merluza-cena-0"}}]
+    cfg(data_dir, text="Fixed.\n" + block({"plan": plan, "pantry": {"lenteja": 200}}))
+    who = {"first_name": b.t("plan_check_who")}
+    own_turn(b, lambda: b.take(-100, who, None, None, "[check]", True, review=True))
+    assert texts(b) == ["✓ Done: the menu.\nNot saved: the pantry."]
+
+
 def test_without_a_token_only_the_menu_is_told_as_done(data_dir, tmp_path, monkeypatch):
     monkeypatch.delenv("SMP_GIT_WRITE_TOKEN", raising=False)
     b = direct(ChatBot(plugin_data(data_dir), DB(tmp_path / "b.db")))
