@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_sheet.html" import sheet with context %}
+{% from "_sheet.html" import task_rows with context %}
 {% block main %}
 <header class="bar">
   <a href="/batch?d={{ prev }}">‹</a>
@@ -9,7 +10,7 @@
 {% if not days %}<p class="empty">{{ t('batch_none') }}</p>{% endif %}
 {% for day, sessions, todo in days %}
 {% for s, dishes in sessions %}
-<section class="meal">
+<section class="meal" id="{{ session_key(day, s.morning) }}" data-day="{{ day }}">
   <h2>{{ t.date(day) | capitalize }} · {{ session_when(s) }}</h2>
   {% set total = session_minutes(dishes) %}
   {% if total %}<p class="sub">{{ t('batch_session_minutes', time=duration_text(total)) }}</p>{% endif %}
@@ -20,9 +21,16 @@
 {% if todo %}
 <section class="meal" data-day="{{ day }}">
   <h2>{{ t.date(day) | capitalize }} · {{ t('batch_tasks_title') }}</h2>
-  <ul class="tasks">{% for x in todo %}<li><small>{{ x.at }}</small> {{ x.text | links | replace('\n', '<br>') | safe }}</li>{% endfor %}</ul>
+  {{ task_rows(todo) }}
 </section>
 {% endif %}
 {% endfor %}
 <p class="sub">{{ t('batch_safety') }}</p>
+<script>
+if (!location.hash) {
+  const day = new URLSearchParams(location.search).get('d');
+  const session = Array.from(document.querySelectorAll('[data-day]')).find(el => el.dataset.day === day);
+  if (session) session.scrollIntoView();
+}
+</script>
 {% endblock %}

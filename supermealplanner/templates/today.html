@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_sheet.html" import vote, together with context %}
+{% from "_sheet.html" import task_rows with context %}
 {% block main %}
 <header class="bar">
   <a href="/?d={{ prev }}" aria-label="previous day">‹</a>
@@ -7,7 +8,7 @@
   <a href="/?d={{ next }}" aria-label="next day">›</a>
 </header>
 {% if jobs %}<section class="meal day-tasks"><h2>{{ t('today_tasks_title') }}</h2>
-<ul class="tasks">{% for x in jobs %}<li><small>{{ x.at }}</small> {{ x.text | links | replace('\n', '<br>') | safe }}</li>{% endfor %}</ul></section>{% endif %}
+{{ task_rows(jobs) }}</section>{% endif %}
 {% if not plan or not pday %}
   <p class="empty">{{ t('paused_day') if paused else t('no_plan_day') }}</p>
 {% else %}

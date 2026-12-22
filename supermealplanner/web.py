@@ -115,12 +115,33 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     def ctx(request: Request, **kw):
         data = state.data
         t = Translator(data.locale)
+        plans = None
+
+        def task_link(x):
+            nonlocal plans
+            if x.source == "auto" and x.kind == "cook":
+                return f"/batch?d={x.day}#{x.key}", t("link_sheet")
+            if x.kind == "shop" and not render.has_link(x.text):
+                return f"/list?d={x.day}", t("link_list")
+            if x.eat and x.recipe in data.recipes:
+                plans = plans or Plans(data)
+                dish = served_as(data, plans.day(x.eat), x.recipe)
+                if b := _batch_for(state, plans, x.recipe, x.eat):
+                    return f"/batch?d={b.cook}#{b.anchor}", f"{t('whole_batch')} · {dish.name}"
+                if x.source == "chat" or not render.has_link(x.text):
+                    return f"/recipe/{x.recipe}?d={x.eat}", dish.name
+            return None
+
         who = request.cookies.get("who")
         if who not in {p.id for p in data.household.people}:
             who = None
         return {
             "request": request,
             "hh": data.household,
+            "task_link": task_link,
+            "link_labels": render.link_labels,
+            "session_key": tasklist.session_key,
+            "selected": kw.get("monday") or kw.get("day") or state.today(),
             "who": who,
             "guest": access.is_guest(request.headers),
             "version": __version__,
@@ -446,19 +467,11 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         day = parse_day(d)
         plan = plan_for(state.data, day)
         pday = plan.day(day) if plan else None
-        batch = None
-        if pday and rid == pday.lunch:
-            batch = next(
-                (
-                    b
-                    for _, sheet in session_sheets(
-                        state.data, state.db, Plans(state.data, plan), pday.lunch_cook
-                    )
-                    for b in sheet
-                    if b.recipe.id == rid and any(c.eat == day for c in b.containers)
-                ),
-                None,
-            )
+        batch = (
+            _batch_for(state, Plans(state.data, plan), rid, day)
+            if pday and rid == pday.lunch
+            else None
+        )
         r = served_as(state.data, pday, rid)  # as that day serves it
         meal = meal_of(pday, rid)  # sized for that meal; the day's factor when it is not planned
         guests = guests_at(state.data, pday, day, meal, rid)
@@ -537,7 +550,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         return resp
 
     @page("/log", response_class=HTMLResponse)
-    def log_page(request: Request, ok: str | None = None):
+    def log_page(request: Request, ok: str | None = None, d: dt.date | None = None):
         day = state.today()
         who = request.cookies.get("who")
         today_row = {}
@@ -545,7 +558,9 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             rows = state.db.daily(who, day)
             today_row = rows[0] if rows and rows[0]["day"] == day.isoformat() else {}
         return tpl.TemplateResponse(
-            request, "log.html", ctx(request, tab="log", day=day, today_row=today_row, ok=ok)
+            request,
+            "log.html",
+            ctx(request, tab="log", day=day, today_row=today_row, ok=ok, selected=d or day),
         )
 
     @app.post("/log")
@@ -663,6 +678,16 @@ def create_app(root: str | Path | None = None) -> FastAPI:
 
     app.state.smp = state
     return app
+
+
+def _batch_for(state, plans, rid, day):
+    pday = plans.day(day)
+    if pday and pday.lunch == rid:
+        for _, sheet in session_sheets(state.data, state.db, plans, pday.lunch_cook):
+            for b in sheet:
+                if b.recipe.id == rid and any(c.eat == day for c in b.containers):
+                    return b
+    return None
 
 
 def _ahead(state, recipe, day, batch):

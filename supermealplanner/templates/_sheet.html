@@ -1,3 +1,16 @@
+{% macro task_rows(items) %}
+<ul class="tasks">
+{% for x in items %}
+  {% set link = task_link(x) %}
+  <li><small>{{ x.at }}</small>
+    {% if link and x.source == 'auto' %}{{ link_labels(x.text).removesuffix(link[1]) if x.kind in ('cook', 'shop') else link_labels(x.text) }}
+    {% else %}{{ x.text | links | replace('\n', '<br>') | safe }}{% endif %}
+    {% if link %}<a class="action" href="{{ link[0] }}">{{ link[1] }} ›</a>{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endmacro %}
+
 {% macro swaps(b) %}
   {% for c in b.containers if c.swap %}<p class="note">{{ t.date(c.eat) }} · {{ c.swap }}</p>{% endfor %}
 {% endmacro %}

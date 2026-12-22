@@ -153,7 +153,7 @@ def test_guest_sees_household_content_without_write_controls(app):
         for value in content:
             assert value in guest_page
     assert 'href="/?d=' in guest.get(f"/week?d={MONDAY}").text
-    assert 'href="/list"' in guest.get(f"/week?d={MONDAY}").text
+    assert f'href="/list?d={MONDAY}"' in guest.get(f"/week?d={MONDAY}").text
     assert "59.3" in guest.get("/progress").text
     assert "I like it" in guest.get(f"/recipe/{rid}?d={MONDAY}").text
     assert 'aria-label="Bought"' in guest.get(f"/list?d={MONDAY}").text

@@ -80,3 +80,35 @@ def test_advance_work_precedes_minutes_and_respects_swap(kitchen):
     assert "Roast peppers" in page and "Monday 6 Jan" in page
     assert "Soak Garbanzo" in page and "Sunday 5 Jan · 20:00" in page
     assert "Soak Garbanzo" not in client.get(f"/recipe/{RID}?d={SECOND}").text
+
+
+def add_job(state, kind="note", recipe=RID, date=FIRST):
+    from zoneinfo import ZoneInfo
+
+    at = dt.datetime.combine(COOK, dt.time(15), ZoneInfo(state.data.household.timezone))
+    return state.db.add_reminder(
+        1, None, at.timestamp(), "Ready the pot", recipe=recipe, date=str(date), kind=kind
+    )
+
+
+@pytest.mark.parametrize("path", ["/", "/tasks", "/batch"])
+def test_task_links_follow_dish_or_session(kitchen, path):
+    client, state, _ = kitchen
+    add_job(state, "cook")
+    add_job(state, "note", "ensalada-1")
+    page = client.get(f"{path}?d={COOK}").text
+    assert f'href="/batch?d={COOK}#{RID}-{COOK}-{FIRST}"' in page
+    assert f'href="/recipe/ensalada-1?d={FIRST}"' in page
+
+
+def test_session_anchor_and_week_tabs(kitchen):
+    client, state, _ = kitchen
+    state.data.settings.base_url = "https://example.org"
+    page = client.get(f"/tasks?d={SECOND}").text
+    assert f'href="/batch?d={COOK}#cook:{COOK}:pm"' in page
+    assert f'id="cook:{COOK}:pm"' in client.get(f"/batch?d={COOK}").text
+    for tab in ("week", "tasks", "batch", "list"):
+        nav = client.get(f"/{tab}?d={SECOND}").text.split("<nav")[1]
+        for target in ("week", "tasks", "batch", "list"):
+            assert f'href="/{target}?d={COOK}"' in nav
+        assert 'href="/"' in nav
