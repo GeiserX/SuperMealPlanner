@@ -331,6 +331,7 @@ SLOTS = "bot.slots"  # {"id,id,...": the slot's rewrite}: one consistent message
 SLOT_AHEAD_S = 1800
 SLOT_MARGIN_S = 60  # the rewrite ends this long before its slot goes out
 SLOT_MIN_S = 30  # less time than this left: the slot goes out as it was set, nothing is tried
+SLOT_TRIES = 3  # a slot whose state keeps changing is written this many times at most
 SLOT_TIMEOUT_S: float | None = None  # a cap on the rewrite's AI call; unset: one review's time
 SLOT_KEEP_S = 2 * 86400  # a rewrite is kept this long (a slot that changed never uses it)
 SLOT_RAN_OUT_DAYS = 7  # food that came in this many days back and is gone now ran out
@@ -519,7 +520,8 @@ class Bot:
         self.planned_at: float | None = None  # clock() of the last plan check started
         self.checking = False  # a plan check runs
         self.announce_since: dict[str, float] = {}  # a new plan -> clock() its announcement waits
-        self.slot_tried: set[str] = set()  # slots (_slot_key) a rewrite was tried for, once each
+        # slot (_slot_key) -> the states (slot_from) a rewrite was tried from, once each
+        self.slot_tried: dict[str, list[str]] = {}
         self.preparing = False  # prepare_slots runs
         # per chat: answers sent and not reviewed yet (verify_later), and chats a review runs for
         self.unchecked: dict[int, list[dict]] = {}
@@ -5266,10 +5268,11 @@ class Bot:
     ) -> tuple[list[tasklist.Task], list[str], dict[str, list[str]], list[dict]]:
         """What a slot of the chat's reminders says: its steps as tasks (for the buttons), each
         step's line, the reminders each step marks (task_buttons' together) and the ones it drops.
-        Without a rewrite for exactly these reminders (SLOTS, prepare_slots), one step each, as
-        they were set."""
+        Without a rewrite made from exactly these reminders and the state as it is now (SLOTS,
+        prepare_slots), one step each, as they were set."""
         kept = (self.state.db.get_kv(SLOTS) or {}).get(_slot_key(rs))
-        if not kept:
+        made_from = self.slot_from(rs) if kept else ""
+        if not made_from or kept.get("from") != made_from:
             return self.once_tasks(rs), [self.once_line(r, now) for r in rs], {}, []
         byid, slot = {r["id"]: r for r in rs}, _slot_key(rs)
         # a reminder said in several steps: its one dish may be any of theirs, so none takes it
@@ -5364,29 +5367,35 @@ class Bot:
         """Each message of the chat's reminders due within SLOT_AHEAD_S (upcoming_slots),
         rewritten as one consistent message from the state as it is now (rewrite_slot), when it
         needs it: more than one reminder (different answers wrote them, so they can repeat and
-        contradict each other), or one the state puts in doubt (slot_doubts). Kept in SLOTS for
-        exactly those reminders, so a slot that changed since goes out as it was set; tried once
-        per slot, with what is left of the time before it goes out."""
+        contradict each other), or one the state puts in doubt (slot_doubts). Kept in SLOTS with
+        what it was made from (slot_from): when a reminder's words, the menu, a task's answer or
+        the pantry change after it, the slot is written again from the new state (SLOT_TRIES at
+        most) with what is left of the time before it goes out, or goes out as it was set."""
         if self.data.settings.llm.provider == "none":
             return
         db = self.state.db
         for at, near in self.upcoming_slots(time.time() + SLOT_AHEAD_S):
             rs = [r for r in near if not self._stale(r)]
-            key = _slot_key(rs)
-            if not rs or key in (db.get_kv(SLOTS) or {}) or key in self.slot_tried:
+            if not rs:
+                continue
+            key, tried = _slot_key(rs), self.slot_tried.setdefault(_slot_key(rs), [])
+            # read before the rewrite: a change while the AI writes makes it one of the old state
+            made_from = await asyncio.to_thread(self.slot_from, rs)
+            kept = (db.get_kv(SLOTS) or {}).get(key) or {}
+            if made_from in (*tried, kept.get("from")) or len(tried) >= SLOT_TRIES:
                 continue
             try:
                 doubts = await asyncio.to_thread(self.slot_doubts, rs)
             except Exception as e:  # noqa: BLE001  this slot goes out as it was set; the rest go on
                 log.warning("could not check a slot of reminders: %s", safe(e))
-                self.slot_tried.add(key)
+                tried.append(made_from)
                 continue
             if len(rs) < 2 and not doubts:
                 continue
             left = at - time.time() - SLOT_MARGIN_S
             if left < SLOT_MIN_S:  # it would not land before the message leaves
                 continue
-            self.slot_tried.add(key)
+            tried.append(made_from)
             made = await self.rewrite_slot(rs, doubts, left)
             if made is None:
                 continue
@@ -5396,7 +5405,7 @@ class Bot:
                 for k, v in (db.get_kv(SLOTS) or {}).items()
                 if now - v.get("ts", 0) <= SLOT_KEEP_S
             }
-            db.set_kv(SLOTS, kept | {key: made | {"ts": now}})
+            db.set_kv(SLOTS, kept | {key: made | {"ts": now, "from": made_from}})
 
     def _stale(self, r: dict) -> bool:
         try:
@@ -5499,9 +5508,7 @@ class Bot:
     def slot_facts(self, rs: list[dict], doubts: list[str]) -> str:
         """The slot and the state the rewrite reads: the reminders, what the app found against
         them, the menu, every task around it with its state, and the pantry."""
-        data, db, zone = self.data, self.state.db, self._zone()
-        today = self.state.today()
-        day = dt.datetime.fromtimestamp(rs[0]["at"], zone).date()
+        zone = self._zone()
         now = dt.datetime.now(zone)
         out = [
             f"Now: {WEEKDAYS[now.weekday()]} {now:%Y-%m-%d %H:%M}.",
@@ -5516,16 +5523,35 @@ class Bot:
             out.append("\n## What the app found against them (certain)")
             out += [f"- {x}" for x in doubts]
         out += self.slot_chat(rs)
-        out += verifier.doctor_menu(data, self.t, today)
-        out += tasklist.tasks_now(
+        out += self.slot_state(rs)
+        return "\n".join(out)
+
+    def slot_state(self, rs: list[dict]) -> list[str]:
+        """The state a slot's rewrite reads: the menu, every task around it with its answer, and
+        the pantry."""
+        data, db, today = self.data, self.state.db, self.state.today()
+        day = dt.datetime.fromtimestamp(rs[0]["at"], self._zone()).date()
+        tasks = tasklist.tasks_now(
             data,
             db,
             day - dt.timedelta(days=doctor.REMINDER_LEAD_DAYS),
             day + dt.timedelta(1),
-            said=False,  # slot_chat above has the chat since the reminders were set
+            said=False,  # slot_chat has the chat since the reminders were set
         )
-        out += context.pantry_now(data, db, today)
-        return "\n".join(out)
+        menu = verifier.doctor_menu(data, self.t, today)
+        return [*menu, *tasks, *context.pantry_now(data, db, today)]
+
+    def slot_from(self, rs: list[dict]) -> str:
+        """What a slot's rewrite is made from, as a short hash: the reminders as they are set and
+        the state (slot_state). "" when it cannot be read, which no rewrite counts as made from."""
+        fields = ("id", "at", "text", "person", "recipe", "date", "kind")
+        try:
+            rows = [[r.get(k) for k in fields] for r in sorted(rs, key=lambda r: r["id"])]
+            said = json.dumps([rows, self.slot_state(rs)], default=str)
+        except Exception as e:  # noqa: BLE001  the slot goes out as it was set
+            log.warning("could not read the state of a slot: %s", safe(e))
+            return ""
+        return hashlib.sha256(said.encode()).hexdigest()[:16]
 
     def slot_chat(self, rs: list[dict]) -> list[str]:
         """What the slot's chat said after its first reminder was set (the last SLOT_CHAT_N): a

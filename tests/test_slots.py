@@ -248,6 +248,7 @@ def test_the_apps_message_carries_the_slots_rewrite_and_keeps_its_own_blocks(
 ):
     b, db = setup(data_dir, tmp_path)
     s = evening_session(b.data)
+    b.data.settings.reminders = [BATCH]
     a = db.add_reminder(-100, "ana", at(s.date, "21:30"), "Keep 1 green pepper", 7)
     c = db.add_reminder(-100, "ana", at(s.date, "21:40"), "Keep 1 green pepper for Friday", 7)
     fake_complete(monkeypatch, {"steps": [{"text": "Keep 2 green peppers", "ids": [a, c]}]})
