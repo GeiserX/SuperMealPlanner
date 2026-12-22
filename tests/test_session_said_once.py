@@ -3,13 +3,16 @@ or moved to another hour in the chat. The evening message was written from the p
 answers only took its buttons away, so a cook who had finished, or had called it off, was told to
 cook it all."""
 
+import dataclasses
 import datetime as dt
 
 import pytest
 
+from supermealplanner import bot as botmod
 from supermealplanner import tasks
 from supermealplanner.model import Reminder
 from supermealplanner.planner import Plans
+from supermealplanner.portions import session_sheets
 
 from .test_chains import at
 from .test_reminders import setup
@@ -198,6 +201,68 @@ def test_done_on_the_chats_reminders_of_a_session_closes_the_session_and_back(da
     db.mark_task(key, tasks.DONE, "ana")
     press(b, sent, "1. ✅ Done", 7)
     assert tasks.state(db, key) == tasks.DONE
+
+
+def morning(b, db, monkeypatch):
+    """The session cooked in the morning instead: its day, its key and its sheet."""
+    day, sheet = session(b, db)
+
+    def early(data, db_, plans, on):
+        return [
+            (dataclasses.replace(s, morning=True), x)
+            for s, x in session_sheets(data, db_, plans, on)
+        ]
+
+    for mod in (tasks, botmod):
+        monkeypatch.setattr(mod, "session_sheets", early)
+    return day, tasks.session_key(day, True), sheet
+
+
+def test_the_evening_reminders_of_tomorrows_morning_session_close_it(
+    data_dir, tmp_path, monkeypatch
+):
+    """They took the place of its announcement, the evening before: their answers are its own."""
+    b, db = setup(data_dir, tmp_path)
+    day, key, sheet = morning(b, db, monkeypatch)
+    eve = day - dt.timedelta(days=1)
+    assert sheet[0].recipe.name in said(b, eve)
+    rids = [cook(db, eve, "18:00", dish) for dish in sheet]
+    assert sheet[0].recipe.name not in said(b, eve)
+    keys = [f"r:{rid}" for rid in rids]
+    for k in keys[:-1]:
+        db.mark_task(k, tasks.DONE, "ana")
+        b.close_sessions([k], "ana")
+        assert tasks.state(db, key) == tasks.UNKNOWN  # another dish is not said to be done
+    db.mark_task(keys[-1], tasks.DONE, "ana")
+    b.close_sessions([keys[-1]], "ana")
+    assert tasks.state(db, key) == tasks.DONE
+    assert key not in {x.key for x in b.unanswered(day + dt.timedelta(days=1))}
+    db.mark_task(keys[0], tasks.NOT_DONE, "ana")
+    b.close_sessions([keys[0]], "ana")
+    assert tasks.state(db, key) == tasks.UNKNOWN
+
+
+def test_a_reminder_closes_no_session_it_did_not_silence(data_dir, tmp_path):
+    """Of before noon, or of another evening: the session was announced all the same."""
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    for on, hm in ((day, "09:00"), (day - dt.timedelta(days=1), "18:00")):
+        keys = [f"r:{cook(db, on, hm, dish)}" for dish in sheet]
+        assert HEAD in said(b, day)
+        for k in keys:
+            db.mark_task(k, tasks.DONE, "ana")
+        b.close_sessions(keys, "ana")
+        assert tasks.state(db, tasks.session_key(day, False)) == tasks.UNKNOWN
+
+
+def test_a_dish_left_out_of_a_session_marked_done_is_asked_about(data_dir, tmp_path):
+    """The session's button was under the other dishes only."""
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rid = cook(db, day, "16:00", sheet[0])
+    db.mark_task(tasks.session_key(day, False), tasks.DONE, "ana")
+    asked = {x.key for x in b.unanswered(day + dt.timedelta(days=1))}
+    assert f"r:{rid}" in asked
 
 
 def test_the_morning_asks_about_a_session_once(data_dir, tmp_path):

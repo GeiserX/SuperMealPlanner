@@ -4242,8 +4242,7 @@ class Bot:
         now: a session done, called off or already said by the chat's reminders is not said again."""
         tomorrow = day + dt.timedelta(days=1)
         jobs = tasklist.still_open(self.state.db, self.kitchen_tasks(day, tomorrow))
-        sessions = (tasklist.session_key(day, False), tasklist.session_key(tomorrow, True))
-        cooks = [next((x for x in jobs if x.key == key), None) for key in sessions]
+        cooks = [next((x for x in jobs if x.key == k), None) for k in self.evening_sessions(day)]
         out = [left for x in cooks if x and (left := self.left_to_say(x, day))]
         tonight = [x for x in jobs if x.day == day and x.source == "auto"]
         # nothing is soaked for a session called off, or done already
@@ -4258,6 +4257,13 @@ class Bot:
             out
             + [x for x in tonight if x.kind == "soak" and (not off or cooked & set(x.dishes))]
             + [x for x in tonight if x.kind == "thaw"]
+        )
+
+    @staticmethod
+    def evening_sessions(day: dt.date) -> tuple[str, str]:
+        """The sessions the evening of `day` announces: its own and the next morning's."""
+        return tasklist.session_key(day, False), tasklist.session_key(
+            day + dt.timedelta(days=1), True
         )
 
     def left_to_say(self, cook: tasklist.Task, day: dt.date) -> tasklist.Task | None:
@@ -4287,18 +4293,21 @@ class Bot:
         return [r for r in rows if noon.timestamp() <= r["at"] < end.timestamp()]
 
     def close_sessions(self, keys: list[str], who) -> None:
-        """A chat reminder just answered may be about a session the app asks about too: once every
-        dish of it is in a reminder marked done, the session is done; and one of them not done
-        after all takes that back, so the morning asks."""
+        """A chat reminder just answered may be of a session the evening message left out for it
+        (left_to_say: that evening's, or the next morning's): once every dish of it is in a
+        reminder marked done, the session is done; and one of them not done after all takes that
+        back, so the morning asks."""
         db, zone = self.state.db, self._zone()
         rows = [db.reminder(int(k[2:])) for k in keys if k.startswith("r:") and k[2:].isdigit()]
         for day in {dt.datetime.fromtimestamp(r["at"], zone).date() for r in rows if r}:
             mine = self.chat_rows_of(day)
             said = db.task_states([f"r:{r['id']}" for r in mine])
-            for x in self.kitchen_tasks(day, day):
-                told = tasklist.told(x, mine) if x.kind == "cook" else {}
+            for x in self.kitchen_tasks(day, day + dt.timedelta(days=1)):
+                if x.key not in self.evening_sessions(day):
+                    continue
+                told = tasklist.told(x, mine)
                 touched = {f"r:{r['id']}" for rs in told.values() for r in rs}
-                if x.source != "auto" or not touched & set(keys):
+                if not touched & set(keys):
                     continue
                 states = {said.get(k, tasklist.UNKNOWN) for k in touched}
                 whole = {rid for rid, _ in x.dishes} <= set(told)
@@ -4345,9 +4354,13 @@ class Bot:
         found = tasklist.tracked(self.data, db, first, day - dt.timedelta(days=1), bot=self)
         said = db.task_states([x.key for x in found])
         asked = db.get_kv(TASK_ASKED) or {}
-        # a chat reminder to cook a dish of that day's session is the session: asked once
+        # a chat reminder to cook a dish of that day's session is the session: asked once, unless
+        # the session was marked done, which its button may have said of the other dishes only
         cooks = {
-            (x.day, *d) for x in found if x.kind == "cook" and x.source == "auto" for d in x.dishes
+            (x.day, *d)
+            for x in found
+            if x.kind == "cook" and x.source == "auto" and said.get(x.key) != tasklist.DONE
+            for d in x.dishes
         }
         return [
             x
