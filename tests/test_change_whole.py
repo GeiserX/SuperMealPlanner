@@ -7,6 +7,7 @@ import datetime as dt
 import threading
 
 import pytest
+import yaml
 
 from supermealplanner import changes, menu, pantry, tasks
 from supermealplanner.db import DB
@@ -387,12 +388,10 @@ def test_a_pantry_or_a_step_that_fails_after_the_commit_is_told_and_never_replay
     ask(b)
     ask(b, "@chefbot thanks")
     said, *_ = texts(b)
-    saved, lost = {
-        "pantry": ("Done: guests (Sun, lunch)", "Not saved: the pantry, what was done."),
-        "tasks": ("Done: guests (Sun, lunch), the pantry", "Not saved: what was done."),
-    }[breaks]
     assert "All noted." not in said and b.t("bot_error") not in said
-    assert saved in said and said.endswith(lost)
+    assert "Done: guests (Sun, lunch).\n" in said
+    assert said.endswith("Not saved: the pantry, what was done.")
+    assert b.state.db.lots() == []  # the pantry written before the step failed goes back too
     asked = [t for t in turns(data_dir) if "two guests on Sunday" in t["new"][0]["content"]]
     assert len(asked) == 1
 
@@ -408,6 +407,97 @@ def test_a_pantry_that_fails_alone_changed_nothing_and_says_so(data_dir, tmp_pat
     ask(b)
     assert texts(b) == [f"Not saved: the pantry. {b.t('change_failed')}"]
     assert len(turns(data_dir)) == 1
+
+
+def test_a_pantry_that_fails_on_its_second_food_keeps_none_of_it(data_dir, tmp_path, monkeypatch):
+    b = direct(ChatBot(plugin_data(data_dir), DB(tmp_path / "b.db")))
+    db, real = b.state.db, b.state.db.add_lot
+
+    def second_fails(iid, *a, **k):
+        if db.lots():
+            raise OSError("disk full")
+        real(iid, *a, **k)
+
+    monkeypatch.setattr(db, "add_lot", second_fails)
+    raw = {"asked": True, "pantry": {"lenteja": 200, "lechuga": 300}}
+    reply(data_dir, text="Noted.\n" + block(raw))
+    ask(b)
+    assert texts(b) == [f"Not saved: the pantry. {b.t('change_failed')}"]
+    assert db.lots() == []
+
+
+def test_a_step_that_cannot_be_stored_beside_a_change_that_waits_starts_no_second_try(
+    data_dir, tmp_path, monkeypatch
+):
+    b, db = vsetup(data_dir, tmp_path)
+    key = tasks.session_key(evening_session(b.data).date, False)
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(db, "mark_task", broken)
+    cfg(data_dir, text="Noted.\n" + block({"tasks": {key: "done"}}))
+    say(b, "@chefbot we cooked")
+    assert texts(b) == [f"Not saved: what was done. {b.t('change_failed')}"]
+    assert len(lines(data_dir, "turns.jsonl")) == 1
+
+
+def test_a_step_told_again_by_the_second_try_never_undoes_a_button_tapped_meanwhile(
+    data_dir, tmp_path
+):
+    b, db = vsetup(data_dir, tmp_path)
+    key = tasks.session_key(evening_session(b.data).date, False)
+    told = {"tasks": {key: "done"}}
+    cfg(
+        data_dir,
+        text="Noted.\n" + block({**told, "pantry": {"unicorn": 200}}),
+        revised="Noted, but which food is it?\n" + block(told),
+    )
+    real, seen = b.refused, []
+
+    def tapped(*a, **k):  # while the answer is written again, somebody says it was not done
+        seen.append(tasks.state(db, key))
+        db.mark_task(key, tasks.NOT_DONE, "ben")
+        return real(*a, **k)
+
+    b.refused = tapped
+    say(b, "@chefbot cooked, and there is unicorn left")
+    assert seen == [tasks.DONE] and tasks.state(db, key) == tasks.NOT_DONE
+    (said,) = texts(b)
+    assert said.startswith("Noted, but which food is it?") and "✓" not in said
+
+
+def test_a_change_being_saved_when_the_bot_is_stopped_is_finished_and_remembered(
+    data_dir, tmp_path, monkeypatch
+):
+    b, _remote = committed_bot(data_dir, tmp_path, monkeypatch)
+    generate(b.data, MONDAY, 4).save(plans_dir(b.data) / f"{MONDAY}.yaml")
+    inside, go_on, real = threading.Event(), threading.Event(), changes.apply
+
+    def files(*a, **k):
+        inside.set()
+        go_on.wait(10)
+        return real(*a, **k)
+
+    monkeypatch.setattr(changes, "apply", files)
+    item = {"change": {"asked": True, "set": GUESTS, "plan": [HAKE]}, "asker": "ana", "chat": -100}
+
+    async def stopped():
+        work = asyncio.create_task(b.apply(item, asked=True))
+        await asyncio.to_thread(inside.wait, 10)
+        work.cancel()
+        await asyncio.sleep(0.05)
+        held = b.writing.locked()
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await work
+        return held
+
+    assert run(stopped()) is True and not b.writing.locked()
+    assert load(data_dir).household.guests == {"sunday_lunch": 2}
+    plan = yaml.safe_load((plans_dir(b.data) / f"{MONDAY}.yaml").read_text())
+    assert "merluza-cena-1" in str(next(d for d in plan["days"] if str(d["date"]) == WEDNESDAY))
+    assert "Done: the menu, guests (Sun, lunch)" in heard(b)
 
 
 def test_the_bots_own_change_saved_by_half_is_told_too(data_dir, tmp_path, monkeypatch):

@@ -492,6 +492,8 @@ class Bot:
         self.again: set[int] = set()  # chats whose next turn rewrites an answer that was not sent
         # chats whose next turn writes again an answer whose change was not made, with the reason
         self.unmade: dict[int, str] = {}
+        # and what that answer said was done of a step, which was recorded all the same
+        self.recorded: dict[int, dict[str, str]] = {}
         # bot.answer_scope all: the people's messages of a turn that failed before anything reached
         # the chat; they join the chat's next turn, so its answer covers them (hold)
         self.held: dict[int, list[Item]] = {}
@@ -1816,6 +1818,7 @@ class Bot:
         rewrite = chat_id in self.again  # this turn rewrites an answer that was not sent
         self.again.discard(chat_id)
         unmade = self.unmade.pop(chat_id, None)  # why the last answer's change was not made
+        recorded = self.recorded.pop(chat_id, {})
         typer = None
         try:
             # lines without a mention only (bot.answer_scope all): the answer is often nothing, so
@@ -1954,7 +1957,7 @@ class Bot:
                 elif reply is not None and missed:  # the next turn sends them, at the head
                     self.queues[chat_id] = [*missed, *self.queues.get(chat_id, [])]
             if unmade and (deferred or again):  # that turn still has to hear why
-                self.unmade[chat_id] = unmade
+                self.unmade[chat_id], self.recorded[chat_id] = unmade, recorded
             if failed:
                 self.hold(chat_id, [*items, *turn_state.pulled])
             self.running.pop(chat_id, None)
@@ -2000,6 +2003,15 @@ class Bot:
                     return write_again(AUTO_WHY.format(keys=", ".join(sorted(dropped))))
                 left_out = changes.unsaved(dropped, data, self.t) or self.t("change_part_unnamed")
             change = {k: v for k, v in change.items() if k in AUTO_KEYS} or None
+        if recorded and isinstance(change, dict) and isinstance(change.get("tasks"), dict):
+            # told again by the second try: a button tapped since then is newer, and stays
+            tapped = {k for k, v in recorded.items() if tasklist.state(db, k) != v}
+            tasks = {k: v for k, v in change["tasks"].items() if k not in tapped}
+            change = {**change, "tasks": tasks}
+            if not tasks:
+                del change["tasks"]
+            if not any(k != "asked" for k in change):
+                change = None
         # a change and a proposal wait for the person whose request they answer
         decider, clear = self.decider(covered, whose)
         text, acts = gestures.extract(text, data.settings.bot.photo_hosts, self.t("file_name"))
@@ -2072,7 +2084,7 @@ class Bot:
             item = {"change": told, "asker": decider.who, "chat": chat_id, "refusal": refusal}
             item["reminders"] = bool(listed)
             line = await self.apply(item, asked=True)
-            if refusal and text and not (silent or unmade):
+            if refusal and text and not (silent or unmade or refusal.get("final")):
                 return write_again(refusal["why"])
             tail.append(line)
         if isinstance(change, dict) and not now and not followup:
@@ -2080,6 +2092,8 @@ class Bot:
             # like one made at once, never in a message after it
             unfit = self.unfit(change, decider.who, own)
             if unfit and text and not unmade and (own or decider.who):
+                if tail:
+                    self.recorded[chat_id] = told["tasks"]
                 self.refused({"change": change, "chat": chat_id}, unfit)
                 return write_again(unfit + (f". Only this was made: {tail[0]}" if tail else ""))
             now = bool(unfit)
@@ -3489,11 +3503,32 @@ class Bot:
         that shows it (changes.summary), never the values. Settings and recipes are one git commit
         in the data repo; menu changes are written under state/. asked: nobody saw the change yet;
         the field by field lines go into the commit either way. One change at a time, from its
-        first check to its last write: another one in between would make half of it wrong."""
-        async with self.writing:
-            return await self._apply(pending, asked)
+        first check to its last write: another one in between would make half of it wrong. A stop
+        waits for it too: a commit goes on in its thread, so the rest of the change must follow."""
+        work = asyncio.create_task(self._apply(pending, asked))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.wait([work])
+            if pending.get("chat") is not None and not work.cancelled() and not work.exception():
+                self.quiet(pending["chat"], work.result())  # nobody is left to say it
+            raise
 
     async def _apply(self, pending: dict, asked: bool) -> str:
+        async with self.writing:
+            return await self._make(pending, asked)
+
+    def _store(self, proposal: changes.Proposal, who: str | None) -> None:
+        """The pantry and what was done of a step, in the database: all of it or none."""
+        db = self.state.db
+        with db.whole():
+            if proposal.pantry:
+                pantry.correct(self.data, db, proposal.pantry)
+            # what someone said in words of a step, as its buttons would store it
+            for key, state in proposal.tasks.items():
+                db.mark_task(key, state, who)
+
+    async def _make(self, pending: dict, asked: bool) -> str:
         t = self.t
         try:
             # the data may have moved on since the proposal
@@ -3624,21 +3659,15 @@ class Bot:
                 if sha:  # the files are saved all the same: say so, and what was not
                     return half(replace(proposal, plan=[], pantry={}, tasks={}), *AUTO_KEYS)
                 return "\n".join([*out, line])
-        left = ["pantry", "tasks"]
         try:
-            if proposal.pantry:  # the database, like the menu: no token needed
-                await asyncio.to_thread(pantry.correct, self.data, self.state.db, proposal.pantry)
-            left.remove("pantry")
-            # what someone said in words of a step, as its buttons would store it
-            for key, state in proposal.tasks.items():
-                self.state.db.mark_task(key, state, pending.get("asker"))
+            if proposal.pantry or proposal.tasks:  # like the menu: no token needed
+                await asyncio.to_thread(self._store, proposal, pending.get("asker"))
         except Exception as e:  # noqa: BLE001
             log.warning("saving the pantry or a step failed: %s", safe(e))
             pending.get("refusal", {})["final"] = True
             line = self.refused(pending, type(e).__name__, saving=True)
-            if sha or proposal.plan or (proposal.pantry and "pantry" not in left):
-                made = {} if "pantry" in left else proposal.pantry
-                return half(replace(proposal, pantry=made, tasks={}), *left)
+            if sha or proposal.plan:
+                return half(replace(proposal, pantry={}, tasks={}), "pantry", "tasks")
             return "\n".join([*out, line])
         if sha or proposal.plan or proposal.pantry or proposal.tasks:
             done = changes.summary(proposal, self.data, t)
@@ -3979,6 +4008,7 @@ class Bot:
                 self.queues.pop(chat_id, None)
                 self.queued(chat_id)
             self.unmade.pop(chat_id, None)
+            self.recorded.pop(chat_id, None)
             self.again.discard(chat_id)
         if conv.get("id"):
             try:
