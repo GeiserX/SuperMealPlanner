@@ -381,11 +381,11 @@ REMIND_ME_COOK = "with their id in\nthe person field: `- 2026-01-18 23:00 | Soak
 
 REMIND_DIRECT = """The app sets every reminder you list at once, for the
 person it names, and adds one line to your answer saying so: never ask whether they want one
-("shall I remind you?"), and do not say it is set yourself. A step the chat already has a reminder
-for (the same dish and step, at another time of the same day; a soak or a thaw, on another day too)
-moves that reminder to the new time. To move any other step to another day, cancel its reminder and
-list it again: without the cancel both stay. Two steps of one dish are two reminders: to change
-one, cancel it by its id and list it again, and the other stays as it is.
+("shall I remind you?"), and do not say it is set yourself. To change
+a reminder the chat already has (its time, its day or its words), cancel it by its id and list it
+again: without the cancel both stay, and the household reads two. Only one listed again with its
+very same words moves without it, to another time of its day (a soak or a thaw, to another day too).
+Two steps of one dish are two reminders: changing one leaves the other as it is.
 """
 
 DIRECT = """

@@ -4921,23 +4921,25 @@ class Bot:
     def move_same_steps(
         self, chat_id: int, items: list[dict], uid, member: bool, gone: list[dict] | tuple = ()
     ) -> list[str]:
-        """bot.ask_first off: a listed reminder for a step the chat already has pending
-        (_moves) moves that one, the nearest in time, to its time and words instead of a second
-        one beside it. gone: the ones the same answer cancelled; a listed reminder that takes the
-        place of one of those moves no other. Takes the moved ones out of `items`; what it says
-        of each."""
+        """bot.ask_first off: a listed reminder that is one the chat already has pending at
+        another time (_moves) moves that one, the nearest in time, instead of a second one beside
+        it; in doubt both stay. gone: the ones the same answer cancelled; a listed reminder that
+        takes the place of one of those moves no other. Takes the moved ones out of `items`; what
+        it says of each."""
         db, said, taken = self.state.db, [], set()
+        cancelled = {o["id"] for o in gone}
         for r in list(items):
             found = [
                 o
                 for o in [*db.reminders(chat_id), *gone]
-                if o["id"] not in taken and (member or uid == o["by"]) and self._moves(o, r)
+                if o["id"] not in taken
+                and (member or uid == o["by"])
+                and self._moves(o, r, o["id"] in cancelled)
             ]
             if not found:
                 continue
-            cancelled = {o["id"] for o in gone}
 
-            def rank(o: dict, r: dict = r, cancelled: set = cancelled) -> tuple:
+            def rank(o: dict, r: dict = r) -> tuple:
                 away = abs(o["at"] - r["at"])
                 return away >= 60, o["id"] not in cancelled, away
 
@@ -5028,7 +5030,7 @@ class Bot:
         older offer's buttons go (its message too when it was a message of its own), so two offers
         never say different things at once; the new answer lists again what still holds.
         correction: the offer of a follow-up, which lists only what it corrects. The older offers
-        keep what nobody tapped yet; only a step it lists again gives way (_same_step), and an
+        keep what nobody tapped yet; only a step it clearly lists again gives way (_again), and an
         older offer left with nothing open goes."""
         people = self.data.settings.bot.people
         persons = list(dict.fromkeys(r["person"] for r in items if r["person"]))
@@ -5052,9 +5054,7 @@ class Bot:
                     r
                     for o in old
                     for r in o.get("items") or []
-                    if not r.get("done")
-                    and not any(r is x for x in given)
-                    and self._same_step(r, n)
+                    if not r.get("done") and not any(r is x for x in given) and self._again(r, n)
                 ]
                 if open_:
                     given.append(min(open_, key=lambda r, n=n: abs(r["at"] - n["at"])))
@@ -5087,15 +5087,26 @@ class Bot:
 
         return words(a) == words(b)
 
-    def _moves(self, old: dict, new: dict) -> bool:
-        """A new reminder that is a pending one at another time: the same step (_same_step), on
-        the same day. A dish can take two steps of a kind (its tray made ready the night before,
-        baked the next day), and one never takes the other's place. A soak or a thaw happens once,
-        so it moves to another day too."""
+    @staticmethod
+    def _again(old: dict, new: dict) -> bool:
+        """Clearly one step listed again: the same words, whatever clock time they say (at the very
+        same minute, other amounts too), and no other dish, day or kind. One dish has several steps
+        of a kind (boil the potatoes, brown the top), so other words are another step."""
+        number = r"\d+" if abs(old["at"] - new["at"]) < 60 else r"\b\d{1,2}:\d{2}\b"
+        words = [_same_words(re.sub(number, " ", str(r.get("text") or ""))) for r in (old, new)]
+        both = [(old.get(k), new.get(k)) for k in ("recipe", "date", "kind")]
+        return words[0] == words[1] and not any(a and b and a != b for a, b in both)
+
+    def _moves(self, old: dict, new: dict, cancelled: bool) -> bool:
+        """A new reminder that is an older one at another time: a pending one only when it is
+        clearly listed again (_again); one the answer cancelled, when it is for the same dish, day
+        and kind (_same_step). On the same day, but for a soak or a thaw, which happens once: a
+        dish's tray is made ready the night before and baked the next day."""
         zone = self._zone()
         days = {dt.datetime.fromtimestamp(r["at"], zone).date() for r in (old, new)}
         once = new.get("recipe") and new.get("kind") in (*doctor.SOAKS, "thaw")
-        return self._same_step(old, new) and bool(once or len(days) == 1)
+        same = self._again(old, new) or (cancelled and self._same_step(old, new))
+        return same and bool(once or len(days) == 1)
 
     async def retire_offer(self, client, offer: dict) -> None:
         """A replaced offer leaves the chat: a message of its own is deleted, an answer that

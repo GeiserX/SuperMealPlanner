@@ -43,12 +43,56 @@ def test_a_new_time_for_one_step_leaves_the_dishs_other_step_alone(data_dir, tmp
     assert db.reminder(bake)["state"] == "cancelled"
 
 
-def test_listed_again_without_the_cancel_it_moves_the_one_of_its_day(data_dir, tmp_path):
-    b, db, (tray, bake), link = dish_steps(data_dir, tmp_path, TRAY, BAKE)
+def test_listed_again_without_the_cancel_the_same_words_move_and_others_stay_beside(
+    data_dir, tmp_path
+):
+    b, db, (_, bake), link = dish_steps(data_dir, tmp_path, TRAY, BAKE)
     when, at = ahead(2, 13)
     ask(b, data_dir, (when, "Turn the oven on", "ana", "", link))
-    assert pending(db) == [(ahead(1, 21)[1], "Make the tray ready"), (at, "Turn the oven on")]
-    assert db.reminder(bake)["at"] == at and db.reminder(tray)["at"] == ahead(1, 21)[1]
+    kept = [(ahead(1, 21)[1], "Make the tray ready"), (ahead(2, 14)[1], "Bake it")]
+    assert sorted(pending(db)) == sorted([*kept, (at, "Turn the oven on")])
+    ask(b, data_dir, (when, "Bake it!", "ana", "", link))
+    assert db.reminder(bake)["at"] == at and len(pending(db)) == 3
+
+
+def test_two_steps_of_a_dish_on_one_day_never_take_each_others_place(data_dir, tmp_path):
+    """Both are «cook» for one dish and one day: only the words tell them apart."""
+    b, db, _, link = dish_steps(data_dir, tmp_path, (2, 16, "Boil the potatoes"))
+    when, at = ahead(2, 20)
+    ask(b, data_dir, (when, "Brown the top", "ana", "", link))
+    boil = (ahead(2, 16)[1], "Boil the potatoes")
+    assert pending(db) == [boil, (at, "Brown the top")]
+    later, then = ahead(2, 21)
+    ask(b, data_dir, (later, "Brown the top", "ana", "", link))
+    assert pending(db) == [boil, (then, "Brown the top")]  # a new time for the same step
+
+
+def test_two_foods_of_a_dish_to_thaw_or_soak_are_two_steps(data_dir, tmp_path):
+    for kind in ("soak", "thaw"):
+        path = tmp_path / kind
+        path.mkdir()
+        b, db, _, link = dish_steps(data_dir, path, (1, 20, "Start the beans"), kind=kind)
+        when, at = ahead(1, 21)
+        ask(b, data_dir, (when, "Start the peas", "ana", "", link))
+        assert pending(db) == [(ahead(1, 20)[1], "Start the beans"), (at, "Start the peas")]
+
+
+def test_a_time_inside_the_words_is_not_another_step(data_dir, tmp_path):
+    b, db, _, link = dish_steps(data_dir, tmp_path, (2, 13, "Bake it at 13:00, tray 1"))
+    when, at = ahead(2, 14)
+    ask(b, data_dir, (when, "Bake it at 14:00, tray 1", "ana", "", link))
+    assert pending(db) == [(at, "Bake it at 14:00, tray 1")]
+    when, two = ahead(2, 15)
+    ask(b, data_dir, (when, "Bake it at 15:00, tray 2", "ana", "", link))
+    assert pending(db) == [(at, "Bake it at 14:00, tray 1"), (two, "Bake it at 15:00, tray 2")]
+
+
+def test_the_same_words_about_another_dish_are_another_step(data_dir, tmp_path):
+    b, db, _, _ = dish_steps(data_dir, tmp_path, (2, 13, "Take it out"))
+    other, day = served(b, ahead(3)[0])
+    when, at = ahead(2, 14)
+    ask(b, data_dir, (when, "Take it out", "ana", "", f"dish {other} {day} cook"))
+    assert pending(db) == [(ahead(2, 13)[1], "Take it out"), (at, "Take it out")]
 
 
 def test_a_new_step_the_night_before_does_not_take_the_place_of_the_cooking(data_dir, tmp_path):
@@ -94,22 +138,33 @@ def test_the_same_words_on_another_day_are_another_reminder(data_dir, tmp_path):
     assert [r["at"] for r in db.reminders(-100)] == [ahead(1)[1], at]
 
 
-def test_a_corrected_offer_gives_way_and_the_dishs_other_step_stays_offered(data_dir, tmp_path):
+def test_a_corrected_offer_gives_way_and_the_dishs_other_steps_stay_offered(data_dir, tmp_path):
+    """The step it corrects is the one with its words; in other words it is another step."""
     from .test_settings_stores_bot import run
 
     b, _ = setup(data_dir, tmp_path)
     step = {"recipe": "stew", "date": "2026-11-03", "kind": "cook", "person": "ana", "done": None}
-    tray, bake = ({**step, "at": ahead(d, h)[1], "text": x} for d, h, x in (TRAY, BAKE))
-    first = {"key": "o1", "chat": -100, "msg": 7, "alone": True, "for": [7], "items": [tray, bake]}
-    b.state.db.set_kv(botmod.REMIND, [{**first, "ts": time.time()}])
-    new = [{**step, "at": ahead(2, 13)[1], "text": "Turn the oven on"}]
-    run(b.keep_offer(None, -100, "o2", 8, new, [], alone=True, correction=True))
-    old, _ = b._offers()
-    assert [r["done"] for r in old["items"]] == [None, "replaced"]
+
+    def corrected(day, hour, text, *more):
+        steps = [
+            {**step, "at": ahead(d, h)[1], "text": x} for d, h, x in ((2, 9, "Cut it"), BAKE, *more)
+        ]
+        first = {"key": "o1", "chat": -100, "msg": 7, "alone": True, "for": [7], "items": steps}
+        b.state.db.set_kv(botmod.REMIND, [{**first, "ts": time.time()}])
+        new = [{**step, "at": ahead(day, hour)[1], "text": text}]
+        run(b.keep_offer(None, -100, "o2", 8, new, [], alone=True, correction=True))
+        return [r["done"] for r in b._offers()[0]["items"]]
+
+    assert corrected(2, 13, "Bake it") == [None, "replaced"]  # its new time
+    assert corrected(2, 13, "Turn the oven on") == [None, None]
+    assert corrected(2, 14, "Make the sauce") == [None, None]
+    beans = (2, 14, "Boil 200 g of beans")
+    assert corrected(2, 14, "Boil 300 g of beans", beans) == [None, None, "replaced"]
 
 
 def test_the_ai_is_told_how_to_move_a_step_to_another_day(data_dir, tmp_path):
     b, _ = setup(data_dir, tmp_path)
     direct(b)
     said = " ".join(context.rules(b.data).split())
-    assert "To move any other step to another day, cancel its reminder and list it again" in said
+    assert "cancel it by its id and list it again: without the cancel both stay" in said
+    assert "list one line for each dish the session cooks, each with its own dish" in said
