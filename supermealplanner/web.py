@@ -28,6 +28,7 @@ from .planner import (
     day_menu,
     meal_of,
     meals_now,
+    nibbles,
     paused_days,
     plan_for,
     served_as,
@@ -474,15 +475,20 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         if rid not in state.data.recipes:
             raise HTTPException(404)
         day = parse_day(d)
-        plan = plan_for(state.data, day)
-        pday = plan.day(day) if plan else None
-        batch = (
-            _batch_for(state, Plans(state.data, plan), rid, day)
-            if pday and rid == pday.lunch
-            else None
-        )
+        plans = Plans(state.data)
+        pday = plans.day(day)
+        batch = _batch_for(state, plans, rid, day)
         r = served_as(state.data, pday, rid)  # as that day serves it
         meal = meal_of(pday, rid)  # sized for that meal; the day's factor when it is not planned
+        stale = bool(d and not meal and not (pday and r in nibbles(state.data, pday)))
+        replacement = None
+        if stale:
+            # Search the visible plan, including later revisions and pauses.
+            dates = {x.date for p in plans.raw for x in p.days if meal_of(x, rid)}
+            served_on = [date for date in dates if meal_of(plans.day(date), rid)]
+            replacement = min(
+                (date for date in served_on if date > day), default=max(served_on, default=None)
+            )
         guests = guests_at(state.data, pday, day, meal, rid)
         plates = []
         for p in state.data.household.people:
@@ -497,6 +503,8 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 r=r,
                 meal=meal,
                 ahead=_ahead(state, r, day if meal else None, batch),
+                stale=stale,
+                replacement=replacement,
                 plate_count=len(plates) + guests,
                 batch=batch,
                 swap=swap_label(state.data, pday, meal) if meal else "",

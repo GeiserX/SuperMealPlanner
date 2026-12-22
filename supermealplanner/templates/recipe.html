@@ -3,6 +3,10 @@
 {% block title %}{{ r.name }}{% endblock %}
 {% block main %}
 <header class="bar"><a href="javascript:history.back()">‹</a><h1>{{ r.name }}</h1><span></span></header>
+{% if stale %}
+<p class="note warn">{{ t('recipe_unplanned', date=t.date(day)) }}
+{% if replacement %}<a class="action" href="/recipe/{{ r.id }}?d={{ replacement }}">{{ t('recipe_served', date=t.date(replacement)) }} ›</a>{% endif %}</p>
+{% endif %}
 {% if ahead %}
 <section class="note"><h2>{{ t('recipe_ahead') }}</h2>
 {% for step, due, at in ahead %}<div>{{ step }}{% if due %} · {{ t.date(due) }}{% if at %} · {{ at }}{% endif %}{% endif %}</div>{% endfor %}

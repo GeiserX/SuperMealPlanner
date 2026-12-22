@@ -262,3 +262,19 @@ def test_selected_store_pack_survives_navigation_tick_and_undo(kitchen):
     assert not state.db.lots()
     client.post("/list/tick", data={"item": "yogur", "week": str(COOK)})
     assert state.db.lots()[0]["qty"] == 2000
+
+
+def test_stale_recipe_offers_next_serving_then_previous(kitchen):
+    from supermealplanner.planner import save_paused
+
+    client, state, _ = kitchen
+    stale = f"/recipe/{RID}?d={COOK}"
+    assert "Not on the menu" in client.get(stale).text
+    assert f'href="{RECIPE}"' in client.get(stale).text
+    save_paused(state.data, {FIRST})
+    assert f'href="/recipe/{RID}?d={SECOND}"' in client.get(stale).text
+    later = SECOND + dt.timedelta(days=1)
+    assert f'href="/recipe/{RID}?d={SECOND}"' in client.get(f"/recipe/{RID}?d={later}").text
+    save_paused(state.data, set())
+    assert "Not on the menu" not in client.get(RECIPE).text
+    assert "Not on the menu" not in client.get(f"/recipe/{RID}").text
