@@ -84,7 +84,7 @@ def test_a_turn_with_a_change_cancels_and_reminders_sends_one_message(
     text = said["text"]
     assert db.reminder(old)["state"] == "cancelled"
     # the change in one line, with the recipe's new name and its page, never the field diffs
-    assert "✓ Done: recipe «Chicken curry with mango sauce and rice», guests (sunday_lunch)" in text
+    assert "✓ Done: recipe «Chicken curry with mango sauce and rice», guests (Sun, lunch)" in text
     assert "https://meals.example/recipe/pollo-0" in text
     assert "Pollo 0" not in text  # the old name nowhere
     assert "→" not in text and "kcal" not in text and "Dice the breast" not in text
@@ -171,7 +171,8 @@ def test_a_refused_change_tells_the_household_plainly_and_the_ai_why(data_dir, t
     reply(data_dir, text="Noted.\n" + block({"asked": True, "notes": notes}))
     run(b.handle(None, msg("@chefbot remember all this", user=8)))
     (said,) = [p["text"] for p in sends(b, -100)]
-    assert said.startswith("Noted.") and said.endswith(f"\n\n{b.t('change_invalid')}")
+    # never the "Noted." of a change that was not made, asked for again once
+    assert said == f"Not saved: notes on Ana. {b.t('change_invalid')}"
     assert f"at most {changes.NOTES_MAX}" not in said  # the app's own words stay out of the chat
     assert f"at most {changes.NOTES_MAX}" in refusals(db)[-1]  # and reach the AI with the next turn
 
@@ -230,11 +231,11 @@ def test_a_waiting_change_with_a_new_ingredient_and_its_pantry_is_shown_and_made
     assert [(r["ingredient"], r["qty"]) for r in db.lots()] == [("basmati", 500)]
 
 
-def test_a_change_the_app_cannot_word_is_refused_and_the_answer_still_goes(
+def test_a_change_the_app_cannot_word_is_refused_and_the_turn_still_ends(
     data_dir, tmp_path, monkeypatch
 ):
-    """A bug in wording a change costs only that change: the answer is sent, the change is refused
-    with a reason the AI reads, and the turn does not fail."""
+    """A bug in wording a change costs only that change: it is refused with a reason the AI reads,
+    the chat hears what was not saved, and the turn does not fail."""
     data = plugin_data(data_dir)
     db = DB(tmp_path / "b.db")
     b = ChatBot(data, db)
@@ -246,8 +247,7 @@ def test_a_change_the_app_cannot_word_is_refused_and_the_answer_still_goes(
     reply(data_dir, text="Lentils on Friday?\n" + block({"pantry": {"lenteja": 200}}))
     run(b.handle(None, msg("@chefbot ideas?", user=8)))
     said = [p["text"] for p in sends(b, -100)]
-    assert b.t("bot_error") not in said
-    assert said[0].startswith("Lentils on Friday?") and b.t("change_invalid") in said
+    assert said == [f"Not saved: the pantry. {b.t('change_invalid')}"]
     assert "could not read this change" in refusals(db)[-1]
 
 

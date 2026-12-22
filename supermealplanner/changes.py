@@ -56,7 +56,7 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString, LiteralScalarStri
 from ruamel.yaml.util import load_yaml_guess_indent
 
 from . import menu
-from .model import Data, DataError, Ingredient, check
+from .model import Data, DataError, Ingredient, check, load
 from .pantry import Part
 
 log = logging.getLogger("supermealplanner")
@@ -111,7 +111,9 @@ INGREDIENT_FIELDS = (
 )
 NOTES_MAX = 50  # chat notes per person
 NOTE_MAX = 300  # characters in one
-INSTRUCTIONS_MAX = 4000  # characters of the assistant's own instructions a chat change may set
+# characters of the assistant's own instructions a chat change may set: every turn reads them whole,
+# so they stay a few pages. A longer text (written by hand) may still be edited, not made longer
+INSTRUCTIONS_MAX = 12_000
 LISTS_BY_ID = {"people", "reminders"}  # lists whose items are addressed by their id
 BLOCK = re.compile(r"```change[ \t]*\n(.*?)```", re.DOTALL)
 RECIPE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -278,12 +280,10 @@ def parse(raw: dict, data: Data, asker: str | None = None) -> Proposal:
                     raise ChangeError(
                         "a new pills reminder can only be set for the person who asks"
                     )
-        if label == "instructions" and not (
-            isinstance(value, str) and len(value) <= INSTRUCTIONS_MAX
-        ):
-            raise ChangeError(
-                f"{path} must be the whole new text, at most {INSTRUCTIONS_MAX} characters"
-            )
+        if label == "instructions":
+            most = max(INSTRUCTIONS_MAX, len(data.settings.llm.instructions or ""))
+            if not (isinstance(value, str) and len(value) <= most):
+                raise ChangeError(f"{path} must be the whole new text, at most {most} characters")
         if label == "reminder" and value is not None and not isinstance(value, dict):
             raise ChangeError(f"{path} must be the reminder's fields, or null to remove it")
         if label == "reminder" and isinstance(value, dict) and "id" in value and value["id"] != arg:
@@ -677,9 +677,7 @@ def summary(p: Proposal, data: Data, t) -> str:
         line = line.removeprefix("• ")
         parts.append(line[:1].lower() + line[1:])
     for e in p.edits:
-        name = data.household.person(e.arg).name if e.label in OWN else e.arg
-        what = t(f"change_{e.label}", name=name)
-        parts.append(what[:1].lower() + what[1:])
+        parts.append(_setting(e.label, e.arg, data, t))
     people = dict.fromkeys(data.household.person(pid).name for _op, pid, _text in p.notes)
     if people:
         parts.append(t("change_part_notes", names=", ".join(people)))
@@ -690,6 +688,65 @@ def summary(p: Proposal, data: Data, t) -> str:
     if p.tasks:
         parts.append(t("change_part_tasks"))
     return t("change_done", what=", ".join(dict.fromkeys(parts)))
+
+
+def _setting(label: str, arg: str, data: Data, t) -> str:
+    """A setting's name inside a sentence: whose it is, and an occasion as a day and a meal."""
+    name = arg
+    if label in OWN:
+        name = next((p.name for p in data.household.people if p.id == arg), arg)
+    elif label == "guests":
+        day, _, meal = arg.rpartition("_")
+        try:
+            when = (
+                _field("days", [day], t) if day in WEEKDAYS else t.date(dt.date.fromisoformat(day))
+            )
+            name = f"{when}, {t(f'meal_{meal}').lower()}" if meal in MEALS else arg
+        except ValueError:  # not a day: the key as it came
+            pass
+    elif label == "batch_start":
+        name = _field("days", [arg], t)
+    what = t(f"change_{label}", name=name)
+    return what[:1].lower() + what[1:]
+
+
+def unsaved(raw, data: Data, t) -> str:
+    """What a refused change would have touched, in the household's words, for the line that says
+    it was not saved. It reads the block as the AI wrote it, since a refused one may not parse:
+    what it cannot name is left out, and "" means nothing could be named."""
+    if not isinstance(raw, dict):
+        return ""
+
+    def part(key: str) -> dict:
+        return raw[key] if isinstance(raw.get(key), dict) else {}
+
+    people = {p.id: p.name for p in data.household.people}
+    parts = []
+    recipe = part("recipe")
+    if recipe:
+        parts.append(t("change_part_recipe_new", name=recipe.get("name") or recipe.get("id")))
+    for rid in part("recipes"):
+        name = data.recipes[rid].name if rid in data.recipes else rid
+        parts.append(t("change_part_recipe", name=name))
+    if raw.get("plan"):
+        parts.append(t("change_part_menu"))
+    for path in part("set"):
+        label, arg = _match(str(path)) or ("", "")
+        if label:
+            parts.append(_setting(label, arg, data, t))
+    notes = raw["notes"] if isinstance(raw.get("notes"), list) else []
+    told = [a for n in notes if isinstance(n, dict) for a in n.values() if isinstance(a, dict)]
+    names = dict.fromkeys(people[a["person"]] for a in told if str(a.get("person")) in people)
+    if names:
+        parts.append(t("change_part_notes", names=", ".join(names)))
+    for iid, fields in part("ingredients").items():
+        name = fields.get("name") if isinstance(fields, dict) else None
+        parts.append(t("change_part_ingredient", name=name or iid))
+    if raw.get("pantry"):
+        parts.append(t("change_part_pantry"))
+    if raw.get("tasks"):
+        parts.append(t("change_part_tasks"))
+    return ", ".join(dict.fromkeys(parts))
 
 
 def _swaps(value, data: Data, t) -> str:
@@ -989,6 +1046,37 @@ def validate(root: Path, texts: dict[str, str]) -> None:
             check(copy, health=False)  # pills never change from the chat
         except DataError as e:
             raise ChangeError(f"the data would not validate: {str(e)[:500]}") from None
+
+
+def stage(root: Path, copy: Path) -> None:
+    """A copy of the data folder to try a change on: the files, and of the state only the menu."""
+    shutil.copytree(root, copy, ignore=shutil.ignore_patterns(".git", "state"))
+    for name in ("plans", "menu-undo", "paused.yaml"):
+        src = root / "state" / name
+        if src.is_dir():
+            shutil.copytree(src, copy / "state" / name)
+        elif src.exists():
+            (copy / "state").mkdir(exist_ok=True)
+            shutil.copy2(src, copy / "state" / name)
+
+
+def rehearse(data: Data, p: Proposal, today: dt.date, by: str) -> None:
+    """Make a change of files and menu together on a copy first. The files are committed before the
+    menu is written, so a menu the rules refuse would leave half of the change made. Raises
+    ChangeError with the menu's reason."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "data"
+        stage(data.root, copy)
+        for name, text in render(copy, p).items():
+            (copy / name).parent.mkdir(parents=True, exist_ok=True)
+            (copy / name).write_text(text, encoding="utf-8")
+        try:
+            sim = load(copy, health=False)
+            if gone := retired(p, data):
+                menu.retire(sim, gone, today + dt.timedelta(days=1))
+            menu.apply(sim, p.plan, today, by)
+        except (DataError, menu.MenuError) as e:
+            raise ChangeError(str(e)[:500]) from None
 
 
 def git_env(token: str = "") -> dict[str, str] | None:
