@@ -117,8 +117,9 @@ def session_path(day: dt.date, morning: bool) -> str:
 
 def named(data: Data, text: str, recipes: list[str]) -> list[str]:
     """The dishes among `recipes` (a session's) that `text` names: by the first word of a dish's
-    name no other dish of them has ("lasagne", never "chicken" with two chicken dishes). A dish it
-    says in other words is not found, so what is not found is never taken as said."""
+    name no other dish of them has ("lasagne", never "chicken" with two chicken dishes). Good to
+    choose the page a reminder opens; never to take a dish as cooked, since a text also names a
+    dish to say it is not (told)."""
     said = set(plain(text).split())
     words = {
         rid: [w for w in plain(data.recipes[rid].name).split() if len(w) >= 4]
@@ -282,23 +283,21 @@ def cook_task(data: Data, s, sheet: list, bot=None) -> Task:
     )
 
 
-def told(data: Data, cook: Task, rows: list[dict]) -> dict[str, list[dict]]:
+def told(cook: Task, rows: list[dict]) -> dict[str, list[dict]]:
     """The dishes of a session that some of the chat's reminders (`rows`) already have someone
-    cook: recipe id -> those reminders. The dish a reminder is linked to, and the others its words
-    name (named) when it is about that session or about food for a later day: one reminder often
-    says the whole session, and it is stored with one dish."""
+    cook: recipe id -> those reminders. Only the dish a reminder to cook is linked to, and not when
+    it opens by saying not to: a text names dishes to heat, to serve or to leave for tomorrow too,
+    and a dish taken as said when it is not is one nobody cooks."""
     dishes, out = {(r, e.isoformat()) for r, e in cook.dishes}, {}
-    ids = [r for r, _ in cook.dishes]
     for r in rows:
-        if (r.get("kind") or "cook") != "cook" or not r.get("recipe") or not r.get("date"):
-            continue
         linked = (r["recipe"], r["date"]) in dishes
-        found = [r["recipe"]] if linked else []
-        if linked or (r.get("kind") and r["date"] > cook.day.isoformat()):
-            found += named(data, r["text"], ids)
-        for rid in dict.fromkeys(found):
-            out.setdefault(rid, []).append(r)
+        opens = re.split(r"[^\w\s'’]", str(r["text"] or ""), maxsplit=1)[0]
+        if r["kind"] == "cook" and linked and not _NOT & set(plain(opens).split()):
+            out.setdefault(r["recipe"], []).append(r)
     return out
+
+
+_NOT = {"no", "not", "don", "dont", "never", "nunca", "tampoco", "skip"}
 
 
 @dataclass

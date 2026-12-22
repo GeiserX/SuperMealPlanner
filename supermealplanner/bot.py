@@ -4263,10 +4263,12 @@ class Bot:
     def left_to_say(self, cook: tasklist.Task, day: dt.date) -> tasklist.Task | None:
         """A session without the dishes the chat's own reminders of that afternoon or evening
         already have someone cook (tasks.told): moved to another hour in the chat, or started, it
-        is not announced a second time. None when they say all of it."""
-        start = dt.datetime.combine(day, dt.time(12, 0), self._zone()).timestamp()
-        rows = [r for r in self.chat_rows_of(day) if r["at"] >= start]
-        told = tasklist.told(self.data, cook, rows)
+        is not announced a second time. One marked not done has nobody cook it. None when they say
+        all of it."""
+        rows = self.chat_rows_of(day)
+        said = self.state.db.task_states([f"r:{r['id']}" for r in rows])
+        rows = [r for r in rows if said.get(f"r:{r['id']}") != tasklist.NOT_DONE]
+        told = tasklist.told(cook, rows)
         if not told:
             return cook
         for s, sheet in session_sheets(self.data, self.state.db, Plans(self.data), cook.day):
@@ -4277,10 +4279,12 @@ class Bot:
         return cook
 
     def chat_rows_of(self, day: dt.date) -> list[dict]:
-        """The household chat's reminders of that day, sent or still to come."""
-        db, zone = self.state.db, self._zone()
+        """The household chat's reminders of that afternoon and evening, sent or still to come:
+        the ones that can take the place of what the evening message announces."""
+        db, noon = self.state.db, dt.datetime.combine(day, dt.time(12, 0), self._zone())
+        end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(0, 0), self._zone())
         rows = [*db.reminders(self.chat_id), *db.reminders(self.chat_id, "sent")]
-        return [r for r in rows if dt.datetime.fromtimestamp(r["at"], zone).date() == day]
+        return [r for r in rows if noon.timestamp() <= r["at"] < end.timestamp()]
 
     def close_sessions(self, keys: list[str], who) -> None:
         """A chat reminder just answered may be about a session the app asks about too: once every
@@ -4292,7 +4296,7 @@ class Bot:
             mine = self.chat_rows_of(day)
             said = db.task_states([f"r:{r['id']}" for r in mine])
             for x in self.kitchen_tasks(day, day):
-                told = tasklist.told(self.data, x, mine) if x.kind == "cook" else {}
+                told = tasklist.told(x, mine) if x.kind == "cook" else {}
                 touched = {f"r:{r['id']}" for rs in told.values() for r in rs}
                 if x.source != "auto" or not touched & set(keys):
                     continue

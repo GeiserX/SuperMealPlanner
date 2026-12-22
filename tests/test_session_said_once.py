@@ -5,6 +5,8 @@ cook it all."""
 
 import datetime as dt
 
+import pytest
+
 from supermealplanner import tasks
 from supermealplanner.model import Reminder
 from supermealplanner.planner import Plans
@@ -69,19 +71,72 @@ def test_nothing_is_sent_when_nothing_is_left(data_dir, tmp_path):
 def test_a_session_the_chat_moved_to_the_afternoon_is_not_said_again_at_night(data_dir, tmp_path):
     b, db = setup(data_dir, tmp_path)
     day, sheet = session(b, db)
-    rename(b, sheet, "Lasaña de carne", "Curry de garbanzos")
-    words = "Session: lasana filling, then the curry"
     for state in ("sent", "pending"):  # started, or still to come tonight
-        rid = cook(db, day, "16:00", sheet[0], words, state=state)
+        rids = [cook(db, day, "16:00", dish, state=state) for dish in sheet]
         assert HEAD not in said(b, day)
-        db.settle_reminder(rid, "cancelled")
         with db.conn() as c:
-            c.execute("UPDATE reminder SET state='cancelled' WHERE id=?", (rid,))
-        assert HEAD in said(b, day)  # no longer in the chat: the app says it
-    # linked to a dish of another day the session prepares, it names what it cooks all the same
+            c.execute("UPDATE reminder SET state='cancelled' WHERE id=?", (rids[0],))
+        assert sheet[0].recipe.name in said(b, day)  # no longer in the chat: the app says it
+        with db.conn() as c:
+            c.execute("UPDATE reminder SET state='cancelled'")
+
+
+@pytest.mark.parametrize("kind", [None, "", "note", "buy"])
+def test_only_a_reminder_to_cook_has_a_dish_cooked(data_dir, tmp_path, kind):
+    """A reminder stored without its step is a note: «buy lemons for the beans» cooks no beans."""
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rid = cook(db, day, "17:00", sheet[0], "Buy lemons for it", kind=kind)
+    assert sheet[0].recipe.name in said(b, day)
+    db.mark_task(f"r:{rid}", tasks.DONE, "ana")
+    b.close_sessions([f"r:{rid}"], "ana")
+    assert tasks.state(db, tasks.session_key(day, False)) == tasks.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("name", "words"),
+    [
+        ("Crema de verduras", "Añade la crema a la salsa"),
+        ("Alubias con tomate", "No hagas las alubias hoy"),
+        ("Alubias con tomate", "Leave the Alubias con tomate for tomorrow"),
+        ("Alubias con tomate", "Heat up the Alubias con tomate for dinner"),
+    ],
+)
+def test_words_about_a_dish_never_silence_it(data_dir, tmp_path, name, words):
+    """A word two dishes share, or a dish named to say it is not cooked, proves nothing: only the
+    dish a reminder is linked to is said by it."""
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rename(b, sheet, "Lasaña de carne", name)
+    cook(db, day, "17:00", sheet[0], words)
     other = {"kind": "cook", "recipe": "ensalada-0", "date": str(day + dt.timedelta(days=2))}
-    rid = db.add_reminder(-100, "ana", at(day, "16:30"), words, 7, **other)
-    assert HEAD not in said(b, day)
+    db.add_reminder(-100, "ana", at(day, "16:30"), words, 7, **other)
+    assert name in said(b, day)
+
+
+@pytest.mark.parametrize(
+    "words", ["No hagas el curry hoy", "Hoy no hagas el curry", "Don't cook it"]
+)
+def test_a_reminder_not_to_cook_its_own_dish_does_not_silence_it(data_dir, tmp_path, words):
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rid = cook(db, day, "17:00", sheet[0], words)
+    assert sheet[0].recipe.name in said(b, day)
+    with db.conn() as c:  # control: a «not» further on is of how it is cooked
+        words = "Cook the curry: if it is not tender, 5 minutes more"
+        c.execute("UPDATE reminder SET text=? WHERE id=?", (words, rid))
+    assert sheet[0].recipe.name not in said(b, day)
+
+
+def test_a_dish_someone_said_was_not_cooked_is_said_again(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rid = cook(db, day, "16:00", sheet[0])
+    assert sheet[0].recipe.name not in said(b, day)
+    db.mark_task(f"r:{rid}", tasks.NOT_DONE, "ana")
+    assert sheet[0].recipe.name in said(b, day)
+    db.mark_task(f"r:{rid}", tasks.DONE, "ana")
+    assert sheet[0].recipe.name not in said(b, day)
 
 
 def test_only_the_dishes_the_chat_did_not_say_are_left(data_dir, tmp_path):
@@ -95,6 +150,10 @@ def test_only_the_dishes_the_chat_did_not_say_are_left(data_dir, tmp_path):
     assert HEAD in text and two.recipe.name in text and one.recipe.name not in text
     (job,) = [x for x in b.batch_jobs(day) if x.kind == "cook"]
     assert two.recipe.name in job.text and one.recipe.name not in job.text
+    (rid,) = [r["id"] for r in db.reminders(-100, "sent")]
+    db.mark_task(f"r:{rid}", tasks.DONE, "ana")
+    b.close_sessions([f"r:{rid}"], "ana")
+    assert tasks.state(db, tasks.session_key(day, False)) == tasks.UNKNOWN  # nor closes them
 
 
 def test_a_reminder_that_does_not_cook_it_leaves_the_session_said(data_dir, tmp_path):

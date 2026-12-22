@@ -315,6 +315,9 @@ End that field with the step it is, one word: soak (a dried pulse in water), soa
 in the fridge, for longer), cook (cooking it, or something it needs, ahead), thaw (out of the
 freezer), buy, move (to the fridge or the freezer). The app lists it as a task of that kind on the
 Cook page and the day's page, and checks the steps against each other.
+A reminder counts as cooking only the dish in its field: when one moves a session to another hour,
+list one line for each dish the session cooks, each with its own dish, or the app announces the
+others again in the evening.
 When that day's menu no longer has the dish, the app cancels the reminder by itself and says so.
 A dish that needs something done before its day (a recipe's `ahead` steps, such as roasting a
 pepper) needs a reminder for it at its time, with that dish field: the app checks that one comes in
