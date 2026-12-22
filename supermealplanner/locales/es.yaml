@@ -496,3 +496,17 @@ push_toggle: Avisarme
 push_denied: Permite las notificaciones para este sitio en los ajustes del navegador.
 push_error: No se han podido cambiar las notificaciones. Inténtalo de nuevo.
 push_ios: Con iOS o iPadOS 16.4 o posterior, añade {app} a la pantalla de inicio y ábrela desde allí para activar las notificaciones.
+one_plate: "1 plato"
+plate_count: "{n:g} platos"
+whole_batch: "Olla completa"
+recipe_soak: "Poner en remojo {name}"
+recipe_ahead: "Antes de empezar"
+recipe_cook: "Cocinar la tanda"
+status_done: "Confirmado"
+status_unknown: "Previsto"
+status_not_done: "Sin hacer"
+storage_override: "Guarda cada táper donde indica el plan (nevera o congelador). El resto de los pasos sigue igual."
+still_needed: "Falta comprar"
+tick_failed: "No se ha podido guardar el cambio. Vuelve a intentarlo."
+recipe_unplanned: "No está en el menú del {date}. Las cantidades son orientativas."
+recipe_served: "Ver el plato del {date}"

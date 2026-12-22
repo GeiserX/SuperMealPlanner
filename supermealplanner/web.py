@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import __version__, access, pantry, push, render
+from . import tasks as tasklist
 from .api import router as api_router
 from .db import DB
 from .i18n import Translator
@@ -27,16 +28,20 @@ from .planner import (
     day_menu,
     meal_of,
     meals_now,
+    nibbles,
     paused_days,
     plan_for,
     served_as,
+    swap_label,
 )
 from .portions import (
+    EVENING,
     MEAL_ORDER,
     batch_for_text,
     batch_split_text,
     duration_text,
     guests_at,
+    lunch_status,
     person_days,
     plate,
     session_at,
@@ -45,6 +50,7 @@ from .portions import (
     session_when,
     shopping_list,
     ticked_last,
+    times,
     together,
 )
 from .scheduler import push_loop, tick
@@ -111,12 +117,37 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     def ctx(request: Request, **kw):
         data = state.data
         t = Translator(data.locale)
+        plans = None
+
+        def task_link(x):
+            nonlocal plans
+            if x.source == "auto" and x.kind == "cook":
+                return f"/batch?d={x.day}#{x.key}", t("link_sheet")
+            if x.kind == "shop" and not render.has_link(x.text):
+                return f"/list?d={x.day}", t("link_list")
+            if x.eat and x.recipe in data.recipes:
+                plans = plans or Plans(data)
+                dish = served_as(data, plans.day(x.eat), x.recipe)
+                if b := _batch_for(state, plans, x.recipe, x.eat):
+                    return f"/batch?d={b.cook}#{b.anchor}", f"{t('whole_batch')} · {dish.name}"
+                if x.source == "chat" or not render.has_link(x.text):
+                    return f"/recipe/{x.recipe}?d={x.eat}", dish.name
+            return None
+
         who = request.cookies.get("who")
         if who not in {p.id for p in data.household.people}:
             who = None
         return {
             "request": request,
             "hh": data.household,
+            "task_link": task_link,
+            "states": state.db.task_states()
+            if kw.get("tab") in ("today", "tasks", "batch")
+            else {},
+            "lunch_status": lambda day: lunch_status(data, state.db, Plans(data), day, t)[1],
+            "link_labels": render.link_labels,
+            "session_key": tasklist.session_key,
+            "selected": kw.get("monday") or kw.get("day") or state.today(),
             "who": who,
             "guest": access.is_guest(request.headers),
             "version": __version__,
@@ -269,6 +300,8 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 jobs=_words(state).kitchen_tasks(day, day),
                 recipes=state.data.recipes,
                 meals=MEAL_ORDER,
+                dishes=dict(menu),
+                swap=lambda meal: swap_label(state.data, pday, meal),
                 open_meals=meals_now(state.now().time()),
                 votes=state.db.ratings(request.cookies.get("who") or "-"),
                 prev=day - dt.timedelta(days=1),
@@ -343,7 +376,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 monday=m,
                 shop=shop,
                 store=store,
-                ticked=state.db.tick_order(m),
+                ticked=[i for i in state.db.tick_order(m) if not shop or i not in shop.reopened],
                 ticked_last=ticked_last,
                 pantry=pantry.now(state.data, state.db, state.today()),
                 one_day=dt.timedelta(days=1),
@@ -354,7 +387,11 @@ def create_app(root: str | Path | None = None) -> FastAPI:
 
     @app.post("/list/tick")
     def list_tick(
-        request: Request, week: str = Form(...), item: str = Form(...), on: str = Form("1")
+        request: Request,
+        week: str = Form(...),
+        item: str = Form(...),
+        on: str = Form("1"),
+        store: str | None = Form(None),
     ):
         """Tick or untick a line of a week's list: every phone sees the same ticks."""
         if not same_site(request):
@@ -365,7 +402,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             m = monday(dt.date.fromisoformat(week))
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
-        pantry.tick(state.data, state.db, m, item, on == "1")
+        pantry.tick(state.data, state.db, m, item, on == "1", state.now(), store=store)
         return JSONResponse({"ok": True})
 
     @app.post("/list/have")
@@ -438,10 +475,20 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         if rid not in state.data.recipes:
             raise HTTPException(404)
         day = parse_day(d)
-        plan = plan_for(state.data, day)
-        pday = plan.day(day) if plan else None
+        plans = Plans(state.data)
+        pday = plans.day(day)
+        batch = _batch_for(state, plans, rid, day)
         r = served_as(state.data, pday, rid)  # as that day serves it
         meal = meal_of(pday, rid)  # sized for that meal; the day's factor when it is not planned
+        stale = bool(d and not meal and not (pday and r in nibbles(state.data, pday)))
+        replacement = None
+        if stale:
+            # Search the visible plan, including later revisions and pauses.
+            dates = {x.date for p in plans.raw for x in p.days if meal_of(x, rid)}
+            served_on = [date for date in dates if meal_of(plans.day(date), rid)]
+            replacement = min(
+                (date for date in served_on if date > day), default=max(served_on, default=None)
+            )
         guests = guests_at(state.data, pday, day, meal, rid)
         plates = []
         for p in state.data.household.people:
@@ -454,6 +501,13 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             ctx(
                 request,
                 r=r,
+                meal=meal,
+                ahead=_ahead(state, r, day if meal else None, batch),
+                stale=stale,
+                replacement=replacement,
+                plate_count=len(plates) + guests,
+                batch=batch,
+                swap=swap_label(state.data, pday, meal) if meal else "",
                 day=day,
                 plates=plates,
                 total=total,
@@ -513,7 +567,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         return resp
 
     @page("/log", response_class=HTMLResponse)
-    def log_page(request: Request, ok: str | None = None):
+    def log_page(request: Request, ok: str | None = None, d: dt.date | None = None):
         day = state.today()
         who = request.cookies.get("who")
         today_row = {}
@@ -521,7 +575,9 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             rows = state.db.daily(who, day)
             today_row = rows[0] if rows and rows[0]["day"] == day.isoformat() else {}
         return tpl.TemplateResponse(
-            request, "log.html", ctx(request, tab="log", day=day, today_row=today_row, ok=ok)
+            request,
+            "log.html",
+            ctx(request, tab="log", day=day, today_row=today_row, ok=ok, selected=d or day),
         )
 
     @app.post("/log")
@@ -639,6 +695,59 @@ def create_app(root: str | Path | None = None) -> FastAPI:
 
     app.state.smp = state
     return app
+
+
+def _batch_for(state, plans, rid, day):
+    pday = plans.day(day)
+    if pday and pday.lunch == rid:
+        for _, sheet in session_sheets(state.data, state.db, plans, pday.lunch_cook):
+            for b in sheet:
+                if b.recipe.id == rid and any(c.eat == day for c in b.containers):
+                    return b
+    return None
+
+
+def _ahead(state, recipe, day, batch):
+    """Recipe instructions, deadlines and scheduled work are distinct. Only show known times."""
+    data = state.data
+    t = Translator(data.locale)
+    rows = []
+    plans = Plans(data) if day and any(a.session for a in recipe.ahead) else None
+    before = plans.sessions_before(day) if plans else []
+    for a in recipe.ahead:
+        due = at = None
+        if day and not a.session:
+            due = day - dt.timedelta(days=a.days)
+        elif before:
+            due = before[-1]
+            slots = [session_at(data, due, s.morning) for _, s in plans.sessions_on(due)]
+            if len(slots) == 1:
+                at = slots[0]
+        rows.append((a.step, due, at))
+    jobs = [
+        job
+        for job in (tasklist.chat_tasks(data, state.db) if day else [])
+        if job.recipe == recipe.id
+        and job.eat == day
+        and job.day <= day
+        and job.kind not in ("buy", "move")
+    ]
+    scheduled_soak = any(job.kind in ("soak", "soak-fridge") for job in jobs)
+    for item in recipe.ingredients:
+        ing = data.ingredients[item.id]
+        if ing.soak and (batch or not scheduled_soak):
+            soak = batch.cook - dt.timedelta(days=1) if batch else None
+            at = (times(data, "batch", soak) or [EVENING])[0] if soak else None
+            rows.append((t("recipe_soak", name=ing.name), soak, at))
+    if batch:
+        rows.append((t("recipe_cook"), batch.cook, batch.at))
+    for job in jobs:
+        text = job.text.removeprefix("⏰ ")
+        if (text, job.day, None) in rows:
+            rows.remove((text, job.day, None))
+        if (text, job.day, job.at) not in rows:
+            rows.append((text, job.day, job.at))
+    return sorted(rows, key=lambda row: (row[1] or dt.date.max, row[2] or ""))
 
 
 def _local(path: str) -> bool:

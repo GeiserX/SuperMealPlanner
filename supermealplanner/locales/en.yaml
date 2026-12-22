@@ -497,3 +497,17 @@ push_toggle: Notify me
 push_denied: Allow notifications for this site in your browser settings.
 push_error: Could not change notifications. Try again.
 push_ios: On iOS or iPadOS 16.4 or later, add {app} to the Home Screen and open it there to turn on notifications.
+one_plate: "1 plate"
+plate_count: "{n:g} plates"
+whole_batch: "Whole batch"
+recipe_soak: "Soak {name}"
+recipe_ahead: "Before you start"
+recipe_cook: "Cook the batch"
+status_done: "Confirmed"
+status_unknown: "Planned"
+status_not_done: "Not done"
+storage_override: "Use the fridge or freezer shown in the plan for each container. Follow the rest of the steps as written."
+still_needed: "Still needed"
+tick_failed: "Could not save this change. Try again."
+recipe_unplanned: "Not on the menu for {date}. These are reference amounts."
+recipe_served: "See the meal for {date}"

@@ -9,10 +9,11 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass, field, replace
+from zoneinfo import ZoneInfo
 
 from .db import DB
 from .model import WEEKDAYS, Data, Ingredient, Recipe
-from .planner import MEALS, Plan, Plans, Session, served
+from .planner import MEALS, Plan, Plans, Session, served, swap_label
 from .targets import current_kcal, day_factor
 
 MEAL_ORDER = MEALS
@@ -32,6 +33,32 @@ def times(data: Data, kind: str, day: dt.date) -> list[str]:
         ):
             out += r.at
     return sorted(out)
+
+
+def lunch_status(data, db, plans, day, t):
+    """Latest answer for this session or this exact dish. A date alone proves nothing."""
+    from . import tasks
+
+    keys = tasks.session_keys(plans, day)
+    if group := tasks.household_chat(data, db):
+        for status in ("pending", "sent"):
+            keys.extend(
+                f"r:{row['id']}"
+                for row in db.reminders(group, status)
+                if row["kind"] == "cook"
+                and row["recipe"] == day.lunch
+                and row["date"] == str(day.date)
+                and dt.datetime.fromtimestamp(row["at"], ZoneInfo(data.household.timezone)).date()
+                == day.lunch_cook
+            )
+    stamps = db.task_times(keys)
+    answer = tasks.state(db, max(stamps, key=stamps.get)) if stamps else tasks.UNKNOWN
+    date = t.date(day.lunch_cook)
+    if answer == tasks.DONE:
+        where = t("lunch_" + day.storage(data), date=date)
+    else:
+        where = f"{date} · {t('storage_' + day.storage(data))}"
+    return answer, f"{t('status_' + answer)} · {where}"
 
 
 def session_at(data: Data, day: dt.date, morning: bool) -> str:
@@ -293,6 +320,7 @@ class Shopping:
     views: list[tuple[str, str]]  # (store id, label) the user can switch to
     labels: dict[str, str] = field(default_factory=dict)
     have: list[Ingredient] = field(default_factory=list)  # needed, but already at home
+    reopened: set[str] = field(default_factory=set)
     stocked: list[Ingredient] = field(default_factory=list)  # needed, the pantry has enough
 
 
@@ -466,10 +494,13 @@ def shopping_list(
     at_home = holding(data, db, today or monday, last_use(data, db, plans, monday))
     have: list[Ingredient] = []
     stocked: list[Ingredient] = []
+    missing = {}
     if today is not None:
-        from .pantry import Walk, covered
+        from .pantry import Walk, covered, shortfalls
 
-        in_pantry = covered(data, db, monday, today, Walk(data, db, plans))
+        replay = Walk(data, db, plans)
+        in_pantry = covered(data, db, monday, today, replay)
+        missing = shortfalls(data, db, monday, today, replay)
     else:
         in_pantry = set()
     for iid, q in sorted(
@@ -482,6 +513,7 @@ def shopping_list(
         if iid in in_pantry:
             stocked.append(ing)
             continue
+        q = missing.get(iid, q)
         store = view or ing.store
         line = ShopLine(ing, q, data.locale)
         if store in cats:
@@ -510,7 +542,13 @@ def shopping_list(
         stores.append(sl)
     views = [(sid, labels.get(sid, sid)) for sid in cats]
     return Shopping(
-        view=view, stores=stores, views=views, labels=labels, have=have, stocked=stocked
+        view=view,
+        stores=stores,
+        reopened=set(missing),
+        views=views,
+        labels=labels,
+        have=have,
+        stocked=stocked,
     )
 
 
@@ -539,6 +577,7 @@ class Container:
     servings: dict[str, float]
     storage: str
     defrost_on: dt.date | None
+    swap: str = ""
 
 
 @dataclass
@@ -619,6 +658,7 @@ def batch_sheet(data: Data, db: DB, plan: Plan, session_date: dt.date) -> list[B
                         eat=e,
                         servings=f,
                         storage=storage,
+                        swap=swap_label(data, day, "lunch") if day and day.lunch == r.id else "",
                         defrost_on=e - dt.timedelta(days=1) if storage == "freezer" else None,
                     )
                 )
@@ -716,6 +756,7 @@ def batch_dish_text(t, b: BatchDish, names: dict[str, str]) -> str:
     return "\n".join(
         [
             f"• {b.recipe.name}: {total}",
+            *(f"{t.date(c.eat)} · {c.swap}" for c in b.containers if c.swap),
             t("batch_cook", date=t.date(b.cook), when=b.when(t)),
             batch_for_text(t, [c.eat for c in b.containers]),
             t("batch_per_person", split=batch_split_text(b, names)),

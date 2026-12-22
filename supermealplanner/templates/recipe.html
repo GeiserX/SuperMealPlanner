@@ -1,12 +1,25 @@
 {% extends "base.html" %}
-{% from "_sheet.html" import vote, together with context %}
+{% from "_sheet.html" import vote, together, storage_note with context %}
 {% block title %}{{ r.name }}{% endblock %}
 {% block main %}
 <header class="bar"><a href="javascript:history.back()">‹</a><h1>{{ r.name }}</h1><span></span></header>
+{% if stale %}
+<p class="note warn">{{ t('recipe_unplanned', date=t.date(day)) }}
+{% if replacement %}<a class="action" href="/recipe/{{ r.id }}?d={{ replacement }}">{{ t('recipe_served', date=t.date(replacement)) }} ›</a>{% endif %}</p>
+{% endif %}
+{% if ahead %}
+<section class="note"><h2>{{ t('recipe_ahead') }}</h2>
+{% for step, due, at in ahead %}<div>{{ step }}{% if due %} · {{ t.date(due) }}{% if at %} · {{ at }}{% endif %}{% endif %}</div>{% endfor %}
+</section>
+{% endif %}
 <p class="sub">{{ t('recipe_minutes', n=r.minutes) }} · {% if r.kind == 'batch' %}{{ t('recipe_batch', n=r.fridge_days) }}{% if r.freezes %}{{ t('recipe_freezes') }}{% endif %}{% else %}{{ t('recipe_' + r.kind) }}{% endif %}
  · {{ t('recipe_reference', kcal=r.nutrition.kcal | int, protein=r.nutrition.protein_g | int) }}</p>
 {{ vote(r.id) }}
 {% if score %}<p class="sub">{{ t('vote_score_up', n=score) if score > 0 else t('vote_score_down', n=-score) }}</p>{% endif %}
+{% if meal %}
+<p class="scope">{{ t('meal_' + meal) }} · {{ t.date(day) }} · {{ t('one_plate') if plate_count == 1 else t('plate_count', n=plate_count) }}
+{% if batch %}<a class="action" href="/batch?d={{ batch.cook }}#{{ batch.anchor }}">{{ t('whole_batch') }} · {{ t.date(batch.cook) }} ›</a>{% endif %}</p>
+{% endif %}
 {% if show_total %}{{ together(total) }}{% endif %}
 <div class="people">
 {% for p, pl in plates %}
@@ -17,7 +30,9 @@
 {% endfor %}
 </div>
 {% if r.video %}<p><a class="video" href="{{ r.video }}" target="_blank" rel="noopener">▶ {{ t('recipe_video') }}</a></p>{% endif %}
-<section class="steps"><h2>{{ t('recipe_steps') }}</h2><ol>{% for s in r.steps %}<li>{{ s }}</li>{% endfor %}</ol></section>
+<section class="steps"><h2>{{ t('recipe_steps') }}</h2>
+{% if batch %}{{ storage_note(t('storage_' + (batch.containers | selectattr('eat', 'equalto', day) | first).storage)) }}{% endif %}
+{% if swap %}<p class="note">{{ swap }}</p>{% endif %}<ol>{% for s in r.steps %}<li>{{ s }}</li>{% endfor %}</ol></section>
 {% if not guest %}<p class="sub">{{ t('vote_note') }}</p>{% endif %}
 {% if r.tags %}<p class="sub">{% for tag in r.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</p>{% endif %}
 {% endblock %}

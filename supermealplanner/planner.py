@@ -432,6 +432,13 @@ def swap_breaks(data: Data, day: Day, x: Swap) -> str | None:
     return None
 
 
+def swap_label(data: Data, day: Day, meal: str) -> str:
+    swaps = {s.out: s.use for s in live_swaps(data, day, meal)}
+    return " · ".join(
+        f"{data.ingredients[old].name} → {data.ingredients[new].name}" for old, new in swaps.items()
+    )
+
+
 def served(data: Data, day: Day | None, meal: str) -> Recipe | None:
     """The recipe of one planned meal as that day serves it: with the day's ingredient swaps for
     that meal (Day.swaps), the recipe file untouched. Everything that reads what a planned meal
@@ -451,7 +458,9 @@ def served(data: Data, day: Day | None, meal: str) -> Recipe | None:
         else i
         for i in r.ingredients
     ]
-    return r.model_copy(update={"ingredients": items})
+    return r.model_copy(
+        update={"ingredients": items, "name": f"{r.name} ({swap_label(data, day, meal)})"}
+    )
 
 
 def meal_of(day: Day | None, rid: str) -> str | None:
