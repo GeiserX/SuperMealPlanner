@@ -492,3 +492,6 @@ push_ios: Con iOS o iPadOS 16.4 o posterior, añade {app} a la pantalla de inici
 one_plate: "1 plato"
 plate_count: "{n:g} platos"
 whole_batch: "Olla completa"
+recipe_soak: "Poner en remojo {name}"
+recipe_ahead: "Antes de empezar"
+recipe_cook: "Cocinar la tanda"

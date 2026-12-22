@@ -493,3 +493,6 @@ push_ios: On iOS or iPadOS 16.4 or later, add {app} to the Home Screen and open 
 one_plate: "1 plate"
 plate_count: "{n:g} plates"
 whole_batch: "Whole batch"
+recipe_soak: "Soak {name}"
+recipe_ahead: "Before you start"
+recipe_cook: "Cook the batch"

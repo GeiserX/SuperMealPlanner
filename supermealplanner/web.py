@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import __version__, access, pantry, push, render
+from . import tasks as tasklist
 from .api import router as api_router
 from .db import DB
 from .i18n import Translator
@@ -33,6 +34,7 @@ from .planner import (
     swap_label,
 )
 from .portions import (
+    EVENING,
     MEAL_ORDER,
     batch_for_text,
     batch_split_text,
@@ -46,6 +48,7 @@ from .portions import (
     session_when,
     shopping_list,
     ticked_last,
+    times,
     together,
 )
 from .scheduler import push_loop, tick
@@ -471,6 +474,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 request,
                 r=r,
                 meal=meal,
+                ahead=_ahead(state, r, day if meal else None, batch),
                 plate_count=len(plates) + guests,
                 batch=batch,
                 swap=swap_label(state.data, pday, meal) if meal else "",
@@ -659,6 +663,47 @@ def create_app(root: str | Path | None = None) -> FastAPI:
 
     app.state.smp = state
     return app
+
+
+def _ahead(state, recipe, day, batch):
+    """Recipe instructions, deadlines and scheduled work are distinct. Only show known times."""
+    data = state.data
+    t = Translator(data.locale)
+    rows = []
+    plans = Plans(data) if day and any(a.session for a in recipe.ahead) else None
+    before = plans.sessions_before(day) if plans else []
+    for a in recipe.ahead:
+        due = at = None
+        if day and not a.session:
+            due = day - dt.timedelta(days=a.days)
+        elif before:
+            due = before[-1]
+            slots = [session_at(data, due, s.morning) for _, s in plans.sessions_on(due)]
+            if len(slots) == 1:
+                at = slots[0]
+        rows.append((a.step, due, at))
+    for item in recipe.ingredients:
+        ing = data.ingredients[item.id]
+        if ing.soak:
+            soak = batch.cook - dt.timedelta(days=1) if batch else None
+            at = (times(data, "batch", soak) or [EVENING])[0] if soak else None
+            rows.append((t("recipe_soak", name=ing.name), soak, at))
+    if batch:
+        rows.append((t("recipe_cook"), batch.cook, batch.at))
+    if day:
+        for job in tasklist.chat_tasks(data, state.db):
+            if (
+                job.recipe == recipe.id
+                and job.eat == day
+                and job.day <= day
+                and job.kind not in ("buy", "move")
+            ):
+                text = job.text.removeprefix("⏰ ")
+                if (text, job.day, None) in rows:
+                    rows.remove((text, job.day, None))
+                if (text, job.day, job.at) not in rows:
+                    rows.append((text, job.day, job.at))
+    return sorted(rows, key=lambda row: (row[1] or dt.date.max, row[2] or ""))
 
 
 def _local(path: str) -> bool:

@@ -68,3 +68,15 @@ def test_dated_recipe_scopes_plates_and_links_whole_pot(kitchen):
     assert f'href="/batch?d={COOK}#{RID}-{COOK}-{FIRST}"' in page
     assert "Whole batch" in page
     assert "Whole batch" not in client.get(f"/recipe/ensalada-1?d={FIRST}").text
+
+
+def test_advance_work_precedes_minutes_and_respects_swap(kitchen):
+    from supermealplanner.model import Ahead
+
+    client, state, _ = kitchen
+    state.data.ingredients["garbanzo"].soak = True
+    state.data.recipes[RID].ahead = [Ahead(step="Roast peppers", days=1)]
+    page = client.get(RECIPE).text.split("20 min")[0]
+    assert "Roast peppers" in page and "Monday 6 Jan" in page
+    assert "Soak Garbanzo" in page and "Sunday 5 Jan · 20:00" in page
+    assert "Soak Garbanzo" not in client.get(f"/recipe/{RID}?d={SECOND}").text
