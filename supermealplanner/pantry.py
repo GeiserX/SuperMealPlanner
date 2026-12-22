@@ -35,7 +35,7 @@ from zoneinfo import ZoneInfo
 from .db import DB, FROZEN_DAYS
 from .model import WEEKDAYS, Data, Ingredient, Recipe
 from .planner import Plans
-from .portions import fmt_qty, ingredients_of, needs, purchase_window, servings_on
+from .portions import fmt_qty, ingredients_of, needs, servings_on
 from .targets import current_kcal
 
 EPS = 1e-6
@@ -168,6 +168,13 @@ class Walk:
         # calculation credits that difference. Stock always reports actual purchases.
         rounding = self.db.get_kv("shop.rounding") if shortages is not None else None
         lots = _lots(self.data, self.db, skip_from, rounding=rounding)
+        if shortages is not None:
+            # A tick records a purchase for the week. It may be frozen at home,
+            # so estimated expiry changes the pantry but never undoes that purchase.
+            monday = start - dt.timedelta(days=start.weekday())
+            for lot in lots:
+                if lot.week == monday and lot.source != "set":
+                    lot.expires = None
         stock: dict[str, list[Lot]] = {}
         gone: list[tuple[Lot, dt.date]] = []
         if not lots:
@@ -197,7 +204,7 @@ class Walk:
                         if q <= EPS:
                             break
                     if shortages is not None and d >= start and q > EPS:
-                        shortages.setdefault(iid, {})[d] = q
+                        shortages[iid] = shortages.get(iid, 0) + q
                 for lot in [x for x in today if x.late]:
                     self._put(stock, lot)
             stock = {k: [x for x in v if x.qty > EPS] for k, v in stock.items()}
@@ -210,7 +217,9 @@ class Walk:
         kept = stock.get(lot.ingredient, [])
         # what the chat says is there replaces what was, all its parts together
         if lot.source == "set" and not any(x.source == "set" and x.at == lot.at for x in kept):
-            stock[lot.ingredient] = []
+            # A post-lunch correction is applied after cooking, by which time
+            # purchases from later that evening are already in the walk.
+            stock[lot.ingredient] = [x for x in kept if x.at > lot.at]
         stock.setdefault(lot.ingredient, []).append(lot)
 
 
@@ -265,9 +274,9 @@ def covered(
     return out
 
 
-def shortfalls(data, db, monday, today, walk=None) -> dict[str, dict[dt.date, float]]:
+def shortfalls(data, db, monday, today, walk=None) -> dict[str, float]:
     """Reopen only the unmet balance of recorded purchases. Old ticks with no lot
-    have no known quantity. Replay in cooking order so an early use can beat expiry."""
+    have no known quantity. Other weeks' stock and chat corrections still expire."""
     start, end = max(monday, today), monday + dt.timedelta(days=7)
     ticked = db.ticked(monday)
     if start >= end or not ticked:
@@ -381,14 +390,10 @@ def _tick(data, db, monday, iid, on, at, store):
     today = at.astimezone(ZoneInfo(data.household.timezone)).date()
     ticked = iid in db.ticked(monday)
     missing = shortfalls(data, db, monday, today).get(iid) if ticked else None
-    need, later = (
-        purchase_window(data.ingredients[iid], missing, today) if missing else (None, None)
-    )
     if on:
-        if ticked and (not missing or later):
+        if ticked and not missing:
             return
-        if need is None:
-            need = needs(data, db, Plans(data), monday).get(iid, 0)
+        need = missing or needs(data, db, Plans(data), monday).get(iid, 0)
         qty = bought(data, db, monday, iid, need, store)
         if qty:
             row = db.add_lot(iid, qty, at, "tick", monday, append=bool(missing))
@@ -400,9 +405,8 @@ def _tick(data, db, monday, iid, on, at, store):
                 db.set_kv("shop.rounding", {k: v for k, v in rounding.items() if k in ids})
         db.tick(monday, iid, True, at)
     else:
-        # A later shopping window can be outstanding even immediately after buying.
-        # Once this window is uncovered, a repeated undo must leave older lots alone.
-        if not ticked or (missing and not later):
+        # A reopened line is already unchecked. A retry must keep older purchases.
+        if not ticked or missing:
             return
         previous = db.drop_tick_lot(monday, iid)
         db.tick(monday, iid, previous is not None, previous)

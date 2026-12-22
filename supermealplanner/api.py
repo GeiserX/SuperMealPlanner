@@ -118,7 +118,7 @@ def _line(x) -> dict:
         "name": x.ingredient.name,
         "section": x.ingredient.section,
         "amount": x.amount,
-        "buy_from": x.buy_from.isoformat() if x.buy_from else None,
+        "buy_from": None,
         "qty": round(x.qty, 2),
         "unit": x.ingredient.unit,
         "product": getattr(pick, "name", None),
@@ -152,9 +152,8 @@ def _ticks(state, m: dt.date, reopened=None) -> dict:
     changed = {}
     if reopened is None:
         reopened = pantry.shortfalls(state.data, db, m, state.today())
-        for iid, missing in reopened.items():
-            qty, later = pantry.purchase_window(state.data.ingredients[iid], missing, state.today())
-            changed[iid] = {"qty": round(qty, 2), "buy_from": later.isoformat() if later else None}
+        for iid, qty in reopened.items():
+            changed[iid] = {"qty": round(qty, 2), "buy_from": None}
     order = [i for i in db.tick_order(m) if i not in reopened]
     return {
         "monday": m.isoformat(),

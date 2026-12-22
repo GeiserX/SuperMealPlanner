@@ -724,27 +724,29 @@ def _ahead(state, recipe, day, batch):
             if len(slots) == 1:
                 at = slots[0]
         rows.append((a.step, due, at))
+    jobs = [
+        job
+        for job in (tasklist.chat_tasks(data, state.db) if day else [])
+        if job.recipe == recipe.id
+        and job.eat == day
+        and job.day <= day
+        and job.kind not in ("buy", "move")
+    ]
+    scheduled_soak = any(job.kind in ("soak", "soak-fridge") for job in jobs)
     for item in recipe.ingredients:
         ing = data.ingredients[item.id]
-        if ing.soak:
+        if ing.soak and (batch or not scheduled_soak):
             soak = batch.cook - dt.timedelta(days=1) if batch else None
             at = (times(data, "batch", soak) or [EVENING])[0] if soak else None
             rows.append((t("recipe_soak", name=ing.name), soak, at))
     if batch:
         rows.append((t("recipe_cook"), batch.cook, batch.at))
-    if day:
-        for job in tasklist.chat_tasks(data, state.db):
-            if (
-                job.recipe == recipe.id
-                and job.eat == day
-                and job.day <= day
-                and job.kind not in ("buy", "move")
-            ):
-                text = job.text.removeprefix("⏰ ")
-                if (text, job.day, None) in rows:
-                    rows.remove((text, job.day, None))
-                if (text, job.day, job.at) not in rows:
-                    rows.append((text, job.day, job.at))
+    for job in jobs:
+        text = job.text.removeprefix("⏰ ")
+        if (text, job.day, None) in rows:
+            rows.remove((text, job.day, None))
+        if (text, job.day, job.at) not in rows:
+            rows.append((text, job.day, job.at))
     return sorted(rows, key=lambda row: (row[1] or dt.date.max, row[2] or ""))
 
 

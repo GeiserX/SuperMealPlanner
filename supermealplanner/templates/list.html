@@ -23,11 +23,12 @@
     {% for line in ticked_last(lines, ticked) %}
       <li data-pos="{{ lines.index(line) }}"{% if line.ingredient.id in shop.reopened %} data-reopened{% endif %}><{{ 'div' if guest else 'label' }} class="check-row{{ ' bought' if guest and line.ingredient.id in ticked }}">
         {% if guest %}{% if line.ingredient.id in ticked %}<span aria-label="{{ t('shopping_bought') }}">✓</span>{% endif %}
-        {% else %}<input type="checkbox" data-item="{{ line.ingredient.id }}"{{ ' checked' if line.ingredient.id in ticked }}{% if line.buy_from %} disabled{% endif %}>{% endif %}
-        <span class="name">{% if line.ingredient.id in shop.reopened %}<strong>{{ t('buy_from', date=t.date(line.buy_from)) if line.buy_from else t('still_needed') }}</strong> {% endif %}{% if line.pick %}{% if line.pick.product.url %}<a href="{{ line.pick.product.url }}" target="_blank" rel="noopener">{{ line.pick.text(t) }}</a>{% else %}{{ line.pick.text(t) }}{% endif %}<br><small>{{ line.ingredient.name }} · {{ line.amount }}</small>{% else %}{{ line.ingredient.name }}{% endif %}
+        {% else %}<input type="checkbox" data-item="{{ line.ingredient.id }}"{{ ' checked' if line.ingredient.id in ticked }}>{% endif %}
+        <span class="name">{% if line.ingredient.id in shop.reopened %}<strong>{{ t('still_needed') }}</strong> {% endif %}{% if line.pick %}{% if line.pick.product.url %}<a href="{{ line.pick.product.url }}" target="_blank" rel="noopener">{{ line.pick.text(t) }}</a>{% else %}{{ line.pick.text(t) }}{% endif %}<br><small>{{ line.ingredient.name }} · {{ line.amount }}</small>{% else %}{{ line.ingredient.name }}{% endif %}
         {% if line.alternative %}<br><small class="alt">{{ t('shopping_alt', store=shop.labels.get(line.alternative.store, line.alternative.store), product=line.alternative.text(t)) }}</small>{% endif %}</span>
         {% if not line.pick %}<span class="qty">{{ line.amount }}</span>{% endif %}</{{ 'div' if guest else 'label' }}>
-        {% if not guest %}<form method="post" action="/list/have" class="have"><input type="hidden" name="item" value="{{ line.ingredient.id }}"><input type="hidden" name="back" value="{{ here }}"><button>{{ t('shopping_have') }}</button></form>{% endif %}</li>
+        {% if not guest %}<small role="alert" hidden>{{ t('tick_failed') }}</small>
+        <form method="post" action="/list/have" class="have"><input type="hidden" name="item" value="{{ line.ingredient.id }}"><input type="hidden" name="back" value="{{ here }}"><button>{{ t('shopping_have') }}</button></form>{% endif %}</li>
     {% endfor %}
     </ul>
     </details>
@@ -91,9 +92,15 @@ function place(b) {
   });
   ul.insertBefore(li, next);
 }
-function undo(b) { b.checked = !b.checked; place(b); }
+function undo(b) {
+  b.checked = !b.checked;
+  place(b);
+  b.closest('details').open = true;
+  b.closest('li').querySelector('[role="alert"]').hidden = false;
+}
 document.querySelectorAll('input[data-item]').forEach(function (b) {
   b.addEventListener('change', function () {
+    b.closest('li').querySelector('[role="alert"]').hidden = true;
     place(b);
     var f = new FormData();
     f.append('store', b.closest('[data-store]').dataset.store);

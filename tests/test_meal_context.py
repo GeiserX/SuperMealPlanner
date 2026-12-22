@@ -70,6 +70,27 @@ def test_dated_recipe_scopes_plates_and_links_whole_pot(kitchen):
     assert "Whole batch" not in client.get(f"/recipe/ensalada-1?d={FIRST}").text
 
 
+def test_batch_link_distinguishes_two_pots_of_the_same_recipe(kitchen):
+    client, state, plan = kitchen
+    plan.sessions[0].dishes = [Dish(RID, COOK, [FIRST]), Dish(RID, COOK, [SECOND])]
+    plan.save(plans_dir(state.data) / "example.yaml")
+    page = client.get(f"/recipe/{RID}?d={SECOND}").text
+    assert f'href="/batch?d={COOK}#{RID}-{COOK}-{SECOND}"' in page
+
+
+@pytest.mark.parametrize("kind", ["soak", "soak-fridge"])
+def test_scheduled_soak_replaces_undated_instruction_only_for_that_meal(kitchen, kind):
+    client, state, _ = kitchen
+    recipe = state.data.recipes["ensalada-1"]
+    ing = state.data.ingredients[recipe.ingredients[0].id]
+    ing.soak = True
+    add_job(state, kind, recipe.id)
+    page = client.get(f"/recipe/{recipe.id}?d={FIRST}").text
+    assert "Ready the pot · Monday 6 Jan · 15:00" in page
+    assert f"Soak {ing.name}" not in page
+    assert f"Soak {ing.name}" in client.get(f"/recipe/{recipe.id}?d={SECOND}").text
+
+
 def test_advance_work_precedes_minutes_and_respects_swap(kitchen):
     from supermealplanner.model import Ahead
 
@@ -147,8 +168,10 @@ def test_container_storage_overrides_free_text(kitchen):
         state.data.recipes[RID].fridge_days = days
         for path in (f"/batch?d={COOK}", RECIPE, f"/?d={FIRST}"):
             page = client.get(path).text
-            assert "Ignore any storage advice in the steps" in page
-            assert page.index("Ignore any storage advice") < page.index("Freeze leftovers.")
+            note = "Use the fridge or freezer shown in the plan for each container."
+            assert page.index(note) < page.index("Freeze leftovers.")
+            assert page.split(note)[0].rsplit("<p ", 1)[1].startswith('class="note">')
+            assert "Follow the rest of the steps as written." in page
             assert storage in page.lower()
 
 
@@ -216,27 +239,46 @@ def test_old_tick_reopens_only_the_difference_and_undo_keeps_original(data_dir, 
     assert "yogur" in {i.id for i, _ in pantry.unbought(state.data, db, plan, SECOND)}
 
 
-def test_expiring_tick_only_covers_uses_before_expiry(kitchen):
-    from supermealplanner.portions import shopping_list
+def test_full_purchase_kept_in_freezer_stays_ticked_after_estimated_expiry(kitchen, data_dir):
+    from supermealplanner import pantry
 
-    client, state, plan = kitchen
+    from .test_app_api import auth, pair
+
+    client, state, _ = kitchen
     state.data.ingredients["yogur"].keeps_days = 1
-    at = dt.datetime.combine(FIRST, dt.time(10), dt.UTC)
-    state.db.tick(COOK, "yogur", True, at)
-    state.db.add_lot("yogur", 2000, at, "tick", COOK)
-    page = client.get(f"/list?d={COOK}").text
-    assert 'data-item="yogur" checked' not in page
-    shop = shopping_list(state.data, state.db, plan, COOK, today=FIRST)
-    assert (
-        600 < next(x.qty for s in shop.stores for x in s.lines if x.ingredient.id == "yogur") < 800
+    headers = auth(pair(client, data_dir)["token"])
+    args = {"item": "yogur", "week": str(COOK)}
+    client.post("/list/tick", data=args)
+    # Putting the purchase in the freezer at home leaves no trace on the list.
+    for date in (FIRST, SECOND):
+        state.now = lambda d=date: dt.datetime.combine(d, dt.time(13), dt.UTC)
+        assert 'data-item="yogur" checked' in client.get(f"/list?d={COOK}").text
+        for endpoint in ("list", "list/ticks"):
+            body = client.get(f"/api/v1/{endpoint}?d={COOK}", headers=headers).json()
+            assert "yogur" in body["ticked"]
+        client.post("/list/tick", data=args)
+        assert len(state.db.lots()) == 1
+    # Pantry estimates still honour the shelf life unless told otherwise.
+    assert not pantry.now(state.data, state.db, SECOND)
+    client.post("/list/tick", data={**args, "on": "0"})
+    assert not state.db.lots()
+
+
+def test_evening_purchase_after_none_left_is_counted_once(kitchen):
+    from supermealplanner import pantry
+
+    client, state, _ = kitchen
+    pantry.correct(
+        state.data, state.db, {"yogur": 0}, dt.datetime.combine(COOK, dt.time(16), dt.UTC)
     )
-    assert "Buy from Wednesday 8 Jan" in page
-    client.post("/list/tick", data={"item": "yogur", "week": str(COOK)})
-    assert len(state.db.lots()) == 1
-    state.now = lambda: dt.datetime.combine(SECOND, dt.time(10))
-    client.post("/list/tick", data={"item": "yogur", "week": str(COOK)})
-    assert len(state.db.lots()) == 2
+    state.now = lambda: dt.datetime.combine(COOK, dt.time(18), dt.UTC)
+    args = {"item": "yogur", "week": str(COOK)}
+    for _ in range(4):
+        client.post("/list/tick", data=args)
+    assert [x["source"] for x in state.db.lots()] == ["set", "tick"]
     assert 'data-item="yogur" checked' in client.get(f"/list?d={COOK}").text
+    client.post("/list/tick", data={**args, "on": "0"})
+    assert not pantry.now(state.data, state.db, FIRST)
 
 
 def test_selected_store_pack_survives_navigation_tick_and_undo(kitchen):
@@ -324,19 +366,22 @@ def test_two_topups_undo_retry_and_older_writer(kitchen, data_dir):
     assert pantry.now(state.data, db, FIRST)[0].qty == sum(x["qty"] for x in db.lots())
 
 
-def test_deferred_balance_does_not_prevent_undo(kitchen, data_dir):
+@pytest.mark.parametrize("bought", [100, 800])
+def test_full_balance_is_immediately_buyable_and_undoable(kitchen, data_dir, bought):
+    from supermealplanner.portions import needs
+
     from .test_app_api import auth, pair
 
-    client, state, _ = kitchen
+    client, state, plan = kitchen
     state.data.ingredients["yogur"].keeps_days = 1
     state.db.tick(COOK, "yogur", True, state.now())
-    state.db.add_lot("yogur", 100, state.now(), "tick", COOK)
+    state.db.add_lot("yogur", bought, state.now(), "tick", COOK)
     args = {"item": "yogur", "week": str(COOK)}
-    client.post("/list/tick", data=args)
-    assert len(state.db.lots()) == 2
+    expected = needs(state.data, state.db, plan, COOK)["yogur"] - bought
+    assert 'data-item="yogur">' in client.get(f"/list?d={COOK}").text
     h = auth(pair(client, data_dir)["token"])
     poll = client.get(f"/api/v1/list/ticks?d={COOK}", headers=h).json()
-    assert poll["reopened"]["yogur"]["buy_from"] == str(SECOND)
+    assert poll["reopened"]["yogur"]["buy_from"] is None
     stores = client.get(f"/api/v1/list?d={COOK}", headers=h).json()["stores"]
     item = next(
         x
@@ -345,11 +390,15 @@ def test_deferred_balance_does_not_prevent_undo(kitchen, data_dir):
         for x in sec["lines"]
         if x["ingredient"] == "yogur"
     )
-    assert item["buy_from"] == str(SECOND)
-    assert item["qty"] == poll["reopened"]["yogur"]["qty"]
+    assert item["buy_from"] is None
+    assert item["qty"] == poll["reopened"]["yogur"]["qty"] == round(expected, 2)
+    for _ in range(2):
+        client.post("/list/tick", data=args)
+    assert len(state.db.lots()) == 2
+    assert 'data-item="yogur" checked' in client.get(f"/list?d={COOK}").text
     for _ in range(2):
         client.post("/list/tick", data={**args, "on": "0"})
-    assert [r["qty"] for r in state.db.lots()] == [100]
+    assert [r["qty"] for r in state.db.lots()] == [bought]
 
 
 def test_catalogue_rounding_is_not_another_purchase(kitchen, data_dir):

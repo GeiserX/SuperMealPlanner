@@ -12,7 +12,7 @@
 {% endmacro %}
 
 {% macro storage_note(where='') %}
-  <p class="note warn">{% if where %}<strong>{{ where | capitalize }}.</strong> {% endif %}{{ t('storage_override') }}</p>
+  <p class="note">{% if where %}<strong>{{ where | capitalize }}.</strong> {% endif %}{{ t('storage_override') }}</p>
 {% endmacro %}
 
 {% macro swaps(b) %}
