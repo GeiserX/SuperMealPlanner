@@ -98,7 +98,12 @@ def still_open(db: DB, jobs: list[Task]) -> list[Task]:
     not done (it was called off, and the rest of the week is reorganised around it). Any other
     step not done often means not yet, so it is said again."""
     said = db.task_states([x.key for x in jobs])
-    return [x for x in jobs if said.get(x.key) != DONE and not (x.kind == "cook" and x.key in said)]
+    return [
+        x
+        for x in jobs
+        if said.get(x.key) != DONE
+        and not (x.kind == "cook" and x.source == "auto" and x.key in said)
+    ]
 
 
 def session_key(day: dt.date, morning: bool) -> str:
@@ -171,7 +176,7 @@ def _out(data: Data, recipe: str | None) -> bool:
 def unconfirmed_cook(db: DB, plans: Plans, day) -> str:
     """What is known of the session that cooks a lunch before its day (a plan's Day), when it is
     not that it was done: unknown (nobody said) or not_done; "" when there is nothing to say (it
-    was done, or a chat reminder to cook that lunch was). What is said of its container says so
+    was done, or every chat reminder to cook that lunch was). What is said of its container says so
     (cook_note), and its message carries the session's buttons, so the warning can be cleared
     where it is read."""
     if day is None or not day.lunch or day.lunch_cook >= day.date or _out(plans.data, day.lunch):
@@ -179,8 +184,9 @@ def unconfirmed_cook(db: DB, plans: Plans, day) -> str:
     if untracked(db, day.lunch_cook):
         return ""
     dish = (day.lunch, day.date.isoformat(), "cook")
-    cooks = [r for r in db.reminders(state="sent") if (r["recipe"], r["date"], r["kind"]) == dish]
-    if DONE in db.task_states([f"r:{r['id']}" for r in cooks]).values():
+    rows = [*db.reminders(), *db.reminders(state="sent")]
+    cooks = [f"r:{r['id']}" for r in rows if (r["recipe"], r["date"], r["kind"]) == dish]
+    if together(db.task_states(cooks), cooks) == DONE:
         return ""
     said = db.task_states(session_keys(plans, day)).values()
     return "" if DONE in said else NOT_DONE if NOT_DONE in said else UNKNOWN

@@ -107,6 +107,15 @@ def test_the_rewrite_is_asked_for_the_dishes_of_each_step():
     assert "dishes" not in botmod._slot_answer(json.dumps(raw), {1})["steps"][0]
 
 
+def test_a_step_said_to_be_about_no_dish_gets_no_link(data_dir, tmp_path, monkeypatch):
+    b, db = setup(data_dir, tmp_path)
+    day, _ = session(b, db)
+    dinner = Plans(b.data).day(day).dinner
+    rid = db.add_reminder(-100, "ana", at(day, "19:00"), "Freeze it", 7, dinner, str(day), "cook")
+    steps = [{"text": "Freeze the rest", "ids": [rid], "dishes": []}]
+    assert "href" not in split(b, monkeypatch, day, "19:00", steps)["text"]
+
+
 def test_a_chat_reminder_to_cook_or_soak_a_session_dish_opens_the_sheet(data_dir, tmp_path):
     b, db = setup(data_dir, tmp_path)
     day, sheet = session(b, db)

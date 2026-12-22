@@ -112,7 +112,8 @@ API = "https://api.telegram.org/bot{token}/{method}"
 
 
 class TelegramError(Exception):
-    """A failed Bot API call. Bot.send sets `partly_sent` when a chunk arrived."""
+    """A failed Bot API call. Bot.send sets `partly_sent` when a chunk arrived, and `rest`, the
+    text of the ones that did not."""
 
     def __init__(
         self, method: str, description: str, code: int | None = None, params: dict | None = None
@@ -121,8 +122,11 @@ class TelegramError(Exception):
         self.code = code
         self.params = params or {}
         self.partly_sent = False
+        self.rest = ""
 
 
+UNSENT = "bot.unsent"  # [{chat, text, buttons, ts}]: the rest of reminders partly delivered
+UNSENT_TTL = 86400
 ANNOUNCED = "bot.announced_version"  # the last version the bot told its admins about
 
 
@@ -663,6 +667,7 @@ class Bot:
                     ids.append(sent["message_id"])
         except TelegramError as e:
             e.partly_sent = bool(delivered)
+            e.rest = "\n".join(chunks[len(delivered) :])
             raise
         finally:
             if delivered:
@@ -703,16 +708,39 @@ class Bot:
                 log.info("Telegram refused the links, sending plain text")
         return await self.call(client, "sendMessage", text=chunk, **params)
 
-    async def _send_notice(self, client, chat_id: int, text: str, **kwargs) -> bool:
-        """A notice retried by its caller. A partial send settles it and returns False."""
+    async def _send_notice(
+        self, client, chat_id: int, text: str, keep: bool = False, **kwargs
+    ) -> bool:
+        """A notice retried by its caller. A partial send settles it and returns False; keep: a
+        reminder, whose undelivered rest waits for the next tick (send_rest)."""
         try:
             await self.send(client, chat_id, text, **kwargs)
         except TelegramError as e:
             if not e.partly_sent:
                 raise
             log.warning("Telegram only accepted part of a notice: %s", safe(e))
+            if keep:
+                rest = {"chat": chat_id, "text": e.rest, "buttons": kwargs.get("buttons")}
+                waiting = self.state.db.get_kv(UNSENT) or []
+                self.state.db.set_kv(UNSENT, [*waiting, {**rest, "ts": time.time()}])
             return False
         return True
+
+    async def send_rest(self, client) -> None:
+        """What Telegram did not take of a long reminder, with its buttons: the part that arrived
+        is not said again. Given up after UNSENT_TTL, or when the chat is gone."""
+        db = self.state.db
+        for x in db.get_kv(UNSENT) or []:
+            again = []
+            try:
+                if time.time() - x["ts"] <= UNSENT_TTL:
+                    await self.send(client, x["chat"], x["text"], buttons=x["buttons"])
+            except TelegramError as e:
+                if e.partly_sent:
+                    again = [{**x, "text": e.rest}]
+                elif e.code not in (400, 403):
+                    raise
+            db.set_kv(UNSENT, [*again, *(y for y in db.get_kv(UNSENT) or [] if y != x)] or None)
 
     def quiet(self, chat_id: int, text: str) -> None:
         """A line the chat never reads (a reminder set, moved or cancelled): kept in the chat's
@@ -1046,6 +1074,10 @@ class Bot:
                 await self.accept_waiting(client)
             except Exception as e:  # noqa: BLE001
                 log.warning("accepting what waited failed: %s", safe(e))
+            try:
+                await self.send_rest(client)
+            except Exception as e:  # noqa: BLE001
+                log.warning("sending the rest of a reminder failed: %s", safe(e))
             try:
                 await self.tick_reminders(client)
             except Exception as e:  # noqa: BLE001
@@ -4523,7 +4555,9 @@ class Bot:
             if said:
                 more = {"buttons": rows} if rows else {}
                 try:
-                    complete = await self._send_notice(client, chat, "\n\n".join(said), **more)
+                    complete = await self._send_notice(
+                        client, chat, "\n\n".join(said), keep=True, **more
+                    )
                 except TelegramError as e:
                     if e.code in (400, 403):  # the folded ones fail with it, like on their own
                         for r in once:
@@ -5300,7 +5334,7 @@ class Bot:
                     [f"⏰ {names}".rstrip()] + [f"{n}. {x}" for n, x in enumerate(texts, 1)]
                 )
             try:
-                await self._send_notice(client, first["chat"], text, buttons=rows)
+                await self._send_notice(client, first["chat"], text, keep=True, buttons=rows)
             except TelegramError as e:
                 if e.code in (400, 403):
                     log.warning("a reminder could not be posted: %s", safe(e))
@@ -5365,7 +5399,7 @@ class Bot:
             tagged = [r for r in mine if r.get("recipe") and r.get("date")]
             kinds = {(r["recipe"], r["date"]): r.get("kind") for r in tagged}
             own = [(r["recipe"], r["date"]) for r in tagged if times[r["id"]] == 1]
-            dishes = [tuple(x) for x in step.get("dishes") or own]
+            dishes = [tuple(x) for x in step.get("dishes", own)]  # []: about no dish
             dishes = [x for x in dict.fromkeys(dishes) if x[0] in self.data.recipes]
             for rid, day in dishes:  # by name when the step is about more than one
                 name = self.data.recipes[rid].name if len(dishes) > 1 else None
@@ -6264,9 +6298,9 @@ def _slot_answer(raw: str, ids: set[int]) -> dict | None:
         if not mine:
             return None
         step = {"text": str(x["text"]).strip(), "ids": mine}
-        named = x.get("dishes") if isinstance(x.get("dishes"), list) else []
-        if dishes := [m.groups() for d in named if (m := SLOT_DISH.fullmatch(str(d).strip()))]:
-            step["dishes"] = [list(d) for d in dishes]
+        if isinstance(x.get("dishes"), list):
+            found = (SLOT_DISH.fullmatch(str(d).strip()) for d in x["dishes"])
+            step["dishes"] = [list(m.groups()) for m in found if m]
         steps.append(step)
         said |= set(mine)
     dropped = _slot_ids(got.get("dropped"), ids)

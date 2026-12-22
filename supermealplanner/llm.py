@@ -239,6 +239,8 @@ def _reminder_lines(block: str) -> list[str]:
             out.append(line.lstrip("-*").strip())
         elif line and out:
             out[-1] += " " + line
+        elif "|" in line:  # a reminder whose time cannot be read: reminders() refuses it
+            out.append(line)
         elif line:
             log.warning("a line of a reminders block was left out: it starts no reminder")
     return out

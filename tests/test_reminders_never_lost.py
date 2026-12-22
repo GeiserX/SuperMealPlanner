@@ -13,7 +13,7 @@ from .test_act_without_asking import direct, own_idea
 from .test_quiet_turns import own_turn
 from .test_reminders import ahead, block, setup
 from .test_settings_stores_bot import msg, run
-from .test_turns import cfg, sends
+from .test_turns import buttons, cfg, sends
 
 LONG = "Freeze the salmon and the hake in two bags with the date on them, " * 12  # ~800 characters
 
@@ -147,3 +147,48 @@ def test_a_held_menu_change_keeps_the_reminder_its_new_one_would_have_replaced(d
         cfg(data_dir, text="Fixed.\n" + own_idea() + "\n" + block(("cancel", str(old)), *rows))
         own_turn(b, lambda: b.take(-100, who, None, None, "[check]", True, review=True))
         assert db.reminder(old)["state"] == state
+
+
+def test_a_bare_line_whose_time_cannot_be_read_keeps_the_reminder_it_would_replace():
+    """Without its bullet too: it is a reminder, refused, never a line of no kind."""
+    head = "```reminders\n"
+    _, got = llm.extract_reminders(head + "tomorrow | Freeze the fish\ncancel | 7\n```")
+    assert got == [{"cancel": 7, "refused": True}]
+    _, got = llm.extract_reminders(head + "These are wrong now:\ncancel | 7\n```")
+    assert got == [{"cancel": 7}]  # control: words of its own are no reminder
+
+
+@pytest.mark.parametrize("gone", [None, 403])
+def test_the_part_of_a_long_reminder_telegram_did_not_take_goes_later(
+    data_dir, tmp_path, monkeypatch, gone
+):
+    """The first message arrived and the second did not: the rest goes at the next tick, with the
+    buttons, and what arrived is not said twice."""
+    b, db = setup(data_dir, tmp_path)
+    _, at = ahead()
+    first, last = "Freeze the fish. " * 200, "Then cook the beans. " * 100
+    rid = db.add_reminder(-100, "ana", at, f"{first.strip()}\n{last.strip()}", 7)
+    monkeypatch.setattr(botmod.time, "time", lambda: at + 5)
+    real, down = b.call, [True]
+
+    async def call(client, method, *a, **params):
+        if down[0] and method == "sendMessage" and "Then cook" in params["text"]:
+            raise botmod.TelegramError(method, "down", down[0] if down[0] is not True else None)
+        return await real(client, method, *a, **params)
+
+    monkeypatch.setattr(b, "call", call)
+    run(b.tick_once(None))
+    assert len(sends(b, -100)) == 1 and db.reminder(rid)["state"] == "sent"
+    with pytest.raises(botmod.TelegramError):
+        run(b.send_rest(None))  # still down: it waits
+    down[0] = gone
+    run(b.send_rest(None))
+    run(b.send_rest(None))
+    if gone:  # the chat is gone: given up
+        assert len(sends(b, -100)) == 1
+    else:
+        one, two = sends(b, -100)
+        assert "Then cook" not in one["text"] and not one.get("reply_markup")
+        assert two["text"] == last.strip()
+        assert [x["text"] for x in buttons(two)] == ["✅ Done", "✗ Not done"]
+    assert db.get_kv(botmod.UNSENT) is None

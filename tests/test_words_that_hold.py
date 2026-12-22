@@ -67,6 +67,13 @@ def test_a_lunch_cooked_by_a_chat_reminder_after_all_has_no_warning(data_dir, tm
     assert "⚠️" in b.reminder_text(LUNCH, d.date)
     db.mark_task(f"r:{rid}", tasks.DONE, "ana")
     assert "⚠️" not in b.reminder_text(LUNCH, d.date)
+    # its tray was ready, and the baking still to do: the dish is not cooked yet
+    bake = db.add_reminder(-100, "ana", when + 3600, "Bake it", 7, d.lunch, str(d.date), "cook")
+    assert "⚠️" in b.reminder_text(LUNCH, d.date)
+    db.settle_reminder(bake, "sent")
+    assert "⚠️" in b.reminder_text(LUNCH, d.date)
+    db.mark_task(f"r:{bake}", tasks.DONE, "ana")
+    assert "⚠️" not in b.reminder_text(LUNCH, d.date)
 
 
 def test_a_meal_eaten_out_is_not_cooked_in_a_session(data_dir, tmp_path):

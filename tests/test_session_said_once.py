@@ -45,6 +45,18 @@ def test_a_session_done_or_called_off_is_not_said_again(data_dir, tmp_path):
     assert HEAD in said(b, day)
 
 
+def test_a_chat_step_to_cook_answered_not_yet_is_still_said(data_dir, tmp_path):
+    """«Not done» on a reminder of the chat often means not yet; on a session it is called off."""
+    b, db = setup(data_dir, tmp_path)
+    day, sheet = session(b, db)
+    rid = cook(db, day, "16:00", sheet[0])
+    (step,) = [x for x in b.kitchen_tasks(day, day) if x.key == f"r:{rid}"]
+    db.mark_task(step.key, tasks.NOT_DONE, "ana")
+    assert tasks.still_open(db, [step]) == [step]
+    db.mark_task(step.key, tasks.DONE, "ana")
+    assert tasks.still_open(db, [step]) == []
+
+
 def test_nothing_is_sent_when_nothing_is_left(data_dir, tmp_path):
     b, db = setup(data_dir, tmp_path)
     day, _ = session(b, db)
