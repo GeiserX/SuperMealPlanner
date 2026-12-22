@@ -4906,15 +4906,17 @@ class Bot:
         """The ids of the reminders an answer cancels that may go. When one of its new reminders
         could not be read or kept (`items` are the ones that were), it may be the one that takes a
         cancelled one's place, and the step would be lost: then only a cancel whose step a kept one
-        says goes, or one at the same time, and the rest stay as they are."""
+        clearly says again goes (_again; each takes the place of one), and the rest stay."""
         cancels = [r for r in listed if "cancel" in r]
         ids = [int(r["cancel"]) for r in cancels]
         if len(items) == len(listed) - len(cancels) and not any(r.get("refused") for r in cancels):
             return ids
-        sound = []
+        sound, free = [], list(items)
         for rid in ids:
             old = self.state.db.reminder(rid)
-            if old and any(self._same_step(old, r) or abs(old["at"] - r["at"]) < 60 for r in items):
+            new = next((r for r in free if old and self._again(old, r)), None)
+            if new is not None:
+                free = [r for r in free if r is not new]
                 sound.append(rid)
         if len(sound) < len(ids):
             log.warning(
@@ -5045,42 +5047,45 @@ class Bot:
         # a member's tap would: it moves or cancels a step anyone set, never adds a second beside it
         member = fixes or (self.direct and uid is None) or self.person_of(uid or 0) is not None
         items = self._offered(offering, covered[-1].who if covered else None)
-        cancels = self._sound_cancels(listed, items)
-        cancels, items, said = self.reword(chat_id, cancels, items, uid, member, auto)
-        done += said
-        mine = {r["id"]: r for r in db.reminders(chat_id)}
-        old = [mine[rid] for rid in cancels if rid in mine]
-        done += self.cancel_reminders(chat_id, cancels, uid, member)
-        if self.direct:  # nothing is offered: each one is set now, as a tap on «here» sets it
-            gone = [r for r in old if (db.reminder(r["id"]) or r)["state"] == "cancelled"]
-            done += self.move_same_steps(chat_id, items, uid, member, gone)
-            for r in items:
-                r["set"] = True
-            # an offer still open in the chat is retired: nothing waits for a tap any more
-            offers = self._offers()
-            open_ = [o for o in offers if o.get("chat") == chat_id]
-            if open_:
-                self.state.db.set_kv(REMIND, [o for o in offers if o not in open_] or None)
-                for o in open_:
-                    await self.retire_offer(client, o)
-        for r in [r for r in items if r.get("set")] if uid or self.direct else []:
-            met = self.near_reminder(chat_id, r["at"], r["text"], r["person"])
-            if met and met[0] == "same":  # already set: not stored twice
-                done.append(t("remind_same", time=met[1], text=r["text"]))
-                continue
-            db.add_reminder(
-                chat_id,
-                r["person"],
-                r["at"],
-                r["text"],
-                uid,
-                r.get("recipe"),
-                r.get("date"),
-                r.get("kind"),
-            )
-            done.append(t("remind_set_log", when=self._when(r["at"]), text=r["text"]))
-            if met:
-                done[-1] += " " + t("remind_joined", time=met[1])
+        open_: list[dict] = []
+        # together or not at all: a cancelled step is never lost because its new one did not go in
+        with db.whole():
+            cancels = self._sound_cancels(listed, items)
+            cancels, items, said = self.reword(chat_id, cancels, items, uid, member, auto)
+            done += said
+            mine = {r["id"]: r for r in db.reminders(chat_id)}
+            old = [mine[rid] for rid in cancels if rid in mine]
+            done += self.cancel_reminders(chat_id, cancels, uid, member)
+            if self.direct:  # nothing is offered: each one is set now, as a tap on «here» sets it
+                gone = [r for r in old if (db.reminder(r["id"]) or r)["state"] == "cancelled"]
+                done += self.move_same_steps(chat_id, items, uid, member, gone)
+                for r in items:
+                    r["set"] = True
+                # an offer still open in the chat is retired: nothing waits for a tap any more
+                offers = self._offers()
+                open_ = [o for o in offers if o.get("chat") == chat_id]
+                if open_:
+                    self.state.db.set_kv(REMIND, [o for o in offers if o not in open_] or None)
+            for r in [r for r in items if r.get("set")] if uid or self.direct else []:
+                met = self.near_reminder(chat_id, r["at"], r["text"], r["person"], r)
+                if met and met[0] == "same":  # already set: not stored twice
+                    done.append(t("remind_same", time=met[1], text=r["text"]))
+                    continue
+                db.add_reminder(
+                    chat_id,
+                    r["person"],
+                    r["at"],
+                    r["text"],
+                    uid,
+                    r.get("recipe"),
+                    r.get("date"),
+                    r.get("kind"),
+                )
+                done.append(t("remind_set_log", when=self._when(r["at"]), text=r["text"]))
+                if met:
+                    done[-1] += " " + t("remind_joined", time=met[1])
+        for o in open_:
+            await self.retire_offer(client, o)
         if done:  # not said in the chat: only the AI's memory hears it
             self.quiet(chat_id, "\n".join(done))
             await self.checkup(client, chat_id, before, reply_to, tail, offering, not automatic)
@@ -5258,12 +5263,12 @@ class Bot:
     @staticmethod
     def _again(old: dict, new: dict) -> bool:
         """Clearly one step listed again: the same words, whatever clock time they say (at the very
-        same minute, other amounts too), and no other dish, day or kind. One dish has several steps
-        of a kind (boil the potatoes, brown the top), so other words are another step."""
-        number = r"\d+" if abs(old["at"] - new["at"]) < 60 else r"\b\d{1,2}:\d{2}\b"
-        words = [_same_words(re.sub(number, " ", str(r.get("text") or ""))) for r in (old, new)]
-        both = [(old.get(k), new.get(k)) for k in ("recipe", "date", "kind")]
-        return words[0] == words[1] and not any(a and b and a != b for a, b in both)
+        same minute, other amounts too: never another tray), and no other dish, day or kind. One
+        dish has several steps of a kind (boil the potatoes, brown the top), so other words are
+        another step."""
+        skip = _AMOUNT if abs(old["at"] - new["at"]) < 60 else _CLOCK
+        words = [_same_words(skip.sub(" ", str(r.get("text") or ""))) for r in (old, new)]
+        return words[0] == words[1] and not _other_dish(old, new)
 
     def _moves(self, old: dict, new: dict, cancelled: bool) -> bool:
         """A new reminder that is an older one at another time: a pending one only when it is
@@ -5356,7 +5361,7 @@ class Bot:
         person = self._remind_for(item["person"], who)
         met = None
         if c == "h":
-            met = self.near_reminder(chat["id"], item["at"], item["text"], person)
+            met = self.near_reminder(chat["id"], item["at"], item["text"], person, item)
         said = t("remind_set", when=when) if c == "h" else None
         if met and met[0] == "same":
             said = t("remind_same", time=met[1], text=item["text"])
@@ -5488,7 +5493,7 @@ class Bot:
             if old and old["chat"] == chat and db.reword_reminder(old["id"], r):
                 return self.t("remind_reworded", when=when, text=r["text"])
         person = self._remind_for(r["person"])
-        met = self.near_reminder(chat, r["at"], r["text"], person)
+        met = self.near_reminder(chat, r["at"], r["text"], person, r)
         if met and met[0] == "same":
             return self.t("remind_same", time=met[1], text=r["text"])
         db.add_reminder(
@@ -5949,10 +5954,16 @@ class Bot:
         return page
 
     def near_reminder(
-        self, chat_id: int, at: float, text: str, person: str | None = None
+        self,
+        chat_id: int,
+        at: float,
+        text: str,
+        person: str | None = None,
+        dish: dict | None = None,
     ) -> tuple[str, str] | None:
         """What a reminder about to be set at `at` meets: ("same", HH:MM) when the chat already
-        has one that says the same to the same person within MERGE_S, ("join", HH:MM) when it goes out with another
+        has one that says the same to the same person within MERGE_S, and not of another dish than
+        `dish` (the new reminder with its link), ("join", HH:MM) when it goes out with another
         (one of the chat's, or the app's own message of that time), None when alone."""
         zone, key = self._zone(), _same_words(text)
         db = self.state.db
@@ -5960,7 +5971,8 @@ class Bot:
         # one that went out early, with another, is said already though its time is to come
         early = [r for r in db.reminders(chat_id, "sent") if r["at"] > time.time()]
         for r in [*near, *(r for r in early if abs(r["at"] - at) <= MERGE_S)]:
-            if _same_words(r["text"]) == key and person in (None, self._remind_for(r["person"])):
+            theirs = person in (None, self._remind_for(r["person"]))
+            if _same_words(r["text"]) == key and theirs and not _other_dish(r, dish or {}):
                 return "same", f"{dt.datetime.fromtimestamp(r['at'], zone):%H:%M}"
         if near:
             r = min(near, key=lambda r: abs(r["at"] - at))
@@ -6522,6 +6534,15 @@ def _slot_answer(raw: str, ids: set[int]) -> dict | None:
 
 
 _same_words = tasklist.plain  # a reminder's words, to tell a repeat
+_CLOCK = re.compile(r"\b\d{1,2}:\d{2}\b")
+_AMOUNT = re.compile(
+    rf"{_CLOCK.pattern}|\b\d+(?:[.,]\d+)?\s*(?:mg|g|gr|kg|ml|cl|dl|l|oz|lb)\b", re.IGNORECASE
+)
+
+
+def _other_dish(a: dict, b: dict) -> bool:
+    """Two reminders linked to another dish, day or kind of step."""
+    return any(a.get(k) and b.get(k) and a[k] != b[k] for k in ("recipe", "date", "kind"))
 
 
 def _asks(line: str) -> bool:
