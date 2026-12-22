@@ -490,3 +490,6 @@ push_toggle: Notify me
 push_denied: Allow notifications for this site in your browser settings.
 push_error: Could not change notifications. Try again.
 push_ios: On iOS or iPadOS 16.4 or later, add {app} to the Home Screen and open it there to turn on notifications.
+one_plate: "1 plate"
+plate_count: "{n:g} plates"
+whole_batch: "Whole batch"

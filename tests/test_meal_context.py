@@ -58,3 +58,13 @@ def test_swaps_follow_meal_and_undo(kitchen, view):
     plan.days[0].swaps.clear()
     plan.save(plans_dir(state.data) / "example.yaml")
     assert note not in read()
+
+
+def test_dated_recipe_scopes_plates_and_links_whole_pot(kitchen):
+    client, state, _ = kitchen
+    state.data.household.guests[f"{FIRST}_lunch"] = 2
+    page = client.get(RECIPE).text
+    assert "Lunch · Tuesday 7 Jan · 4 plates" in page
+    assert f'href="/batch?d={COOK}#{RID}-{COOK}-{FIRST}"' in page
+    assert "Whole batch" in page
+    assert "Whole batch" not in client.get(f"/recipe/ensalada-1?d={FIRST}").text

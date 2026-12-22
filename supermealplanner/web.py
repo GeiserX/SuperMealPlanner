@@ -443,6 +443,19 @@ def create_app(root: str | Path | None = None) -> FastAPI:
         day = parse_day(d)
         plan = plan_for(state.data, day)
         pday = plan.day(day) if plan else None
+        batch = None
+        if pday and rid == pday.lunch:
+            batch = next(
+                (
+                    b
+                    for _, sheet in session_sheets(
+                        state.data, state.db, Plans(state.data, plan), pday.lunch_cook
+                    )
+                    for b in sheet
+                    if b.recipe.id == rid and any(c.eat == day for c in b.containers)
+                ),
+                None,
+            )
         r = served_as(state.data, pday, rid)  # as that day serves it
         meal = meal_of(pday, rid)  # sized for that meal; the day's factor when it is not planned
         guests = guests_at(state.data, pday, day, meal, rid)
@@ -457,6 +470,9 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             ctx(
                 request,
                 r=r,
+                meal=meal,
+                plate_count=len(plates) + guests,
+                batch=batch,
                 swap=swap_label(state.data, pday, meal) if meal else "",
                 day=day,
                 plates=plates,

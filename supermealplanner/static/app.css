@@ -3,6 +3,9 @@
 * { box-sizing: border-box; }
 body { margin:0; font: 16px/1.45 -apple-system, system-ui, sans-serif; background:var(--bg); color:var(--fg); padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
 main { max-width: 760px; margin: 0 auto; padding: 12px 14px; }
+.scope { font-weight: 600; }
+a.action { display: flex; align-items: center; min-height: 44px; margin: 6px 0; padding: 6px 12px; border-radius: 10px; background: var(--acc); color: var(--bg); font-weight: 600; }
+h3[id] { scroll-margin-top: 6rem; }
 a { color: var(--acc); text-decoration: none; }
 h1 { font-size: 1.15rem; margin: 0; text-align: center; flex: 1; }
 h2 { font-size: 1rem; margin: 0 0 4px; color: var(--mut); text-transform: uppercase; letter-spacing: .04em; }

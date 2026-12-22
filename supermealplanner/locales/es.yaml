@@ -489,3 +489,6 @@ push_toggle: Avisarme
 push_denied: Permite las notificaciones para este sitio en los ajustes del navegador.
 push_error: No se han podido cambiar las notificaciones. Inténtalo de nuevo.
 push_ios: Con iOS o iPadOS 16.4 o posterior, añade {app} a la pantalla de inicio y ábrela desde allí para activar las notificaciones.
+one_plate: "1 plato"
+plate_count: "{n:g} platos"
+whole_batch: "Olla completa"

@@ -7,6 +7,10 @@
  · {{ t('recipe_reference', kcal=r.nutrition.kcal | int, protein=r.nutrition.protein_g | int) }}</p>
 {{ vote(r.id) }}
 {% if score %}<p class="sub">{{ t('vote_score_up', n=score) if score > 0 else t('vote_score_down', n=-score) }}</p>{% endif %}
+{% if meal %}
+<p class="scope">{{ t('meal_' + meal) }} · {{ t.date(day) }} · {{ t('one_plate') if plate_count == 1 else t('plate_count', n=plate_count) }}
+{% if batch %}<a class="action" href="/batch?d={{ batch.cook }}#{{ batch.anchor }}">{{ t('whole_batch') }} · {{ t.date(batch.cook) }} ›</a>{% endif %}</p>
+{% endif %}
 {% if show_total %}{{ together(total) }}{% endif %}
 <div class="people">
 {% for p, pl in plates %}
