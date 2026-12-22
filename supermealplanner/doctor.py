@@ -137,7 +137,7 @@ def problems(
     out = _off_days(data, plans, today, end)
     said = db.task_states()  # db.mark_task forgets the old ones, so this stays small
     unsure: dict[str, tuple[dt.date, str, list[str]]] = {}  # task key -> (day, kind, dishes)
-    out += _lunches(data, db, plans, today, dates, said, unsure)
+    out += _lunches(data, db, plans, today, dates, unsure)
     out += _prep(data, db, plans, dates, offered)
     # a step of the last days nobody marked done counts as not made; when only that breaks a
     # chain, the problem is that nobody said, not the chain
@@ -297,10 +297,9 @@ def _lunches(
     plans: Plans,
     today: dt.date,
     dates: list[dt.date],
-    said: dict,
     unsure: dict,
 ) -> list[Problem]:
-    """said: the tasks' answers (db.task_states); unsure: where a session nobody marked goes. A
+    """unsure: where a session nobody marked goes. A
     session counts as unsure however long ago it was, while a lunch still to come counts on it:
     the containers' messages say "if" of it and carry its buttons until someone answers."""
     out = []
@@ -348,8 +347,8 @@ def _lunches(
             )
         elif cook < today:
             key = _session_key(plans, day)
-            state = said.get(key) if key else None
-            if key and state is None and not tasks.untracked(db, cook):  # nobody said
+            state = tasks.cook_state(db, plans, day)
+            if key and state == tasks.UNKNOWN and not tasks.untracked(db, cook):  # nobody said
                 unsure.setdefault(key, (cook, "cook", []))[2].append(
                     f"{r.name} [{r.id}] for {d.isoformat()}"
                 )

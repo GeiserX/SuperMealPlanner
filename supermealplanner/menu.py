@@ -550,9 +550,17 @@ def _cooked_lunches(
     for session, days in _lunch_batches(plans, meals):
         if session.date > today:
             continue
-        answer = tasks.state(db, tasks.session_key(session.date, session.morning))
-        if answer == tasks.DONE or (answer == tasks.UNKNOWN and tasks.untracked(db, session.date)):
-            cooked.append((session, days))
+        key, made = tasks.session_key(session.date, session.morning), set()
+        for dish in session.dishes:
+            for eat in dish.eat:
+                answer = tasks.dish_state(db, [key], dish.recipe, [eat])
+                old = answer == tasks.UNKNOWN and tasks.untracked(db, session.date)
+                if answer == tasks.DONE or old:
+                    made.add(eat)
+        dishes = [replace(x, eat=[e for e in x.eat if e in made]) for x in session.dishes]
+        if made:
+            dishes = [x for x in dishes if x.eat]
+            cooked.append((replace(session, dishes=dishes), [d for d in days if d.date in made]))
     return cooked
 
 

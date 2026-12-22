@@ -118,7 +118,18 @@ def test_words_about_a_dish_never_silence_it(data_dir, tmp_path, name, words):
 
 
 @pytest.mark.parametrize(
-    "words", ["No hagas el curry hoy", "Hoy no hagas el curry", "Don't cook it"]
+    "words",
+    [
+        "No hagas el curry hoy",
+        "Hoy no hagas el curry",
+        "Don't cook it",
+        "⚠️ No hagas el curry hoy",
+        "¡No hagas el curry!",
+        "Hoy, no hagas el curry",
+        "Ojo: no hagas el curry",
+        "1. Don't cook it",
+        "No: el curry es mañana",
+    ],
 )
 def test_a_reminder_not_to_cook_its_own_dish_does_not_silence_it(data_dir, tmp_path, words):
     b, db = setup(data_dir, tmp_path)
@@ -256,13 +267,21 @@ def test_a_reminder_closes_no_session_it_did_not_silence(data_dir, tmp_path):
 
 
 def test_a_dish_left_out_of_a_session_marked_done_is_asked_about(data_dir, tmp_path):
-    """The session's button was under the other dishes only."""
+    """The message's button was under the other dishes only; an answer for all of it asks nothing."""
     b, db = setup(data_dir, tmp_path)
     day, sheet = session(b, db)
+    key = tasks.session_key(day, False)
     rid = cook(db, day, "16:00", sheet[0])
-    db.mark_task(tasks.session_key(day, False), tasks.DONE, "ana")
-    asked = {x.key for x in b.unanswered(day + dt.timedelta(days=1))}
-    assert f"r:{rid}" in asked
+
+    def asked():
+        found = b.unanswered(day + dt.timedelta(days=1))
+        return {r for x in found if x.key in (key, f"r:{rid}") for r in [x.recipe, *dict(x.dishes)]}
+
+    for other in sheet[1:]:
+        db.mark_task(tasks.dish_key(key, other.recipe.id), tasks.DONE, "ana")
+    assert asked() - {None} == {sheet[0].recipe.id}
+    db.mark_task(key, tasks.DONE, "ana")
+    assert asked() == set()
 
 
 def test_the_morning_asks_about_a_session_once(data_dir, tmp_path):

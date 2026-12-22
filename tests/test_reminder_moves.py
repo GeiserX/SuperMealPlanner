@@ -95,6 +95,30 @@ def test_the_same_words_about_another_dish_are_another_step(data_dir, tmp_path):
     assert pending(db) == [(ahead(2, 13)[1], "Take it out"), (at, "Take it out")]
 
 
+def test_the_same_words_for_two_dishes_minutes_apart_are_two_reminders(data_dir, tmp_path):
+    b, db, _, _ = dish_steps(data_dir, tmp_path, kind="thaw")
+    (one, day), (two, then) = served(b, ahead(2)[0]), served(b, ahead(3)[0])
+    assert one != two
+    when, at = ahead(1, 13)
+    later = when.replace(":00", ":15")
+    links = [f"dish {one} {day} thaw", f"dish {two} {then} thaw"]
+    ask(
+        b,
+        data_dir,
+        *((w, "Thaw it", "ana", "", x) for w, x in zip((when, later), links, strict=True)),
+    )
+    assert [(r["at"], r["recipe"]) for r in db.reminders(-100)] == [(at, one), (at + 900, two)]
+    ask(b, data_dir, (when, "Thaw it", "ana", "", links[0]))  # said again: still two
+    assert len(db.reminders(-100)) == 2
+
+
+def test_another_tray_at_the_same_minute_is_another_reminder(data_dir, tmp_path):
+    b, db, _, link = dish_steps(data_dir, tmp_path, (2, 14, "Bake tray 1"))
+    when, _ = ahead(2, 14)
+    ask(b, data_dir, (when, "Bake tray 2", "ana", "", link))
+    assert [x for _, x in pending(db)] == ["Bake tray 1", "Bake tray 2"]
+
+
 def test_a_new_step_the_night_before_does_not_take_the_place_of_the_cooking(data_dir, tmp_path):
     b, db, _, link = dish_steps(data_dir, tmp_path, BAKE)
     when, at = ahead(1, 21)

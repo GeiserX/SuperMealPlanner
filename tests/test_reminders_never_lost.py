@@ -3,13 +3,14 @@ reminder it replaces is never cancelled when the new one could not be set. Long 
 while their cancels still went, so the fish nobody froze and the dinner nobody announced."""
 
 import logging
+import sqlite3
 
 import pytest
 
 from supermealplanner import bot as botmod
 from supermealplanner import llm
 
-from .test_act_without_asking import direct, own_idea
+from .test_act_without_asking import direct, own_idea, served
 from .test_quiet_turns import own_turn
 from .test_reminders import ahead, block, setup
 from .test_settings_stores_bot import msg, run
@@ -77,7 +78,7 @@ def test_a_cancel_whose_step_a_kept_reminder_says_still_goes(data_dir, tmp_path)
     b, db = setup(data_dir, tmp_path)
     direct(b)
     when, at = ahead(1, 14)
-    old = db.add_reminder(-100, "luis", at, "Soak the beans", 7)
+    old = db.add_reminder(-100, "luis", at, "Soak 200 g of beans", 7)
     left = db.add_reminder(-100, "luis", at + 7200, "Freeze the fish", 7)
     ask(
         b,
@@ -88,6 +89,49 @@ def test_a_cancel_whose_step_a_kept_reminder_says_still_goes(data_dir, tmp_path)
         ("later", "Freeze the hake"),
     )
     assert [r["text"] for r in db.reminders(-100)] == ["Soak 300 g of beans", "Freeze the fish"]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_refused_replacement_never_costs_the_step_beside_another_at_its_minute(
+    data_dir, tmp_path, linked
+):
+    """Another good reminder shares the old one's minute, or its dish and kind: it is not its
+    replacement, which was refused, so the old one stays."""
+    b, db = setup(data_dir, tmp_path)
+    direct(b)
+    when, at = ahead(1, 14)
+    recipe, day = served(b, ahead(2)[0])
+    link = f"dish {recipe} {day} cook" if linked else ""
+    step = (recipe, day, "cook") if linked else ()
+    old = db.add_reminder(-100, "luis", at + 60 * linked, "Bake it", 7, *step)
+    row = (when, "Make the tray ready", "luis", "", link) if linked else (when, "Buy bread")
+    ask(b, data_dir, ("cancel", str(old)), ("late", "Bake it now"), row)
+    assert db.reminder(old)["state"] == "pending"
+    assert {r["text"] for r in db.reminders(-100)} == {"Bake it", row[1]}
+
+
+def test_a_kept_reminder_takes_the_place_of_one_cancelled_one_only(data_dir, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    direct(b)
+    when, at = ahead(1, 14)
+    ids = [db.add_reminder(-100, "luis", at + n, "Thaw a bag", 7) for n in (0, 3 * 3600)]
+    cancels = [("cancel", str(i)) for i in ids]
+    ask(b, data_dir, *cancels, (when, "Thaw a bag"), ("later", "Thaw a bag"))
+    assert len(db.reminders(-100)) == 2
+
+
+def test_a_moved_reminder_whose_new_one_does_not_go_in_stays(data_dir, tmp_path, monkeypatch):
+    b, db = setup(data_dir, tmp_path)
+    direct(b)
+    when, at = ahead(1, 14)
+    old = db.add_reminder(-100, "ana", at + 7200, "Freeze the fish", 7)
+
+    def full(*a, **k):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(db, "add_reminder", full)
+    ask(b, data_dir, ("cancel", str(old)), (when, "Put the fish in the freezer"))
+    assert db.reminder(old)["state"] == "pending"
 
 
 def test_a_cancel_alone_or_beside_good_reminders_goes_as_before(data_dir, tmp_path):
