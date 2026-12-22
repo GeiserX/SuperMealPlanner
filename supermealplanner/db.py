@@ -461,7 +461,8 @@ class DB:
     # tasks: what someone said of one (tasks.py works out the tasks themselves)
     def mark_task(self, key: str, state: str, who: str | None) -> str | None:
         """Store a task's answer, done or not_done, or unknown to take it back; a later answer
-        replaces the earlier one. Returns what it was before (None: nobody had said). Answers
+        replaces the earlier one. An answer for a whole session replaces what was said of single
+        dishes of it (tasks.dish_key). Returns what it was before (None: nobody had said). Answers
         older than TASK_KEEP_DAYS go: no check looks that far back."""
         if state not in ("done", "not_done", "unknown"):
             raise ValueError(f"{state!r} is not a task state")
@@ -476,6 +477,8 @@ class DB:
                     "DO UPDATE SET state=excluded.state, who=excluded.who, at=excluded.at",
                     (key, state, who, now.isoformat(timespec="seconds")),
                 )
+            if key.startswith("cook:"):
+                c.execute("DELETE FROM task_state WHERE key GLOB ? || ':*'", (key,))
             old = (now - dt.timedelta(days=TASK_KEEP_DAYS)).isoformat(timespec="seconds")
             c.execute("DELETE FROM task_state WHERE at < ?", (old,))
             return row["state"] if row else None

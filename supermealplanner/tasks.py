@@ -22,6 +22,10 @@ a container from a session nobody marked done is moved "if the session was done"
 tracked so are the planner's own and the reminders set in the household group (tracked), from the
 first day the bot ran with the buttons (SINCE): what came before never had them, so it counts as
 it did then.
+
+A message can show some dishes of a session only, those the chat's own reminders do not say. Its
+buttons answer for those dishes, each under the session's key and its recipe (dish_key), and the
+others stay unknown. Whether a dish was cooked is read in one place, dish_state.
 """
 
 from __future__ import annotations
@@ -79,6 +83,8 @@ class Task:
     # a soak whose sessions were all done or called off: nobody has to do it any more
     over: bool = field(default=False, compare=False)
     dishes: tuple[tuple[str, dt.date], ...] = field(default=(), compare=False)
+    # the answers its buttons store when not its own: a session said without some of its dishes
+    keys: tuple[str, ...] = field(default=(), compare=False)
 
 
 def state(db: DB, key: str) -> str:
@@ -112,6 +118,47 @@ def still_open(db: DB, jobs: list[Task]) -> list[Task]:
 
 def session_key(day: dt.date, morning: bool) -> str:
     return f"cook:{day.isoformat()}:{'am' if morning else 'pm'}"
+
+
+def dish_key(session: str, recipe: str) -> str:
+    """Where an answer for one dish of a session is stored."""
+    return f"{session}:{recipe}"
+
+
+def dish_state(db: DB, sessions: list[str], recipe: str, eat: list[dt.date]) -> str:
+    """Whether a dish those sessions cook for those days was cooked, for every reader: what was
+    said last of the session, of that dish of it, or of the chat's reminders to cook it, which say
+    it was cooked only once every one of them is done. Said at one time, the narrower one counts."""
+    days = {e.isoformat() for e in eat}
+    steps = [
+        f"r:{r['id']}"
+        for r in [*db.reminders(), *db.reminders(state="sent")]
+        if r["kind"] == "cook"
+        and r["recipe"] == recipe
+        and r["date"] in days
+        and not says_not(r["text"])
+    ]
+    own = [dish_key(k, recipe) for k in sessions]
+    said, when = (f([*sessions, *own, *steps]) for f in (db.task_states, db.task_times))
+    found = [(when[k], said[k]) for k in (*sessions, *own) if k in said]
+    cooked = together(said, steps)
+    if cooked != UNKNOWN:
+        found.append((max(when[k] for k in steps if said.get(k) == cooked), cooked))
+    # of answers of one second `max` takes the first: the narrower ones go first
+    return max(reversed(found), key=lambda x: x[0])[1] if found else UNKNOWN
+
+
+def dish_states(db: DB, cook: Task) -> dict[str, str]:
+    """What is known of each dish of a session: recipe id -> its state."""
+    return {
+        rid: dish_state(db, [cook.key], rid, [e for r, e in cook.dishes if r == rid])
+        for rid, _ in cook.dishes
+    }
+
+
+def cook_state(db: DB, plans: Plans, day) -> str:
+    """Whether the lunch of that day (a plan's Day) was cooked."""
+    return dish_state(db, session_keys(plans, day), day.lunch, [day.date])
 
 
 def session_path(day: dt.date, morning: bool) -> str:
@@ -179,22 +226,16 @@ def _out(data: Data, recipe: str | None) -> bool:
 
 
 def unconfirmed_cook(db: DB, plans: Plans, day) -> str:
-    """What is known of the session that cooks a lunch before its day (a plan's Day), when it is
-    not that it was done: unknown (nobody said) or not_done; "" when there is nothing to say (it
-    was done, or every chat reminder to cook that lunch was). What is said of its container says so
+    """What is known of a lunch cooked before its day (a plan's Day), when it is not that it was
+    cooked (cook_state): unknown (nobody said) or not_done; "" when there is nothing to say. What is said of its container says so
     (cook_note), and its message carries the session's buttons, so the warning can be cleared
     where it is read."""
     if day is None or not day.lunch or day.lunch_cook >= day.date or _out(plans.data, day.lunch):
         return ""
     if untracked(db, day.lunch_cook):
         return ""
-    dish = (day.lunch, day.date.isoformat(), "cook")
-    rows = [*db.reminders(), *db.reminders(state="sent")]
-    cooks = [f"r:{r['id']}" for r in rows if (r["recipe"], r["date"], r["kind"]) == dish]
-    if together(db.task_states(cooks), cooks) == DONE:
-        return ""
-    said = db.task_states(session_keys(plans, day)).values()
-    return "" if DONE in said else NOT_DONE if NOT_DONE in said else UNKNOWN
+    known = cook_state(db, plans, day)
+    return "" if known == DONE else known
 
 
 def cook_note(t, state: str, date: dt.date) -> str:
@@ -295,13 +336,24 @@ def told(cook: Task, rows: list[dict]) -> dict[str, list[dict]]:
     dishes, out = {(r, e.isoformat()) for r, e in cook.dishes}, {}
     for r in rows:
         linked = (r["recipe"], r["date"]) in dishes
-        opens = re.split(r"[^\w\s'’]", str(r["text"] or ""), maxsplit=1)[0]
-        if r["kind"] == "cook" and linked and not _NOT & set(plain(opens).split()):
+        if r["kind"] == "cook" and linked and not says_not(r["text"]):
             out.setdefault(r["recipe"], []).append(r)
     return out
 
 
 _NOT = {"no", "not", "don", "dont", "never", "nunca", "tampoco", "skip"}
+
+
+def says_not(text) -> bool:
+    """A reminder that opens by saying not to do it: in its first words, up to the first sign after
+    two of them ("⚠️ Don't cook it", "Today, don't cook it")."""
+    opens: list[str] = []
+    for part in re.split(r"[^\w\s'’]", str(text or "")):
+        words = plain(part).split()
+        opens += words
+        if len(words) > 1:
+            break
+    return bool(_NOT & set(opens))
 
 
 @dataclass
@@ -362,11 +414,11 @@ def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
         for r in db.reminders(chat, st)
         if r.get("kind") in ("soak", "soak-fridge") and r.get("recipe") and r.get("date")
     ]
-    said = db.task_states([session_key(day, m) for m in (True, False)])
+    said = db.task_states()
     live: dict[tuple[str, str], Soaking] = {}
     past: dict[tuple[str, str], Soaking] = {}
     for s, sheet in session_sheets(data, db, plans, day):
-        over = session_key(day, s.morning) in said
+        key = session_key(day, s.morning)
         at = dt.time.fromisoformat(session_at(data, day, s.morning))
         start = dt.datetime.combine(day, at, zone).timestamp()
         near = {
@@ -378,6 +430,7 @@ def _soaks(data: Data, db: DB, plans: Plans, day: dt.date) -> list[Soaking]:
             eat = [c.eat for c in b.containers]
             if b.recipe.has("out") or near & {(b.recipe.id, e.isoformat()) for e in eat}:
                 continue
+            over = key in said or dish_key(key, b.recipe.id) in said
             for x in soaks_in(data, [b]):
                 old = (past if over else live).setdefault(
                     (b.recipe.id, x.ingredient.id),
@@ -546,7 +599,8 @@ def tasks_now(
             "all, some of it is left) replaces the older state, and so does it over a review "
             "that only read the state. When someone says in words whether it was done, record it "
             "with `tasks` and its key. sent: this reminder went out already, maybe before its "
-            "`when`, with another: never set it again."
+            "`when`, with another: never set it again. dishes: what was said of single dishes of "
+            "a session; its others are unknown, and only the session's own key can be recorded."
         ),
     ]
     sent = {r["id"] for r in db.reminders(state="sent")}
@@ -575,6 +629,9 @@ def tasks_now(
             row["food"] = x.ingredient
         if x.kind == "cook" and x.dishes:
             row["cooks"] = [f"{rid} for {e.isoformat()}" for rid, e in x.dishes]
+            own = {rid: state(db, dish_key(x.key, rid)) for rid, _ in x.dishes}
+            if known := {rid: v for rid, v in own.items() if v != UNKNOWN}:
+                row["dishes"] = known
         if x.source == "chat":
             row["reminder"] = x.reminder
             row["text"] = x.text.removeprefix("⏰ ")
