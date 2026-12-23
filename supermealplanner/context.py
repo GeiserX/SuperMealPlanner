@@ -748,7 +748,13 @@ def menu_now(data: Data, t: Translator, today: dt.date, plans: Plans | None = No
 
     def dish(rid: str | None) -> str:
         r = data.recipes.get(rid or "")
-        tag = " (eaten out or brought by guests)" if r is not None and r.has("out") else ""
+        tag = ""
+        if r is not None and not r.to_cook:
+            tag = (
+                " (eaten out or brought by guests)"
+                if r.has("out")
+                else " (already cooked, only heated)"
+            )
         return f"{r.name if r is not None else '?'} [{rid}]{tag}"
 
     def swapped(d, meal: str) -> str:
@@ -795,6 +801,10 @@ def menu_now(data: Data, t: Translator, today: dt.date, plans: Plans | None = No
                 ", side salad" if r.has("side") else "",
                 ", out (only when the household asks for it; never suggest it as a dish)"
                 if r.has("out")
+                else "",
+                ", ready (portions already cooked at home, only heated; never suggest it as a dish"
+                " to cook)"
+                if r.has("ready")
                 else "",
             )
         )

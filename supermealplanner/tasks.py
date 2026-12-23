@@ -219,9 +219,7 @@ def untracked(db: DB, day: dt.date) -> bool:
 
 def session_keys(plans: Plans, day) -> list[str]:
     """The task keys of the sessions on a lunch's cook date that cook it for that day: none for a
-    lunch eaten out or brought by guests, which nobody cooks."""
-    if _out(plans.data, day.lunch):
-        return []
+    lunch nobody cooks (Recipe.to_cook), which has no session."""
     return [
         session_key(s.date, s.morning)
         for _, s in plans.sessions_on(day.lunch_cook)

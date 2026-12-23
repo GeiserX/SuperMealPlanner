@@ -41,6 +41,8 @@ def lunch_status(data, db, plans, day, t):
     from . import tasks
 
     answer = tasks.cook_state(db, plans, day)
+    if (r := data.recipes.get(day.lunch)) is not None and r.has("ready"):
+        return answer, t("lunch_ready")
     date = t.date(day.lunch_cook)
     if answer == tasks.DONE:
         where = t("lunch_" + day.storage(data), date=date)

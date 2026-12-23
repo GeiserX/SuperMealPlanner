@@ -31,6 +31,7 @@ CANONICAL_TAGS = (
     "guests",
     "treat",
     "out",
+    "ready",
     "winter",
     "summer",
 )
@@ -143,6 +144,12 @@ class Recipe(Loose):
         if tag == "egg":
             return self.protein == "egg"
         return False
+
+    @property
+    def to_cook(self) -> bool:
+        """Somebody at home cooks it: not a meal eaten out or brought by guests (tag `out`), nor
+        portions cooked before that are only heated (tag `ready`)."""
+        return not (self.has("out") or self.has("ready"))
 
     def in_season(self, month: int) -> bool:
         return self.season == "all" or month in self.season
