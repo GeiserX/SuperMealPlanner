@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS target (
 CREATE TABLE IF NOT EXISTS reminder (
   id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, person TEXT, at REAL NOT NULL,
   text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', by INTEGER, created TEXT NOT NULL,
-  recipe TEXT, date TEXT, kind TEXT
+  recipe TEXT, date TEXT, kind TEXT, usual INTEGER
 );
 CREATE TABLE IF NOT EXISTS rating (
   recipe TEXT NOT NULL, person TEXT NOT NULL, vote INTEGER NOT NULL, day TEXT NOT NULL,
@@ -113,6 +113,8 @@ class DB:
             for col in ("recipe", "date", "kind"):
                 if col not in cols:
                     c.execute(f"ALTER TABLE reminder ADD COLUMN {col} TEXT")
+            if "usual" not in cols:  # before 0.54: 1 when it named nobody (bot.remind_to)
+                c.execute("ALTER TABLE reminder ADD COLUMN usual INTEGER")
             cols = {r["name"] for r in c.execute("PRAGMA table_info(pantry)")}
             for col, kind in (("use_by", "TEXT"), ("frozen", "INTEGER")):  # before 0.42
                 if col not in cols:
@@ -371,7 +373,7 @@ class DB:
     # one-off reminders: posted in their chat at `at` (epoch seconds), then marked sent. recipe and
     # date: the dish it is about and the day it is eaten, so the app cancels it when the menu
     # drops that dish; kind: the step it is (tasks.CHAT_KINDS), so the checks can tell a soak from
-    # a cook
+    # a cook. usual: it named nobody, so `person` is only its usual recipient
     def add_reminder(
         self,
         chat: int,
@@ -382,11 +384,12 @@ class DB:
         recipe: str | None = None,
         date: str | None = None,
         kind: str | None = None,
+        usual: bool = False,
     ) -> int:
         with self.conn() as c:
             cur = c.execute(
-                "INSERT INTO reminder(chat, person, at, text, by, created, recipe, date, kind) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO reminder(chat, person, at, text, by, created, recipe, date, kind, "
+                "usual) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
                     chat,
                     person,
@@ -397,6 +400,7 @@ class DB:
                     recipe if recipe and date else None,
                     date if recipe and date else None,
                     kind if recipe and date else None,
+                    int(usual),
                 ),
             )
             return cur.lastrowid
@@ -437,14 +441,21 @@ class DB:
         with self.conn() as c:
             if new.get("recipe"):
                 cur = c.execute(
-                    "UPDATE reminder SET text=?, recipe=?, date=?, kind=? "
+                    "UPDATE reminder SET text=?, recipe=?, date=?, kind=?, usual=usual AND ? "
                     "WHERE id=? AND state='pending'",
-                    (new["text"], new["recipe"], new.get("date"), new.get("kind"), rid),
+                    (
+                        new["text"],
+                        new["recipe"],
+                        new.get("date"),
+                        new.get("kind"),
+                        bool(new.get("default")),
+                        rid,
+                    ),
                 )
             else:
                 cur = c.execute(
-                    "UPDATE reminder SET text=? WHERE id=? AND state='pending'",
-                    (new["text"], rid),
+                    "UPDATE reminder SET text=?, usual=usual AND ? WHERE id=? AND state='pending'",
+                    (new["text"], bool(new.get("default")), rid),
                 )
             return cur.rowcount == 1
 
@@ -453,8 +464,9 @@ class DB:
         is no longer pending."""
         with self.conn() as c:
             cur = c.execute(
-                "UPDATE reminder SET at=?, person=?, text=? WHERE id=? AND state='pending'",
-                (new["at"], new.get("person"), new["text"], rid),
+                "UPDATE reminder SET at=?, person=?, text=?, usual=usual AND ? "
+                "WHERE id=? AND state='pending'",
+                (new["at"], new.get("person"), new["text"], bool(new.get("default")), rid),
             )
             return cur.rowcount == 1
 

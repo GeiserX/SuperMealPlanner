@@ -38,8 +38,12 @@ Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "satur
 WEEKDAYS: list[str] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 PILL_SLOTS = ("waking", "breakfast", "lunch", "dinner", "bedtime")
 # household.guests keys: <weekday>_<meal> every week (saturday_lunch), <YYYY-MM-DD>_<meal> one day
+# (people[].away has the same keys)
 GUEST_MEALS = get_args(Meal)
 GUEST_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# people[].away: out, they do not eat this food (no plate); packed, they eat it somewhere else (a
+# plate like any other, taken along); home, neither: it cancels the weekly value that day
+OUT, PACKED, HOME = "out", "packed", "home"
 # kcal added on a training day when the person does not say: roughly what a strength session of
 # 45-60 minutes uses above resting, kept modest so a plate grows a little, not a meal
 TRAINING_EXTRA_KCAL = 150
@@ -221,6 +225,15 @@ class Person(Loose):
     # meal -> how much of the day's portion this person eats at it (dinner: 0.8 is a smaller
     # dinner); nothing moves to another meal. Unset meals eat 1.
     meal_factors: dict[str, float] = {}
+    # the meals this person is not at the table for, by occasion: <weekday>_<meal> every week,
+    # <YYYY-MM-DD>_<meal> one day (OUT, PACKED or HOME)
+    away: dict[str, Literal["out", "packed", "home"]] = {}
+
+    @model_validator(mode="after")
+    def _away_occasions(self) -> Person:
+        for key in self.away:
+            check_occasion(f"{self.id} away", key)
+        return self
 
     @model_validator(mode="after")
     def _pill_slots(self) -> Person:
@@ -242,6 +255,12 @@ class Person(Loose):
                     f"meal_factors.{meal}: {f} is outside {MEAL_FACTOR_MIN} to {MEAL_FACTOR_MAX}"
                 )
         return self
+
+    def away_at(self, day: dt.date, meal: str | None) -> str:
+        """OUT or PACKED when this person is not at the table for that meal of that day, else "".
+        A dated value beats the weekly one; the side salad goes with lunch."""
+        said = _on_occasion(self.away, day, "lunch" if meal == "side" else meal)
+        return said if said in (OUT, PACKED) else ""
 
     def age(self, on: dt.date) -> int:
         return on.year - self.birth_year
@@ -293,6 +312,24 @@ def _iso_date(text: str) -> bool:
     return True
 
 
+def check_occasion(what: str, key: str) -> None:
+    """Refuse a key that names no meal of a weekday or of a date."""
+    day, _, meal = key.rpartition("_")
+    if not (day in WEEKDAYS or _iso_date(day)) or meal not in GUEST_MEALS:
+        raise ValueError(
+            f"{what}: {key!r} is not an occasion; use <weekday>_<meal> for every week, "
+            "such as saturday_lunch, or <YYYY-MM-DD>_<meal> for one day, such as "
+            f"2026-12-12_lunch (meals: {', '.join(GUEST_MEALS)})"
+        )
+
+
+def _on_occasion(values: dict, day: dt.date, meal: str | None):
+    """What a map by occasion says of one meal of one day: its dated key, else its weekly one,
+    else None."""
+    dated = values.get(f"{day.isoformat()}_{meal}")
+    return dated if dated is not None else values.get(f"{WEEKDAYS[day.weekday()]}_{meal}")
+
+
 class Household(Loose):
     household: str
     timezone: str = "Europe/Madrid"
@@ -323,13 +360,7 @@ class Household(Loose):
     @model_validator(mode="after")
     def _guest_occasions(self) -> Household:
         for key, n in self.guests.items():
-            day, _, meal = key.rpartition("_")
-            if not (day in WEEKDAYS or _iso_date(day)) or meal not in GUEST_MEALS:
-                raise ValueError(
-                    f"guests: {key!r} is not an occasion; use <weekday>_<meal> for every week, "
-                    "such as saturday_lunch, or <YYYY-MM-DD>_<meal> for one day, such as "
-                    f"2026-12-12_lunch (meals: {', '.join(GUEST_MEALS)})"
-                )
+            check_occasion("guests", key)
             if not (math.isfinite(n) and n >= 0):
                 raise ValueError(f"guests.{key}: {n} is not a number of servings, 0 or more")
         return self
@@ -338,10 +369,16 @@ class Household(Loose):
         """The guests' reference servings at one meal of one day: guests.<YYYY-MM-DD>_<meal> when
         set (0 cancels the weekly value that day), else guests.<weekday>_<meal>, else 0. A lunch
         counts on the day it is eaten, not the day it is cooked."""
-        dated = self.guests.get(f"{day.isoformat()}_{meal}")
-        if dated is not None:
-            return dated
-        return self.guests.get(f"{WEEKDAYS[day.weekday()]}_{meal}", 0)
+        return _on_occasion(self.guests, day, meal) or 0
+
+    def nobody_at(self, day: dt.date, meal: str) -> bool:
+        """Nobody eats that meal: everyone who lives here is `out` and no guest comes. It needs no
+        food, so nothing is bought, cooked, soaked or thawed for it."""
+        return (
+            bool(self.people)
+            and all(p.away_at(day, meal) == OUT for p in self.people)
+            and not self.guests_at(day, "lunch" if meal == "side" else meal)
+        )
 
     def person(self, pid: str) -> Person:
         for p in self.people:

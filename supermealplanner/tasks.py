@@ -241,6 +241,8 @@ def unconfirmed_cook(db: DB, plans: Plans, day) -> str:
     where it is read."""
     if day is None or not day.lunch or day.lunch_cook >= day.date or _out(plans.data, day.lunch):
         return ""
+    if plans.data.household.nobody_at(day.date, "lunch"):
+        return ""
     if untracked(db, day.lunch_cook):
         return ""
     known = cook_state(db, plans, day)
@@ -333,7 +335,13 @@ def cook_task(data: Data, s, sheet: list, bot=None) -> Task:
         kind="cook",
         text=text,
         line=line,
-        dishes=tuple((x.recipe, e) for x in s.dishes if x.recipe in mine for e in x.eat),
+        dishes=tuple(
+            (x.recipe, e)
+            for x in s.dishes
+            if x.recipe in mine
+            for e in x.eat
+            if not data.household.nobody_at(e, "lunch")
+        ),
     )
 
 
@@ -542,6 +550,8 @@ def _day(data: Data, db: DB, plans: Plans, day: dt.date, bot) -> list[Task]:
             )
     nxt = later.day(tomorrow) if later else None
     r = data.recipes.get(nxt.lunch) if nxt else None
+    if data.household.nobody_at(tomorrow, "lunch"):
+        r = None
     if (
         r and not r.has("out") and (nxt.date - nxt.lunch_cook).days > r.fridge_days
     ):  # a lunch from the freezer

@@ -18,6 +18,11 @@ meal_lunch: Lunch
 meal_side: Salad
 meal_snack: Snack
 meal_dinner: Dinner
+nobody_home: Nobody eats at home
+away_out: "{name} is away"
+away_packed: "{name} takes it along"
+away_out_short: Away
+away_packed_short: To take along
 
 no_plan_day: "No plan for this day yet. The app makes one on its own every hour, or run: supermealplanner plan --start <monday> --write"
 no_plan_week: No plan for this week.
@@ -242,6 +247,13 @@ change_daily: every day
 change_lunch_time: Lunch time
 change_shopping_day: Shopping day
 change_guests: "Guests ({name})"
+change_away: "Meals away from home ({name})"
+change_away_out: "{name} does not eat at home: {when}"
+change_away_packed: "{name} takes the portion along: {when}"
+change_away_home: "{name} eats at home: {when}"
+change_away_none: "{name} is as usual again: {when}"
+change_away_weekly: "every {day}"
+change_away_every_meal: every meal
 change_batch_days: Batch days
 change_batch_sessions: Batch sessions a week
 change_rule: "Weekly rule {name}"
@@ -415,6 +427,7 @@ verify_turn_direct: "[Check of your last answer, automatic: nobody wrote this] Y
 
 # the consistency check (doctor.py): what the app found, after a change and in the morning
 doctor_reminder_cancelled: "🗑 Reminder cancelled, the menu no longer has its dish: {when}: {text}"
+doctor_reminder_nobody: "🗑 Reminder cancelled, nobody eats its dish that day: {when}: {text}"
 doctor_new: "⚠️ This change left something to fix: {items}."
 doctor_left: "The last automatic change left this to fix (the household was not told): {items}."
 fix_turn: "[Quiet fix, automatic: nobody wrote this] The last change to the plan left this to fix:\n{problems}\nFix it now yourself: menu changes in a change block (the app makes them at once), reminders listed as always. What the household said in the chat wins over this check: drop a problem it contradicts. The household must not notice this fix: write no words for the chat, only [no reply]. When something a person asked for in the chat cannot be done after all, tell them in one line that starts with [not done]: what stays as it was and why. Only when a fix needs a fact no one but the household knows (how much of something is left at home) ask just that, in one short line, without mentioning this check or any problem."
@@ -425,6 +438,7 @@ problem_off_day: "the batch session on {date} is not on a batch day"
 problem_split: "{dish} on {a} and {b} is cooked twice; one cook on {cook} would do"
 problem_too_old: "lunch on {date} ({dish}) is cooked on {cook} and does not keep that long"
 problem_uncooked: "lunch on {date} ({dish}) says it was cooked on {cook}, but nobody cooked it"
+problem_spare: "{dish}, lunch on {date}, is already cooked, with the portion of {name} to spare"
 problem_prep_late: "{dish} on {date} counts on a cooking session before that day, and none comes before"
 problem_prep: "{dish} on {date} needs something done ahead and no reminder for it is set"
 problem_no_session: "lunch on {date} ({dish}) counts on a cooking session on {cook} that does not cook it"

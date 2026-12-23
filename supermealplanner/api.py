@@ -42,6 +42,7 @@ from .portions import (
     batch_for_text,
     batch_split_text,
     duration_text,
+    factors,
     guests_at,
     person_days,
     plate,
@@ -52,7 +53,7 @@ from .portions import (
     ticked_last,
     together,
 )
-from .targets import current_kcal, day_factor, evaluate, trend
+from .targets import evaluate, trend
 from .tasks import soaks_before, tasks_for
 
 API_VERSION = 1
@@ -97,6 +98,16 @@ def _recipe_brief(r) -> dict:
         "protein": r.protein,
         "video": r.video,
     }
+
+
+def _away(data, day: dt.date, meal: str | None) -> dict:
+    """Who is not at the table for a meal, by person (`out`: no plate; `packed`: takes it along),
+    and `nobody` when no one eats it. Nothing at all when everyone is there."""
+    hh = data.household
+    said = {p.id: state for p in hh.people if (state := p.away_at(day, meal))}
+    if not said:
+        return {}
+    return {"away": said} | ({"nobody": True} if hh.nobody_at(day, meal) else {})
 
 
 def _plate(p) -> dict:
@@ -284,12 +295,14 @@ def router(state) -> APIRouter:
             dishes = [r for m, r in menu if m == meal]
             if not dishes:
                 continue
-            eaters = {pd.person_id: pd.plates[meal].factor for pd in people}
+            eating = [pd for pd in people if meal in pd.plates]
+            eaters = {pd.person_id: pd.plates[meal].factor for pd in eating}
             meals.append(
                 {
                     "meal": meal,
                     "hours": {"from": MEAL_HOURS[meal][0], "until": MEAL_HOURS[meal][1]},
                     "open": meal in open_now,
+                    **_away(state.data, date, meal),
                     "dishes": [
                         {
                             "recipe": _recipe_brief(r),
@@ -306,7 +319,7 @@ def router(state) -> APIRouter:
                                         )
                                     ),
                                 }
-                                for pd in people
+                                for pd in eating
                             ],
                             "total": _plate(
                                 together(
@@ -384,7 +397,7 @@ def router(state) -> APIRouter:
                     "day": x.isoformat(),
                     "paused": x in paused,
                     "meals": [
-                        {"meal": meal, "recipe": _recipe_brief(r)}
+                        {"meal": meal, "recipe": _recipe_brief(r), **_away(state.data, x, meal)}
                         for meal, r in (day_menu(state.data, pd) if pd else [])
                     ],
                 }
@@ -463,6 +476,7 @@ def router(state) -> APIRouter:
                             "storage": c.storage,
                             "defrost_on": c.defrost_on.isoformat() if c.defrost_on else None,
                             "servings": {k: round(v, 2) for k, v in c.servings.items()},
+                            **({"packed": list(c.packed)} if c.packed else {}),
                         }
                         for c in b.containers
                     ],
@@ -486,12 +500,12 @@ def router(state) -> APIRouter:
         meal = meal_of(pday, rid)  # sized for that meal; the day's factor when it is not planned
         guests = guests_at(state.data, pday, date, meal, rid)
         hh = state.data.household
-        factor = {p.id: day_factor(hh, p, current_kcal(state.db, p), date, meal) for p in hh.people}
+        factor = factors(state.data, state.db, date, meal=meal)  # nobody who is out at that meal
         mine = None
         if who:
             plan = plan_for(state.data, date)
             for pd in person_days(state.data, state.db, plan, date) if plan else []:
-                if pd.person_id == who:
+                if pd.person_id == who and who in factor:
                     swaps = {p.id: p.swaps for p in state.data.household.people}
                     mine = _plate(plate(state.data, r, factor[who], swaps.get(who)))
         return {
@@ -504,7 +518,9 @@ def router(state) -> APIRouter:
                     **_plate(plate(state.data, r, factor[p.id], p.swaps)),
                 }
                 for p in hh.people
+                if p.id in factor
             ],
+            **_away(state.data, date, meal),
             "total": _plate(together(state.data, r, factor, guests=guests)),
             "vote": state.db.ratings(who or "-").get(rid) if who else None,
         }

@@ -96,9 +96,10 @@ from . import __version__, changes, context, doctor, gestures, llm, menu, pantry
 from . import tasks as tasklist
 from .i18n import Translator
 from .model import WEEKDAYS
-from .planner import ICONS, Plans, day_menu, paused_days, plan_for
+from .planner import ICONS, MEALS, Plans, day_menu, paused_days, plan_for
 from .portions import (
     MORNING,
+    away_text,
     batch_dish_text,
     batch_sheet,
     person_days,
@@ -2248,7 +2249,7 @@ class Bot:
         if joined:
             offer = None
             if items and not offered:
-                offer = self.remind_offer(items)
+                offer = self.remind_offer(items, chat_id)
                 joined = f"{joined}\n\n{offer[0]}"
             last = max((r["id"] for r in db.chat_rows(chat_id, 1)), default=0)
             try:
@@ -2324,7 +2325,7 @@ class Bot:
         for proposal in reply.proposals:
             await self.offer(client, chat_id, decider.mid, decider.who, decider.uid, proposal)
         if items:
-            text_, rows, key_ = self.remind_offer(items)
+            text_, rows, key_ = self.remind_offer(items, chat_id)
             sent = await self.send(
                 client,
                 chat_id,
@@ -4098,6 +4099,8 @@ class Bot:
             if meal == "nibble":
                 continue
             lines.append(f"\n{ICONS[meal]} {t('meal_' + meal)}: {rec.name}")
+            if meal != "side" and (away := away_text(self.data, t, day, meal)):  # lunch says it
+                lines.append(f"  {away}")
             for pd in pds:
                 pl = pd.plates.get(meal)
                 if pl:
@@ -4148,6 +4151,7 @@ class Bot:
             if d:
                 dishes = " · ".join(
                     f"{ICONS[meal]} {rec.name}"
+                    + (f" ({away})" if (away := away_text(self.data, t, d.date, meal)) else "")
                     for meal, rec in day_menu(self.data, d)
                     if meal not in ("side", "nibble")
                 )
@@ -4346,7 +4350,7 @@ class Bot:
         if r.kind == "meal":
             d = plan.day(day)
             rid = getattr(d, r.meal) if d else None
-            if not rid or rid not in data.recipes:
+            if not rid or rid not in data.recipes or data.household.nobody_at(day, r.meal):
                 return None
             rec = data.recipes[rid]
             where, cook = "", ""
@@ -4371,6 +4375,8 @@ class Bot:
             text = text.rstrip()  # no word of where it comes from: a dinner, a lunch not cooked
             if cook:
                 text += "\n" + tasklist.cook_note(t, cook, d.lunch_cook)
+            if away := away_text(data, t, day, r.meal):
+                text += "\n" + away
             return text + (f"\n▶ {rec.video}" if rec.video else "")
         if r.kind == "pills_lunch":
             todo = []
@@ -4673,13 +4679,19 @@ class Bot:
                 picks.append(rec.name)
                 continue
             line = f"{ICONS[meal]} {t('meal_' + meal)}: {rec.name}"
-            if meal == "lunch" and not rec.has("out"):
+            nobody = data.household.nobody_at(day, meal)
+            away = away_text(data, t, day, meal) if meal != "side" else ""  # side: lunch says it
+            if meal == "lunch" and not rec.has("out") and not nobody:
                 from .portions import lunch_status
 
                 plans = Plans(data)
                 line += f" · {lunch_status(data, self.state.db, plans, d, t)[1]}"
+                if away:
+                    line, away = f"{line} · {away}", ""
                 if cook := tasklist.unconfirmed_cook(self.state.db, plans, d):
                     line += "\n" + tasklist.cook_note(t, cook, d.lunch_cook)
+            if away:
+                line += f" · {away}"
             lines.append(line)
         if picks:
             lines.append(f"{ICONS['nibble']} {t('nibble_title')}: {', '.join(picks)}")
@@ -4896,6 +4908,36 @@ class Bot:
         cook = self.data.settings.bot.reminders_for
         return self._person(named) or self._person(cook) or self._person(asker)
 
+    def _remind_to(self, r: dict, chat: int | None = None) -> str | None:
+        """Who a reminder of the chat calls, stored or offered. One that names a person stays with
+        them. The usual recipient (_remind_for) gives way to the first of bot.people who is at home
+        when they are away (Person.away, out or packed): for the meal on the day the dish is eaten,
+        for that day's dinner when the step comes on an earlier day (a soak or a thaw the evening
+        before). Read when it is said, so a trip changed later moves it back. In a private chat it
+        stays with the person: nobody else reads it there. chat: where an offered one is asked."""
+        person = self._remind_for(r.get("person"))
+        named = self._person(r.get("person")) and not (r.get("usual") or r.get("default"))
+        reached = self.data.settings.bot.people
+        if named or person is None or not r.get("recipe") or not r.get("date"):
+            return person
+        if r.get("chat", chat) in reached.values():
+            return person
+        on = dt.datetime.fromtimestamp(r["at"], self._zone()).date()
+        meal = "dinner"
+        if on.isoformat() == r["date"]:
+            try:
+                day = Plans(self.data).day(on)
+            except Exception as e:  # noqa: BLE001  a broken plan must not hold a reminder back
+                log.warning("could not look up a reminder's meal: %s", safe(e))
+                return person
+            meal = next((m for m in MEALS if day and getattr(day, m) == r["recipe"]), None)
+        home = self.data.household
+        if meal is None or not home.person(person).away_at(on, meal):
+            return person
+        return next(
+            (p.id for p in home.people if p.id in reached and not p.away_at(on, meal)), person
+        )
+
     def _offered(self, listed: list[dict], who) -> list[dict]:
         """The reminders an answer listed that can be kept: a time still to come, within
         REMIND_DAYS, for a person of the household (_remind_for; default: it named nobody)."""
@@ -5010,7 +5052,7 @@ class Bot:
         if rows:
             out.append("\n## Reminders set in this chat, still to come (id: when, for whom: text)")
         for r in rows:
-            pid = self._person(r["person"])
+            pid = self._remind_to(r) if self._person(r["person"]) else None
             who = f", {self.data.household.person(pid).name}" if pid else ""
             local = dt.datetime.fromtimestamp(r["at"], self._zone())
             step = f", {r['kind']}" if r.get("kind") else ""
@@ -5040,7 +5082,7 @@ class Bot:
         nothing."""
         items = await self.settle_reminders(client, chat_id, listed, covered, reply_to)
         if items:
-            text, rows, key = self.remind_offer(items)
+            text, rows, key = self.remind_offer(items, chat_id)
             sent = await self.send(
                 client,
                 chat_id,
@@ -5115,6 +5157,7 @@ class Bot:
                     r.get("recipe"),
                     r.get("date"),
                     r.get("kind"),
+                    bool(r.get("default")),
                 )
                 done.append(t("remind_set_log", when=self._when(r["at"]), text=r["text"]))
                 if met:
@@ -5160,6 +5203,7 @@ class Bot:
             items.remove(r)
             same = _same_words(old["text"]) == _same_words(r["text"])
             if same and abs(old["at"] - r["at"]) < 60 and old["person"] == r["person"]:
+                db.reword_reminder(old["id"], {"text": old["text"], "default": r.get("default")})
                 at = dt.datetime.fromtimestamp(old["at"], self._zone())
                 said.append(self.t("remind_same", time=f"{at:%H:%M}", text=r["text"]))
                 continue
@@ -5213,7 +5257,7 @@ class Bot:
                 out.append(self.t("remind_cancelled", when=self._when(old["at"]), text=old["text"]))
         return out
 
-    def remind_offer(self, items: list[dict]) -> tuple[str, list, str]:
+    def remind_offer(self, items: list[dict], chat: int) -> tuple[str, list, str]:
         """The offer's text (Markdown: with several reminders their full texts go in a fold, the
         buttons already name each one), its buttons and its key."""
         t = self.t
@@ -5225,7 +5269,7 @@ class Bot:
         if self.data.settings.bot.reminder_calendar:  # what the two buttons' signs mean
             lines.append(t("remind_legend"))
         body = "```fold\n" + "\n".join(lines) + "\n```" if many else "\n".join(lines)
-        persons = list(dict.fromkeys(r["person"] for r in items if r["person"]))
+        persons = list(dict.fromkeys(p for r in items if (p := self._remind_to(r, chat))))
         names = ", ".join(self.mention(p) for p in persons)
         key = secrets.token_hex(4)
         text = t("remind_offer" if names else "remind_offer_nobody", name=names, lines=body)
@@ -5241,7 +5285,7 @@ class Bot:
         keep what nobody tapped yet; only a step it clearly lists again gives way (_again), and an
         older offer left with nothing open goes."""
         people = self.data.settings.bot.people
-        persons = list(dict.fromkeys(r["person"] for r in items if r["person"]))
+        persons = list(dict.fromkeys(p for r in items if (p := self._remind_to(r, chat_id))))
         users = [i.uid for i in covered if i.uid] + [people[p] for p in persons if p in people]
         offer = {
             "key": key,
@@ -5423,6 +5467,7 @@ class Bot:
                 item.get("recipe"),
                 item.get("date"),
                 item.get("kind"),
+                bool(item.get("default")),
             )
             self.state.db.add_chat(chat["id"], "assistant", None, line)  # the AI hears it
         elif c == "c":
@@ -5536,7 +5581,15 @@ class Bot:
         if met and met[0] == "same":
             return self.t("remind_same", time=met[1], text=r["text"])
         db.add_reminder(
-            chat, person, r["at"], r["text"], None, r.get("recipe"), r.get("date"), r.get("kind")
+            chat,
+            person,
+            r["at"],
+            r["text"],
+            None,
+            r.get("recipe"),
+            r.get("date"),
+            r.get("kind"),
+            bool(r.get("default")),
         )
         line = self.t("remind_set_log", when=when, text=r["text"])
         return f"{line} {self.t('remind_joined', time=met[1])}" if met else line
@@ -5948,7 +6001,7 @@ class Bot:
         ]
 
     def once_names(self, rs: list[dict]) -> str:
-        pids = dict.fromkeys(p for r in rs if (p := self._remind_for(r["person"])))
+        pids = dict.fromkeys(p for r in rs if (p := self._remind_to(r)))
         return ", ".join(self.mention(p) for p in pids)
 
     def once_line(self, r: dict, now: float) -> str:
@@ -6002,7 +6055,8 @@ class Bot:
     ) -> tuple[str, str] | None:
         """What a reminder about to be set at `at` meets: ("same", HH:MM) when the chat already
         has one that says the same to the same person within MERGE_S, and not of another dish than
-        `dish` (the new reminder with its link), ("join", HH:MM) when it goes out with another
+        `dish` (the new reminder with its link); that one becomes theirs when the new one names
+        them and it named nobody (usual). ("join", HH:MM) when it goes out with another
         (one of the chat's, or the app's own message of that time), None when alone."""
         zone, key = self._zone(), _same_words(text)
         db = self.state.db
@@ -6012,6 +6066,8 @@ class Bot:
         for r in [*near, *(r for r in early if abs(r["at"] - at) <= MERGE_S)]:
             theirs = person in (None, self._remind_for(r["person"]))
             if _same_words(r["text"]) == key and theirs and not _other_dish(r, dish or {}):
+                if dish and self._person(dish.get("person")) and not dish.get("default"):
+                    db.reword_reminder(r["id"], {"text": r["text"]})
                 return "same", f"{dt.datetime.fromtimestamp(r['at'], zone):%H:%M}"
         if near:
             r = min(near, key=lambda r: abs(r["at"] - at))
@@ -6093,8 +6149,14 @@ class Bot:
         said: dict[int, list[str]] = {}
         for p in found:
             r = db.reminder(p.reminder) if p.reminder else None
-            if r and db.settle_reminder(r["id"], "cancelled"):
-                line = t("doctor_reminder_cancelled", when=self._when(r["at"]), text=r["text"])
+            # read again: it may have got another dish or day while the check ran
+            if r and doctor.stale(self.data, r) and db.settle_reminder(r["id"], "cancelled"):
+                key = (
+                    "doctor_reminder_nobody"
+                    if p.args.get("nobody")
+                    else "doctor_reminder_cancelled"
+                )
+                line = t(key, when=self._when(r["at"]), text=r["text"])
                 # the AI hears it, the chat does not
                 self.quiet(r["chat"], line)
         # a step nobody marked is asked about with buttons in the day message: not said twice
@@ -6279,7 +6341,7 @@ class Bot:
             return t("reminders_none")
         lines, buttons = [t("reminders_title")], []
         for n, r in enumerate(rows, 1):
-            pid = self._person(r["person"])
+            pid = self._remind_to(r) if self._person(r["person"]) else None
             # plain names: listing a reminder must not notify the people it is for
             name = f" · {self.data.household.person(pid).name}" if pid else ""
             lines.append(f"{n}. {self._when(r['at'])}{name}: {r['text']}")

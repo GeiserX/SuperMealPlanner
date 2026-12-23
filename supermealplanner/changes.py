@@ -7,6 +7,7 @@ The AI ends an answer with one fenced block:
     set:
       household.lunch_time: "14:30"
       settings.reminders.water: {at: ["11:00", "17:00"]}
+      household.people.ana.away.2026-01-14_lunch: out     # or packed, home; null takes it back
     recipe: {id: lentil-stew, name: Lentil stew, ...}
     recipes:        # fields of recipes that exist; a meal taken away also leaves the planned days
       porridge: {meals: []}
@@ -57,7 +58,18 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString, LiteralScalarStri
 from ruamel.yaml.util import load_yaml_guess_indent
 
 from . import menu
-from .model import Data, DataError, Ingredient, check, load
+from .model import (
+    GUEST_MEALS,
+    HOME,
+    OUT,
+    PACKED,
+    Data,
+    DataError,
+    Ingredient,
+    check,
+    check_occasion,
+    load,
+)
 from .pantry import Part
 
 log = logging.getLogger("supermealplanner")
@@ -76,6 +88,7 @@ ALLOWED = {
     "household.rules.oily_fish_min": "rule",
     "household.rules.salad_daily": "rule",
     "household.rules.max_repeats_per_4_weeks": "rule",
+    "household.people.*.away.*": "away",
     "household.people.*.avoid_ingredients": "avoid",
     "household.people.*.swaps": "swaps",
     "household.people.*.training_days": "training_days",
@@ -238,6 +251,15 @@ def parse(raw: dict, data: Data, asker: str | None = None) -> Proposal:
                     "only the person themselves can change their avoided foods, swaps or "
                     "training days"
                 )
+        if label == "away":  # anyone of the household may say it for another
+            if arg not in people:
+                raise ChangeError(f"no person {arg}")
+            if value not in (OUT, PACKED, HOME, None):
+                raise ChangeError(f"{path} is {OUT}, {PACKED}, {HOME}, or null to take it back")
+            try:
+                check_occasion("away", keys[-1])
+            except ValueError as e:
+                raise ChangeError(str(e)) from None
         if label == "swaps" and not (
             isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
         ):
@@ -550,8 +572,10 @@ def _current(data: Data, edit: Edit):
 
 def describe(p: Proposal, data: Data, t) -> list[str]:
     """One plain line per change, with the value it has now and the one it would get."""
-    lines = []
+    lines = [f"• {x}" for x in _away(p, data, t)]
     for e in p.edits:
+        if e.label == "away":
+            continue
         name = e.arg
         if e.label in OWN:
             name = data.household.person(e.arg).name
@@ -639,6 +663,48 @@ def describe(p: Proposal, data: Data, t) -> list[str]:
     return lines
 
 
+def _away(p: Proposal, data: Data, t) -> list[str]:
+    """Who is away and when, one sentence per person and answer: days in a row with the same meals
+    read as one span, so a trip is one line ("Ana does not eat at home: from ... to ...")."""
+    said: dict[tuple[str, str], dict[str, list[str]]] = {}
+    for e in p.edits:
+        if e.label == "away":
+            day, _, meal = e.keys[-1].rpartition("_")
+            said.setdefault((e.arg, e.value or "none"), {}).setdefault(day, []).append(meal)
+    out = []
+    for (pid, value), days in said.items():
+        spans: list[tuple[str, str, list[str]]] = []  # first day, last day, meals
+        for day in sorted(days, key=lambda d: (d not in WEEKDAYS, _weekday(d), d)):
+            meals = [m for m in GUEST_MEALS if m in days[day]]
+            if spans and day not in WEEKDAYS and spans[-1][1] not in WEEKDAYS:
+                first, last, same = spans[-1]
+                gap = dt.date.fromisoformat(day) - dt.date.fromisoformat(last)
+                if gap.days == 1 and same == meals:
+                    spans[-1] = (first, day, meals)
+                    continue
+            spans.append((day, day, meals))
+        when = []
+        for first, last, meals in spans:
+            if first in WEEKDAYS:
+                on = t("change_away_weekly", day=t.raw("days")[WEEKDAYS.index(first)])
+            else:
+                a, b = (t.date(dt.date.fromisoformat(x)) for x in (first, last))
+                on = a if first == last else t("change_plan_days", first=a, last=b)
+            what = (
+                t("change_away_every_meal")
+                if len(meals) == len(GUEST_MEALS)
+                else ", ".join(t(f"meal_{m}").lower() for m in meals)
+            )
+            when.append(f"{on} ({what})")
+        name = data.household.person(pid).name
+        out.append(t(f"change_away_{value}", name=name, when="; ".join(when)))
+    return out
+
+
+def _weekday(day: str) -> int:
+    return WEEKDAYS.index(day) if day in WEEKDAYS else 0
+
+
 def _new_ingredient(iid: str, fields: dict) -> Ingredient:
     """An ingredient the same change adds, as it will be once saved: its name and unit are what
     a pantry line about it shows."""
@@ -682,8 +748,10 @@ def summary(p: Proposal, data: Data, t) -> str:
     for line in menu.describe([op for op in p.plan if op.kind not in ("set", "swap")], data, t):
         line = line.removeprefix("• ")
         parts.append(line[:1].lower() + line[1:])
+    parts += _away(p, data, t)
     for e in p.edits:
-        parts.append(_setting(e.label, e.arg, data, t))
+        if e.label != "away":
+            parts.append(_setting(e.label, e.arg, data, t))
     people = dict.fromkeys(data.household.person(pid).name for _op, pid, _text in p.notes)
     if people:
         parts.append(t("change_part_notes", names=", ".join(people)))
@@ -699,7 +767,7 @@ def summary(p: Proposal, data: Data, t) -> str:
 def _setting(label: str, arg: str, data: Data, t) -> str:
     """A setting's name inside a sentence: whose it is, and an occasion as a day and a meal."""
     name = arg
-    if label in OWN:
+    if label in OWN or label == "away":
         name = next((p.name for p in data.household.people if p.id == arg), arg)
     elif label == "guests":
         day, _, meal = arg.rpartition("_")

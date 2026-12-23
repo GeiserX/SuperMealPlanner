@@ -18,6 +18,11 @@ meal_lunch: Comida
 meal_side: Ensalada
 meal_snack: Merienda
 meal_dinner: Cena
+nobody_home: Nadie come en casa
+away_out: "{name} está fuera"
+away_packed: "{name} se lo lleva"
+away_out_short: Fuera
+away_packed_short: Para llevar
 
 no_plan_day: "No hay plan para este día todavía. Se genera solo cada hora; también con: supermealplanner plan --start <lunes> --write"
 no_plan_week: No hay plan para esta semana.
@@ -241,6 +246,13 @@ change_daily: todos los días
 change_lunch_time: Hora de comer
 change_shopping_day: Día de compra
 change_guests: "Invitados ({name})"
+change_away: "Comidas fuera de casa ({name})"
+change_away_out: "{name} no come en casa: {when}"
+change_away_packed: "{name} se lleva su ración: {when}"
+change_away_home: "{name} come en casa: {when}"
+change_away_none: "{name} vuelve a lo habitual: {when}"
+change_away_weekly: "cada {day}"
+change_away_every_meal: todas las comidas
 change_batch_days: Días de cocina
 change_batch_sessions: Sesiones de cocina por semana
 change_rule: "Regla semanal {name}"
@@ -414,6 +426,7 @@ verify_turn_direct: "[Revisión de tu última respuesta, automática: no lo ha e
 
 # the consistency check (doctor.py): what the app found, after a change and in the morning
 doctor_reminder_cancelled: "🗑 Recordatorio cancelado, el menú ya no tiene ese plato: {when}: {text}"
+doctor_reminder_nobody: "🗑 Recordatorio cancelado, nadie come ese plato ese día: {when}: {text}"
 doctor_new: "⚠️ Este cambio ha dejado algo por arreglar: {items}."
 doctor_left: "El último cambio automático ha dejado esto por arreglar (no se ha dicho en el chat): {items}."
 fix_turn: "[Arreglo discreto, automático: nadie ha escrito esto] El último cambio del plan ha dejado esto por arreglar:\n{problems}\nArréglalo ahora tú: los cambios del menú en un bloque de cambio (la app los hace al momento) y los recordatorios en la lista de siempre. Lo que la casa dijo en el chat manda sobre esta revisión: descarta lo que contradiga. La casa no debe notar este arreglo: no escribas nada para el chat, solo [no reply]. Si algo que una persona pidió en el chat al final no se puede hacer, díselo en una sola línea que empiece por [not done]: qué se queda como estaba y por qué. Solo si un arreglo necesita un dato que únicamente sabe la casa (cuánto queda de algo en casa), pregunta solo eso, en una línea corta, sin mencionar esta revisión ni ningún problema."
@@ -424,6 +437,7 @@ problem_off_day: "la sesión de cocina del {date} no cae en un día de cocinar"
 problem_split: "{dish} del {a} y del {b} se cocina dos veces; bastaría con cocinarlo una vez el {cook}"
 problem_too_old: "la comida del {date} ({dish}) se cocina el {cook} y no aguanta tanto"
 problem_uncooked: "la comida del {date} ({dish}) figura como cocinada el {cook}, pero nadie la cocinó"
+problem_spare: "{dish}, la comida del {date}, ya está hecha y sobra la ración de {name}"
 problem_prep_late: "{dish} del {date} cuenta con una sesión de cocina antes de ese día, y no hay ninguna antes"
 problem_prep: "{dish} del {date} necesita algo hecho antes y no hay recordatorio para ello"
 problem_no_session: "la comida del {date} ({dish}) cuenta con una sesión de cocina el {cook} que no la cocina"
