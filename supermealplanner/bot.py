@@ -102,6 +102,7 @@ from .portions import (
     away_text,
     batch_dish_text,
     batch_sheet,
+    note_away,
     person_days,
     session_at,
     session_sheets,
@@ -2249,7 +2250,7 @@ class Bot:
         if joined:
             offer = None
             if items and not offered:
-                offer = self.remind_offer(items)
+                offer = self.remind_offer(items, chat_id)
                 joined = f"{joined}\n\n{offer[0]}"
             last = max((r["id"] for r in db.chat_rows(chat_id, 1)), default=0)
             try:
@@ -2325,7 +2326,7 @@ class Bot:
         for proposal in reply.proposals:
             await self.offer(client, chat_id, decider.mid, decider.who, decider.uid, proposal)
         if items:
-            text_, rows, key_ = self.remind_offer(items)
+            text_, rows, key_ = self.remind_offer(items, chat_id)
             sent = await self.send(
                 client,
                 chat_id,
@@ -3610,7 +3611,7 @@ class Bot:
             if gone:
                 return self.refused(pending, f"no task {', '.join(gone)}; use the keys under Tasks")
         out, sha, fresh = [], None, True
-        household = self.data.household  # as it was, for doctor.note_away
+        household = self.data.household  # as it was, for note_away
 
         def half(made: changes.Proposal, *left: str) -> str:
             """Only part of the change was saved before the rest broke: says which part is in and
@@ -3670,7 +3671,7 @@ class Bot:
                         changes.apply, self.data.root, proposal, message, token, rehearsal
                     )
                     try:
-                        doctor.note_away(
+                        note_away(
                             self.state.db, household, proposal.edits, dt.datetime.now(self._zone())
                         )
                         await asyncio.to_thread(self.state.reload)
@@ -4909,15 +4910,19 @@ class Bot:
         cook = self.data.settings.bot.reminders_for
         return self._person(named) or self._person(cook) or self._person(asker)
 
-    def _remind_to(self, r: dict) -> str | None:
+    def _remind_to(self, r: dict, chat: int | None = None) -> str | None:
         """Who a reminder of the chat calls, stored or offered. One that names a person stays with
         them. The usual recipient (_remind_for) gives way to the first of bot.people who is at home
         when they are away (Person.away, out or packed): for the meal on the day the dish is eaten,
         for that day's dinner when the step comes on an earlier day (a soak or a thaw the evening
-        before). Read when it is said, so a trip changed later moves it back."""
+        before). Read when it is said, so a trip changed later moves it back. In a private chat it
+        stays with the person: nobody else reads it there. chat: where an offered one is asked."""
         person = self._remind_for(r.get("person"))
         named = self._person(r.get("person")) and not (r.get("usual") or r.get("default"))
+        reached = self.data.settings.bot.people
         if named or person is None or not r.get("recipe") or not r.get("date"):
+            return person
+        if r.get("chat", chat) in reached.values():
             return person
         on = dt.datetime.fromtimestamp(r["at"], self._zone()).date()
         meal = "dinner"
@@ -4927,7 +4932,6 @@ class Bot:
         home = self.data.household
         if meal is None or not home.person(person).away_at(on, meal):
             return person
-        reached = self.data.settings.bot.people
         return next(
             (p.id for p in home.people if p.id in reached and not p.away_at(on, meal)), person
         )
@@ -5076,7 +5080,7 @@ class Bot:
         nothing."""
         items = await self.settle_reminders(client, chat_id, listed, covered, reply_to)
         if items:
-            text, rows, key = self.remind_offer(items)
+            text, rows, key = self.remind_offer(items, chat_id)
             sent = await self.send(
                 client,
                 chat_id,
@@ -5250,7 +5254,7 @@ class Bot:
                 out.append(self.t("remind_cancelled", when=self._when(old["at"]), text=old["text"]))
         return out
 
-    def remind_offer(self, items: list[dict]) -> tuple[str, list, str]:
+    def remind_offer(self, items: list[dict], chat: int) -> tuple[str, list, str]:
         """The offer's text (Markdown: with several reminders their full texts go in a fold, the
         buttons already name each one), its buttons and its key."""
         t = self.t
@@ -5262,7 +5266,7 @@ class Bot:
         if self.data.settings.bot.reminder_calendar:  # what the two buttons' signs mean
             lines.append(t("remind_legend"))
         body = "```fold\n" + "\n".join(lines) + "\n```" if many else "\n".join(lines)
-        persons = list(dict.fromkeys(p for r in items if (p := self._remind_to(r))))
+        persons = list(dict.fromkeys(p for r in items if (p := self._remind_to(r, chat))))
         names = ", ".join(self.mention(p) for p in persons)
         key = secrets.token_hex(4)
         text = t("remind_offer" if names else "remind_offer_nobody", name=names, lines=body)
@@ -5278,7 +5282,7 @@ class Bot:
         keep what nobody tapped yet; only a step it clearly lists again gives way (_again), and an
         older offer left with nothing open goes."""
         people = self.data.settings.bot.people
-        persons = list(dict.fromkeys(p for r in items if (p := self._remind_to(r))))
+        persons = list(dict.fromkeys(p for r in items if (p := self._remind_to(r, chat_id))))
         users = [i.uid for i in covered if i.uid] + [people[p] for p in persons if p in people]
         offer = {
             "key": key,

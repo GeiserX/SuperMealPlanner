@@ -15,11 +15,14 @@ from supermealplanner import changes, context, doctor, tasks, verifier
 from supermealplanner.db import DB
 from supermealplanner.i18n import Translator
 from supermealplanner.model import DataError, Reminder, check, load
+from supermealplanner.pantry import Walk
 from supermealplanner.planner import Plans, generate, load_plan, plans_dir
 from supermealplanner.portions import (
+    AWAY_LOG,
     batch_sheet,
     factors,
     needs,
+    note_away,
     person_days,
     servings_by_eater,
     session_at,
@@ -438,6 +441,11 @@ def test_the_ai_is_told_how_to_say_it_and_sees_who_is_away(data_dir, plan, db):
     assert f"- household.people.ana.away: {{'{D(1)}_lunch': 'out'" in facts
     text, k, _ = verifier.plan_state(data, db, MONDAY)
     assert "ana away, no plate" in text
+    # a lunch after the two weeks, cooked in them, is on no menu line of theirs
+    later = verifier.later_lunches(Plans(data), MONDAY)[0][0]
+    assert later > D(13)
+    text, _, _ = verifier.plan_state(away(data_dir, ana={f"{later}_lunch": "out"}), db, MONDAY)
+    assert f"{later} lunch: ana away, no plate" in text
     plain = away(data_dir)
     text, other, _ = verifier.plan_state(plain, db, MONDAY)
     assert "away" not in "\n".join(context.menu_now(plain, EN, MONDAY)) and k != other
@@ -467,7 +475,7 @@ def test_a_portion_already_cooked_for_someone_who_then_goes_away_is_spare(data_d
     before = load(data_dir)
     assert spares(before, db, today) == []
     p = parse(before, {key("ana", eat, "lunch"): "out"})
-    doctor.note_away(db, before.household, p.edits, start + dt.timedelta(hours=15))
+    note_away(db, before.household, p.edits, start + dt.timedelta(hours=15))
     after = save(data_dir, p)
     (found,) = spares(after, db, today)
     assert x.recipe in found.text and "Ana does not eat it" in found.text
@@ -486,17 +494,64 @@ def test_a_pot_made_without_that_portion_has_none_spare(data_dir, plan, db):
     _s, _x, eat, start, today = cooked(data_dir, plan, db)
     before = load(data_dir)
     p = parse(before, {key("ana", eat, "lunch"): "out"})
-    doctor.note_away(db, before.household, p.edits, start - dt.timedelta(hours=5))
+    note_away(db, before.household, p.edits, start - dt.timedelta(hours=5))
     after = save(data_dir, p)
     assert spares(after, db, today) == []
     # a habit set long ago and a portion taken along leave nothing over either
     weekday = eat.strftime("%A").lower()
-    db.set_kv(doctor.AWAY_SET, {})
+    db.set_kv(AWAY_LOG, [])
     assert spares(away(data_dir, ana={f"{weekday}_lunch": "out"}), db, today) == []
     assert spares(away(data_dir, ana={f"{eat}_lunch": "packed"}), db, today) == []
     # written by hand for one day: nobody knows when, so it says to make sure
     (found,) = spares(away(data_dir, ana={f"{eat}_lunch": "out"}), db, today)
     assert "unless the pot was already made without them" in found.text
+
+
+def test_the_pot_counts_who_it_was_made_for_whatever_changes_later(data_dir, plan, db):
+    """After the pot, `out` leaves its portion spare and its food used; before it, neither."""
+    s, _, eat, start, today = cooked(data_dir, plan, db)
+    hour, weekday = dt.timedelta(hours=1), eat.strftime("%A").lower()
+
+    def tell(day, value, at, who="ana"):
+        now = load(data_dir)
+        p = parse(now, {key(who, day, "lunch"): value})
+        note_away(db, now.household, p.edits, at)
+        return save(data_dir, p)
+
+    def used(data):
+        return Walk(data, db, Plans(data)).uses(s.date)
+
+    full = used(load(data_dir))
+    after = tell(eat, "out", start + hour)
+    assert used(after) == full and len(spares(after, db, today)) == 1
+    nobody = tell(eat, "out", start + hour, who="luis")
+    assert nobody.household.nobody_at(eat, "lunch") and used(nobody) == full
+    # out before the pot, home and out again after it: the pot never had that portion
+    db.set_kv(AWAY_LOG, [])
+    away(data_dir)
+    small = used(tell(eat, "out", start - hour))
+    assert small != full
+    tell(eat, "home", start + hour)
+    again = tell(eat, "out", start + 2 * hour)
+    assert used(again) == small and spares(again, db, today) == []
+    # home that day when it was cooked, then back to the weekly out
+    db.set_kv(AWAY_LOG, [])
+    away(data_dir, ana={f"{weekday}_lunch": "out", f"{eat}_lunch": "home"})
+    back = tell(eat, None, start + hour)
+    assert back.household.person("ana").away_at(eat, "lunch") == "out"
+    (found,) = spares(back, db, today)
+    assert "unless" not in found.text
+
+
+def test_in_a_private_chat_a_reminder_stays_with_its_person(data_dir, plan, tmp_path):
+    d, _ = lunch_later(plan)
+    away(data_dir, ana={f"{d.date}_lunch": "out"})
+    b, db = setup(data_dir, tmp_path, reminders_for="ana", people={"luis": 7, "ana": 8})
+    link = (d.lunch, str(d.date), "note")
+    for chat in (8, -100):
+        db.add_reminder(chat, "ana", at(d.date, "13:00"), "Heat it", 8, *link, usual=True)
+    assert b.once_names(db.reminders(8)) == "Ana"
+    assert b.once_names(db.reminders(-100)) == "Luis"
 
 
 def test_nothing_is_spare_of_a_pot_nobody_cooked(data_dir, plan, db):
@@ -518,10 +573,11 @@ def test_a_change_made_in_the_chat_notes_when_it_was_set(data_dir, plan, tmp_pat
     change = {"asked": True, "set": {key("ana", day, "dinner"): "out"}}
     line = run(b._make({"change": change, "asker": "luis", "name": "Luis"}, True))
     assert "Ana does not eat at home" in line
-    assert list(db.get_kv(doctor.AWAY_SET)) == [f"ana:{day}_dinner"]
+    (set_,) = db.get_kv(AWAY_LOG)
+    assert (set_["who"], set_["occasion"], set_["was"]) == ("ana", f"{day}_dinner", None)
     change = {"asked": True, "set": {key("ana", day, "dinner"): None}}
     run(b._make({"change": change, "asker": "luis", "name": "Luis"}, True))
-    assert db.get_kv(doctor.AWAY_SET) == {}
+    assert [x["was"] for x in db.get_kv(AWAY_LOG)] == [None, "out"]
     assert not b.data.household.person("ana").away
 
 

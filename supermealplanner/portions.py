@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass, field, replace
+from zoneinfo import ZoneInfo
 
 from .db import DB
 from .model import OUT, PACKED, WEEKDAYS, Data, Ingredient, Recipe
@@ -88,6 +89,50 @@ def factors(
         for p in hh.people
         if p.away_at(day, meal) != OUT
     }
+
+
+AWAY_LOG = "away.log"  # kv: each change of someone's `away` from the chat, oldest first
+AWAY_LOG_DAYS = 180
+
+
+def note_away(db: DB, household, edits, now: dt.datetime) -> None:
+    """Log what a change from the chat (changes.Edit) sets of who is away, with what it said before
+    (household: before the change), so away_then can tell who a pot was made for."""
+    log = [
+        x
+        for x in db.get_kv(AWAY_LOG) or []
+        if now - dt.datetime.fromisoformat(x["at"]) < dt.timedelta(days=AWAY_LOG_DAYS)
+    ]
+    for e in edits:
+        if e.label != "away":
+            continue
+        was = household.person(e.arg).away.get(e.keys[-1])
+        if was != e.value:
+            log.append({"at": now.isoformat(), "who": e.arg, "occasion": e.keys[-1], "was": was})
+    db.set_kv(AWAY_LOG, log)
+
+
+def away_then(data: Data, db: DB, at: dt.datetime) -> Data:
+    """The data with who is away as it was at `at`: the changes from the chat since then taken
+    back. What is edited by hand has no time, so it counts as always there."""
+    since = [x for x in db.get_kv(AWAY_LOG) or [] if dt.datetime.fromisoformat(x["at"]) > at]
+    if not since:
+        return data
+    there = data.model_copy(update={"household": data.household.model_copy(deep=True)})
+    people = {p.id: p for p in there.household.people}
+    for x in reversed(since):
+        if x["who"] not in people:
+            continue
+        if x["was"] is None:
+            people[x["who"]].away.pop(x["occasion"], None)
+        else:
+            people[x["who"]].away[x["occasion"]] = x["was"]
+    return there
+
+
+def session_start(data: Data, s: Session) -> dt.datetime:
+    at = dt.time.fromisoformat(session_at(data, s.date, s.morning))
+    return dt.datetime.combine(s.date, at, ZoneInfo(data.household.timezone))
 
 
 def away_text(data: Data, t, day: dt.date, meal: str) -> str:
@@ -391,9 +436,12 @@ def servings_on(
 
     Every plan counts (Plans.cooking): a session before its own plan starts is bought in the week
     it is cooked, and a dish only for the days its plan still covers. A Plan given is read as
-    given in place of the one on disk that starts the same day."""
+    given in place of the one on disk that starts the same day.
+
+    A pot counts who it was made for: someone who goes away after it was cooked (away_then) does
+    not put its food back in the pantry."""
     plans = Plans.of(data, plan)
-    plan = plans.cooking(days)
+    plan = plans.cooking(days, everyday=True)
     hh = data.household
     kcal = kcal or {p.id: current_kcal(db, p) for p in hh.people}  # read once, not per meal
     total: dict[str, dict[str, float]] = {}
@@ -411,12 +459,15 @@ def servings_on(
         return Served.of(served(data, day, meal), plain)
 
     for s in plan.sessions:
+        made = away_then(data, db, session_start(data, s))
         for x in s.dishes:
             if x.cook in days:
                 for e in x.eat:
+                    if made.household.nobody_at(e, "lunch"):
+                        continue
                     day = plan.day(e)
                     k = key(day, "lunch", x.recipe)
-                    add(k, factors(data, db, e, kcal, "lunch"))
+                    add(k, factors(made, db, e, kcal, "lunch"))
                     add(k, {"guests": guests_at(data, day, e, "lunch", x.recipe)})
     for d in plan.days:
         if d.date in days:

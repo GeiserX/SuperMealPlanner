@@ -83,7 +83,7 @@ from .planner import (
     _choose_sessions,
     served,
 )
-from .portions import factors, needs, session_at
+from .portions import AWAY_LOG, away_then, factors, needs, session_start
 
 KINDS = (
     "off_day",
@@ -109,8 +109,6 @@ SOAK_MAX_H = 24  # a dried pulse soaks at most this long before it is cooked, ou
 SOAK_FRIDGE_MAX_H = 48  # in the fridge (a reminder of kind soak-fridge)
 THAW_MAX_H = 48  # thawed food is cooked within this long of the thaw (fish within 24 to 48 h)
 SOAKS = ("soak", "soak-fridge")
-AWAY_SET = "away.set"  # kv: when each `out` was set from the chat, by "<person>:<occasion>"
-BEFORE_ALL = "0001-01-02T00:00:00+00:00"  # one that only repeats what already held
 
 
 @dataclass(frozen=True)
@@ -834,44 +832,12 @@ def _for_nobody(data: Data, plans: Plans, row: dict, date: dt.date) -> bool:
     return pot is None or all(nobody(e, "lunch") for e in pot[1].eat)
 
 
-def note_away(db: DB, household, edits, now: dt.datetime) -> None:
-    """Remember when a change from the chat (changes.Edit) took someone's plate out, so _spare can
-    tell a pot made with their portion from one made without it. household: before the change."""
-    kept = {
-        k: at
-        for k, at in (db.get_kv(AWAY_SET) or {}).items()
-        if (day := _dated(k.partition(":")[2])) is None or day >= now.date()
-    }
-    for e in edits:
-        if e.label != "away":
-            continue
-        occasion = e.keys[-1]
-        key, day = f"{e.arg}:{occasion}", _dated(occasion)
-        person, meal = household.person(e.arg), occasion.rpartition("_")[2]
-        was = person.away_at(day, meal) if day else person.away.get(occasion)
-        if e.value != OUT:
-            kept.pop(key, None)
-        elif was == OUT:
-            kept.setdefault(key, BEFORE_ALL)
-        else:
-            kept[key] = now.isoformat()
-    db.set_kv(AWAY_SET, kept)
-
-
-def _dated(occasion: str) -> dt.date | None:
-    try:
-        return dt.date.fromisoformat(occasion.partition("_")[0])
-    except ValueError:  # a weekday
-        return None
-
-
 def _spare(data, db, plans, today, dates, offered) -> list[Problem]:
-    """A lunch already cooked with the portion of someone who now does not eat it. The pot was made
-    before the app knew when the chat set `out` after the session started. An `out` edited by hand
-    has no time: a dated one may have come after the pot, so the text says to make sure; a weekly
-    one is a habit the pot was already sized for. A reminder to move the portion settles it."""
-    zone = ZoneInfo(data.household.timezone)
-    known = db.get_kv(AWAY_SET) or {}
+    """A lunch already cooked with the portion of someone who now does not eat it: when the pot was
+    started they were not `out` (away_then). A dated `out` edited by hand has no time, so it may
+    have come after the pot and the text says to make sure; a weekly one is a habit the pot was
+    already sized for. A reminder to move the portion settles it."""
+    log = db.get_kv(AWAY_LOG) or []
     moves = [
         (r["recipe"], r["date"], dt.datetime.fromisoformat(r["created"]))
         for st in ("pending", "sent")
@@ -898,21 +864,23 @@ def _spare(data, db, plans, today, dates, offered) -> list[Problem]:
         old = s.date < today and tasks.untracked(db, s.date)
         if not old and tasks.dish_state(db, [key], r.id, dish.eat) != tasks.DONE:
             continue
-        start = dt.datetime.combine(
-            s.date, dt.time.fromisoformat(session_at(data, s.date, s.morning)), zone
-        )
+        then = away_then(data, db, session_start(data, s)).household
+        dated, weekly = f"{d.isoformat()}_lunch", f"{WEEKDAYS[d.weekday()]}_lunch"
         late, sure = [], True
         for p in away:
-            dated = f"{d.isoformat()}_lunch"
-            occasion = dated if dated in p.away else f"{WEEKDAYS[d.weekday()]}_lunch"
-            at = known.get(f"{p.id}:{occasion}")
-            since = dt.datetime.fromisoformat(at) if at else None
-            if (since < start) if since else occasion != dated:
+            told = {
+                x["occasion"]: dt.datetime.fromisoformat(x["at"])
+                for x in log
+                if x["who"] == p.id and x["occasion"] in (dated, weekly)
+            }
+            changed = then.person(p.id).away_at(d, "lunch") != OUT
+            if not changed and (dated not in p.away or dated in told):
                 continue
+            since = max(told.values(), default=None)
             if any(m[:2] == (r.id, d.isoformat()) and (not since or m[2] >= since) for m in moves):
                 continue
             late.append(p)
-            sure = sure and since is not None
+            sure = sure and changed
         if not late:
             continue
         names = ", ".join(p.name for p in late)

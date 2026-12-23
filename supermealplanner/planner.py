@@ -293,13 +293,13 @@ class Plans:
             return None
         return self.raw[best] if raw else self._view(best)
 
-    def sessions_on(self, day: dt.date) -> list[tuple[Plan, Session]]:
+    def sessions_on(self, day: dt.date, everyday: bool = False) -> list[tuple[Plan, Session]]:
         """Every cooking session on `day`, morning first, each with a plan to read its sheet from.
         A session may come before its own plan starts (a Saturday that cooks a lunch of the next
         plan's Tuesday), so the plan covering `day` alone misses it: every plan is read. A dish
         counts only for the days its plan still covers (a newer plan over them replaces it) and
-        somebody eats it (Household.nobody_at), and two plans' sessions at the same time are one
-        session."""
+        somebody eats it (Household.nobody_at; everyday: those nobody eats now too), and two
+        plans' sessions at the same time are one session."""
         nobody = self.data.household.nobody_at
         found: dict[bool, tuple[Plan, Session]] = {}
         for i in range(len(self.raw)):
@@ -310,7 +310,13 @@ class Plans:
                 dishes = [
                     replace(x, eat=eat)
                     for x in s.dishes
-                    if (eat := [e for e in x.eat if self._best(e) == i and not nobody(e, "lunch")])
+                    if (
+                        eat := [
+                            e
+                            for e in x.eat
+                            if self._best(e) == i and (everyday or not nobody(e, "lunch"))
+                        ]
+                    )
                 ]
                 if not dishes:
                     continue
@@ -342,13 +348,14 @@ class Plans:
         cooked = self.cooking(week)
         return bool(cooked.sessions) or any(d.date in week for d in cooked.days)
 
-    def cooking(self, days: set[dt.date]) -> Plan:
+    def cooking(self, days: set[dt.date], everyday: bool = False) -> Plan:
         """What some days cook and eat, from every plan, as one plan: every session on them
         (sessions_on: one before its own plan starts too, each dish only for the days its plan
         still covers) and each day they cook for or eat on as the newest plan covering it has it,
         so each dish keeps its own plan's swaps. The shopping list and the pantry read this
-        (portions.servings_on). Its start and weeks only frame those days."""
-        sessions = [s for d in sorted(days) for _, s in self.sessions_on(d)]
+        (portions.servings_on). Its start and weeks only frame those days. everyday: as in
+        sessions_on."""
+        sessions = [s for d in sorted(days) for _, s in self.sessions_on(d, everyday)]
         dates = sorted(set(days) | {e for s in sessions for x in s.dishes for e in x.eat})
         start = dates[0] if dates else dt.date.min
         return Plan(
