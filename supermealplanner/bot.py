@@ -5298,11 +5298,11 @@ class Bot:
     @staticmethod
     def _again(old: dict, new: dict, cancelled: bool = False) -> bool:
         """Clearly one step listed again: the same words, whatever clock time they say (at the very
-        same minute, other amounts of a dish's food too: never another tray, and never another dose
-        of a medicine, which is of no dish, unless the answer cancelled the old one), and no other dish, day or kind. One
+        same minute, other amounts of a dish's step too: never another tray, and never another dose
+        of a medicine unless the answer cancelled the old one), and no other dish, day or kind. One
         dish has several steps of a kind (boil the potatoes, brown the top), so other words are
         another step."""
-        food = old.get("recipe") and new.get("recipe")
+        food = old.get("kind") and new.get("kind")  # a pill taken with a dish is linked, not a step
         skip = _AMOUNT if (food or cancelled) and abs(old["at"] - new["at"]) < 60 else _CLOCK
         words = [_same_words(skip.sub(" ", str(r.get("text") or ""))) for r in (old, new)]
         return words[0] == words[1] and not _other_dish(old, new)

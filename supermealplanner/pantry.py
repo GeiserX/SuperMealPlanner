@@ -323,9 +323,9 @@ def unbought(data: Data, db: DB, plan, day: dt.date) -> list[tuple[Ingredient, R
     walk = Walk(data, db, plans)
     stock, _ = walk.run(day)
     need = walk.uses(day)
-    asked = {
-        iid for iid in asked if sum(x.qty for x in stock.get(iid, [])) + EPS < need.get(iid, 0)
-    }
+    # an early shop for a later week does not cover this one (Walk.run)
+    held = {i: sum(x.qty for x in lots if not x.week or x.week <= day) for i, lots in stock.items()}
+    asked = {iid for iid in asked if held.get(iid, 0) + EPS < need.get(iid, 0)}
     out: dict[str, tuple[Ingredient, Recipe]] = {}
     for rid, row in servings_on(data, db, plans, {day}).items():
         rec = recipe_of(data, rid)

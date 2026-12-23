@@ -202,6 +202,10 @@ def test_another_dose_at_the_same_minute_never_takes_the_place_of_the_first(data
     for dose in ("Take 5 mg of X", "Take 10 mg of X", "Take 5 ml of Y", "Take 10 ml of Y"):
         ask(b, data_dir, (when, dose, "ana", ""))
     assert len(pending(db)) == 4
+    recipe, day = served(b, ahead(2)[0])  # one taken with a dish is linked to it
+    for dose in ("Take 5 mg of Z", "Take 10 mg of Z"):
+        ask(b, data_dir, (when, dose, "ana", "", f"dish {recipe} {day}"))
+    assert len(pending(db)) == 6
 
 
 def test_a_reminder_listed_twice_keeps_that_it_was_asked_for():
@@ -212,3 +216,7 @@ def test_a_reminder_listed_twice_keeps_that_it_was_asked_for():
     for lines in ((line, line + " | set"), (line + " | set", line)):
         (one,) = extract_reminders("Ok.\n\n" + "\n\n".join(block.format(x) for x in lines))[1]
         assert one["set"] is True
+    thaw = "- 2026-12-01 18:00 | Thaw it | ana | {} | dish {} 2026-12-02 thaw"
+    lines = (thaw.format("", "pie"), thaw.format("set", "soup"))
+    pie, soup = extract_reminders("Ok.\n\n" + block.format("\n".join(lines)))[1]
+    assert "set" not in pie and soup["set"] is True

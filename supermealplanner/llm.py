@@ -221,8 +221,9 @@ def reminders(raw) -> list[dict]:
             kind = str(r.get("kind") or "").strip().lower()
             if kind in STEP_KINDS:
                 item["kind"] = kind
-        same = ("when", "text", "person")  # the same words for two people are two reminders
-        old = next((o for o in out if all(o.get(k) == item[k] for k in same)), None)
+        # the same words for two people, or about two dishes, are two reminders
+        same = ("when", "text", "person", "recipe", "date", "kind")
+        old = next((o for o in out if all(o.get(k) == item.get(k) for k in same)), None)
         if old is None:
             out.append(item)
         elif item.get("set"):  # listed twice, once as asked for: it was

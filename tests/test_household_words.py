@@ -88,6 +88,9 @@ def test_the_morning_menu_says_what_a_dish_still_needs_bought_after_the_shop(dat
     text = b.menu_text(plan, day)
     assert "🛒" in text and f"{ing.name} ({rec.name})" in text
     assert f"https://meals.example/list?d={day}" in text
+    # bought early, for the week after: it does not cover today
+    db.add_lot(ing.id, 1e6, at(day - dt.timedelta(days=1)), "tick", MONDAY + dt.timedelta(days=7))
+    assert ing.id in {i.id for i, _ in pantry.unbought(data, db, plan, day)}
     # enough at home for today's cooking (but not the week's): not missing either
     used_today = ingredients_of(data, servings_on(data, db, plan, {day}))[ing.id]
     pantry.correct(data, db, {ing.id: used_today + 1}, at(day))
