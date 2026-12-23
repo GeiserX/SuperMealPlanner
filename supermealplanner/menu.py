@@ -32,7 +32,8 @@ import json
 import logging
 import re
 import shutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -545,13 +546,26 @@ def _cooked_lunches(
         for date, (path, day) in _plan_days(plans, start, end).items()
         if (recipe := data.recipes.get(day.lunch)) is None or not recipe.has("out")
     }
+    pots: dict[tuple, set[dt.date]] = {}  # every day a pot feeds, also those not drawn again
+    for plan in plans.values():
+        for s in plan.sessions:
+            for x in s.dishes:
+                pots.setdefault((s.date, s.morning, x.recipe), set()).update(x.eat)
     cooked = []
     for session, days in _lunch_batches(plans, meals):
         if session.date > today:
             continue
-        answer = tasks.state(db, tasks.session_key(session.date, session.morning))
-        if answer == tasks.DONE or (answer == tasks.UNKNOWN and tasks.untracked(db, session.date)):
-            cooked.append((session, days))
+        key, made = tasks.session_key(session.date, session.morning), set()
+        for dish in session.dishes:
+            pot = pots[(session.date, session.morning, dish.recipe)]
+            answer = tasks.dish_state(db, [key], dish.recipe, [*pot])
+            old = answer == tasks.UNKNOWN and tasks.untracked(db, session.date)
+            if answer == tasks.DONE or old:
+                made |= set(dish.eat)
+        dishes = [replace(x, eat=[e for e in x.eat if e in made]) for x in session.dishes]
+        if made:
+            dishes = [x for x in dishes if x.eat]
+            cooked.append((replace(session, dishes=dishes), [d for d in days if d.date in made]))
     return cooked
 
 
@@ -822,10 +836,9 @@ def _seal(data: Data) -> None:
 
 
 def _snapshot(data: Data, by: str = "person") -> None:
-    """Keep the plans and the paused days as they are now, replacing the last copy. by: who made
-    the change it is kept for ("bot": an automatic turn), so the bot undoes only its own."""
+    """Keep the plans and the paused days as they are now. by: who made the change it is kept for
+    ("bot": an automatic turn), so the bot undoes only its own."""
     keep = _undo_dir(data)
-    shutil.rmtree(keep, ignore_errors=True)
     (keep / "plans").mkdir(parents=True)
     (keep / "by").write_text(by, encoding="utf-8")
     for p in plans_dir(data).glob("*.yaml"):
@@ -833,6 +846,45 @@ def _snapshot(data: Data, by: str = "person") -> None:
     paused = data.state / "paused.yaml"
     if paused.exists():
         shutil.copy2(paused, keep / "paused.yaml")
+
+
+@contextmanager
+def _all_or_none(files: Iterable[Path]) -> Iterator[None]:
+    """Writes to these files happen whole or not at all: when one fails, all go back to what they
+    were. Half a change told as not made would move the days twice when it is asked for again."""
+    old = {p: p.read_bytes() if p.exists() else None for p in files}
+    try:
+        yield
+    except Exception:
+        for p, raw in old.items():
+            if raw is None:
+                p.unlink(missing_ok=True)
+            else:
+                p.write_bytes(raw)
+        raise
+
+
+@contextmanager
+def _undoable(data: Data, files: Iterable[Path], by: str = "person") -> Iterator[None]:
+    """A menu change that writes these files, whole or not at all, with a copy for undo. The copy
+    replaces the last change's only once this one is made: one that fails leaves both the menu and
+    its undo as they were."""
+    keep = _undo_dir(data)
+    last = keep.with_name("menu-undo-last")
+    shutil.rmtree(last, ignore_errors=True)
+    if keep.exists():
+        keep.rename(last)
+    try:
+        _snapshot(data, by)
+        with _all_or_none(files):
+            yield
+            _seal(data)
+    except Exception:
+        shutil.rmtree(keep, ignore_errors=True)
+        if last.exists():
+            last.rename(keep)
+        raise
+    shutil.rmtree(last, ignore_errors=True)
 
 
 def _undo(data: Data, by: str = "person") -> None:
@@ -848,15 +900,17 @@ def _undo(data: Data, by: str = "person") -> None:
             "the plans were written again after the last menu change (a new plan or a repair), "
             "so undoing it would lose that; make the change back by hand instead"
         )
-    for p in plans_dir(data).glob("*.yaml"):
-        p.unlink()
-    plans_dir(data).mkdir(parents=True, exist_ok=True)
-    for p in (keep / "plans").glob("*.yaml"):
-        shutil.copy2(p, plans_dir(data) / p.name)
+    now, kept = list(plans_dir(data).glob("*.yaml")), list((keep / "plans").glob("*.yaml"))
     paused = data.state / "paused.yaml"
-    paused.unlink(missing_ok=True)
-    if (keep / "paused.yaml").exists():
-        shutil.copy2(keep / "paused.yaml", paused)
+    plans_dir(data).mkdir(parents=True, exist_ok=True)
+    with _all_or_none([*now, *(plans_dir(data) / p.name for p in kept), paused]):
+        for p in now:
+            p.unlink()
+        for p in kept:
+            shutil.copy2(p, plans_dir(data) / p.name)
+        paused.unlink(missing_ok=True)
+        if (keep / "paused.yaml").exists():
+            shutil.copy2(keep / "paused.yaml", paused)
     shutil.rmtree(keep, ignore_errors=True)
 
 
@@ -874,10 +928,9 @@ def retire(data: Data, pairs: set[tuple[str, str]], start: dt.date) -> int:
                 changed[path] = plan
                 days += moved
         if changed:
-            _snapshot(data)
-            for path, plan in changed.items():
-                plan.save(path)
-            _seal(data)
+            with _undoable(data, changed):
+                for path, plan in changed.items():
+                    plan.save(path)
         return days
 
 
@@ -969,13 +1022,12 @@ def apply(data: Data, ops: list[Op], today: dt.date, by: str = "person") -> None
                 raise MenuError("; ".join(new[:3]))
         if not touched and paused == was:
             return  # nothing changes: the copy for undo stays the one of the last real change
-        _snapshot(data, by)
-        for p in touched:
-            if p in plans:
-                plans[p].save(p)
-            else:
-                p.unlink(missing_ok=True)
-        if paused != was:
-            # days long gone are dropped, so the file never grows
-            save_paused(data, {d for d in paused if d >= today - dt.timedelta(days=35)})
-        _seal(data)
+        with _undoable(data, [*touched, data.state / "paused.yaml"], by):
+            for p in touched:
+                if p in plans:
+                    plans[p].save(p)
+                else:
+                    p.unlink(missing_ok=True)
+            if paused != was:
+                # days long gone are dropped, so the file never grows
+                save_paused(data, {d for d in paused if d >= today - dt.timedelta(days=35)})

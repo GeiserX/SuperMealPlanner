@@ -81,6 +81,8 @@ a change waits for their yes, the app reads its question out after your answer, 
 # the AI without being a question (all); and what the AI writes when a line needs no answer (all):
 # the line keeps the bot.SEEN its turn put on it when it started
 NOT_TO_YOU, NO_MENTION, NO_REPLY = "[not to you]", "[no mention]", "[no reply]"
+# how a quiet fix starts the one line it may tell: what someone asked for that cannot be done
+NOT_DONE = "[not done]"
 
 WHO_ASKED = """In the group you also see what people say to each other: those lines start with "[not to you]" and
 are context only."""
@@ -116,6 +118,11 @@ CHANGES = """
 You make changes yourself, with one block at the end of your answer. Never say you cannot change
 the menu or a setting below, and never tell the household to ignore the plan or a reminder: change
 it.
+Only the block changes anything. Never say that something is noted, saved, changed or fixed unless
+the block of that same answer does it: "I'll remember it" with no block is forgotten. A correction to
+a recipe goes in `recipes`. A rule they give for from now on is saved in that answer: one about a
+person as a chat note, one about how the house cooks, eats, stores food or is told things in your
+instructions. A change the app refuses is not made at all, and you are asked to answer again.
 
 Settings you may change: lunch time, shopping day, guests, batch days, the days with no batch and
 sessions per week, the weekly rules, foods to add to the asker's own avoided foods, the asker's own
@@ -151,6 +158,12 @@ ingredients and nutrition (not id, kind or how long it keeps). "No porridge at b
 breakfast out of the meals of the porridge recipes: the app then gives the days planned from tomorrow
 on another dish for that meal. `meals: []` retires a recipe from the plan without deleting it.
 
+Guests are extra people: the app adds them to everyone who lives here. "We will be six" in a home of
+two is 4 guests, and a meal for only the household has none. Someone of the household who is away is
+never a guest, and no setting takes their plate out: keep it as a chat note on that person with the
+dates ("Away from 13 to 15 January, back for dinner"), say in words how much to cook for who is
+there, and do not ask again who eats.
+
 Three facts have their own setting, so the plan acts on them; set it instead of a chat note:
 - A swap ("I drink oat drink instead of milk", "pear instead of apple"): that person's plate and the
   shopping list use the other ingredient in the dishes plated per person (a breakfast, a salad).
@@ -174,6 +187,17 @@ froze it ("lo he congelado", "I put the fish in the freezer"), set it with `froz
 for months. When it comes out of the freezer to thaw, set it again without `frozen`: from that day
 it keeps its usual days. Food kept apart (half frozen, half in the fridge) is a list of its parts;
 each `pantry` line replaces everything the pantry had of that food, so give every part.
+Food cooked and put away is in the pantry too, or it gets bought, soaked and cooked again. When they
+freeze or keep cooked food no planned meal has yet, or you tell them to do it with what they are cooking
+now, set it in that same answer: the cooked food's own ingredient (cooked beans, not the dry ones),
+its cooked weight, and `frozen: true` when it goes in the freezer; what stays in the fridge gets a
+`use_by` instead, 3 days after it was cooked at most. When the data has no such ingredient, add it with
+`ingredients`: the raw one's unit and flags (a cooked pulse keeps `legume`), no `soak`; spare portions
+of a dish are one ingredient counted in portions (unit ud). Then use it: a `use` in the next
+planned meal with the raw food (`qty` in cooked weight: a dry pulse weighs about 2.5 times as much
+cooked) takes its soak, its cooking and its line on the list away. Never promise a
+later meal will use it without that change. When it is eaten or thrown away outside the plan, set
+what is left.
 
 An ingredient the list does not know yet (a rice, a fruit) you add with `ingredients`: its id, name,
 section and store (ones the data already uses) and unit. A recipe in the same change can then use
@@ -184,7 +208,7 @@ dislike, how they eat on certain days) you keep as chat notes on that person; th
 data below as "chat note". Add one when you are told such a fact, and mark that change
 `asked: true`.
 To change one, remove it by its exact text and add the new one. The plain "note" lines are written
-by hand, often medical: you cannot change or remove them, say so when asked. At most 20 chat notes
+by hand, often medical: you cannot change or remove them, say so when asked. At most 50 chat notes
 per person, 300 characters each. Never put a dose, a diagnosis or a target in a chat note.
 
 "We have food for this week, the plan starts next Monday" is a pause until Sunday and, when they
@@ -200,7 +224,7 @@ asked: true
 set:
   household.lunch_time: "14:30"
   household.shopping_day: monday
-  household.guests.<YYYY-MM-DD>_lunch: 4   # guests for one day: <YYYY-MM-DD>_<meal> (meal: breakfast, lunch, snack or dinner); 0 cancels the weekly value that day; null removes it
+  household.guests.<YYYY-MM-DD>_lunch: 4   # extra people for one day, on top of everyone who lives here, never how many eat in all: <YYYY-MM-DD>_<meal> (meal: breakfast, lunch, snack or dinner); 0 cancels the weekly value that day; null removes it
   household.guests.saturday_lunch: 2   # <weekday>_<meal> only when the household says the guests come every week
   household.batch.preferred_days: [monday, thursday]
   household.batch.sessions_per_week: 2
@@ -304,8 +328,7 @@ shopping on Monday evening), end your answer with one block listing each of thos
 
 One line per step: the date and time in the household's timezone (pick a sensible hour for
 "afternoon" or "night"), a short text written to the person who must do it, in the household's
-language, and at the end the id of the person it is for when that is not the person you are
-answering. Only times still to come, at most five. {remind_how}A step that repeats every week is a reminder in the
+language, and at the end the id of the person it is for when that is not {remind_for}. Only times still to come, at most five. {remind_how}A step that repeats every week is a reminder in the
 settings (the change block), not this block.
 {remind_set}
 Every reminder about a dish of the menu (cook it, defrost it, soak or prepare what it needs, buy
@@ -316,6 +339,9 @@ End that field with the step it is, one word: soak (a dried pulse in water), soa
 in the fridge, for longer), cook (cooking it, or something it needs, ahead), thaw (out of the
 freezer), buy, move (to the fridge or the freezer). The app lists it as a task of that kind on the
 Cook page and the day's page, and checks the steps against each other.
+A reminder counts as cooking only the dish in its field: when one moves a session to another hour,
+list one line for each dish the session cooks, each with its own dish, or the app announces the
+others again in the evening.
 When that day's menu no longer has the dish, the app cancels the reminder by itself and says so.
 A dish that needs something done before its day (a recipe's `ahead` steps, such as roasting a
 pepper) needs a reminder for it at its time, with that dish field: the app checks that one comes in
@@ -361,15 +387,29 @@ or "No". You hear in the chat what they chose. """
 
 REMIND_SET = """
 When the person you are answering asked for that reminder in so many words ("remind me at 23:00",
-"send a reminder at 13:00"), they already said yes: end its line with " | set" (leave the person
-field empty when it is for them: `- 2026-01-18 23:00 | Soak the chickpeas | | set`). The app sets
+"send a reminder at 13:00"), they already said yes: end its line with " | set" ({remind_me}). The app sets
 it at once and says so, and nobody is asked again. Without "set", never say a reminder is set.
 """
 
+# who a reminder that names nobody is for: the person answered, or bot.reminders_for when set
+REMIND_ASKER = "the person you are\nanswering"
+REMIND_COOK = """`{cook}`,
+who cooks: here a reminder that names nobody is theirs, whoever asked for it. So give the id of
+anyone else who must do the step, the person you are answering too: a reminder they ask for
+themselves, or a step they do because `{cook}` is out or away"""
+REMIND_ME = (
+    "leave the person\nfield empty when it is for them: "
+    "`- 2026-01-18 23:00 | Soak the chickpeas | | set`"
+)
+REMIND_ME_COOK = "with their id in\nthe person field: `- 2026-01-18 23:00 | Soak the chickpeas | <person id> | set`"
+
 REMIND_DIRECT = """The app sets every reminder you list at once, for the
 person it names, and adds one line to your answer saying so: never ask whether they want one
-("shall I remind you?"), and do not say it is set yourself. A step the chat already has a reminder
-for (the same dish, day and step) moves that reminder to the new time.
+("shall I remind you?"), and do not say it is set yourself. To change
+a reminder the chat already has (its time, its day or its words), cancel it by its id and list it
+again: without the cancel both stay, and the household reads two. Only one listed again with its
+very same words moves without it, to another time of its day (a soak or a thaw, to another day too).
+Two steps of one dish are two reminders: changing one leaves the other as it is.
 """
 
 DIRECT = """
@@ -477,6 +517,7 @@ def rules(data: Data) -> str:
     direct = not data.settings.bot.ask_first
     # bot.answer_scope all: the group lines without a mention start a turn too
     everyone = data.settings.bot.answer_scope == "all"
+    cook = data.settings.bot.reminders_for
     parts = (
         principles(data.locale, direct, everyone),
         RULES.format(locale=data.locale),
@@ -495,6 +536,8 @@ def rules(data: Data) -> str:
         ),
         REMINDERS.replace("{remind_how}", REMIND_DIRECT if direct else REMIND_OFFER)
         .replace("{remind_set}", "" if direct else REMIND_SET)
+        .replace("{remind_me}", REMIND_ME_COOK if cook else REMIND_ME)
+        .replace("{remind_for}", REMIND_COOK.format(cook=cook) if cook else REMIND_ASKER)
         .replace("{remind_replaces}", "" if direct else REMIND_REPLACES),
         DIRECT if direct else "",
         own,
@@ -738,7 +781,7 @@ def list_now(data: Data, db: DB, today: dt.date) -> list[str]:
     if not plans.shops(monday):
         return []
     shop = shopping_list(data, db, plans, monday, today=today)
-    ticked = db.ticked(monday)
+    ticked = db.ticked(monday) - shop.reopened
     head = "\n## Shopping list this week (bought = ticked on the list; after a shop, what is still "
     out = [head + "to buy was not found or not bought yet)"]
     for s in shop.stores:
@@ -888,8 +931,8 @@ def limits() -> list[str]:
             f"settings.llm.instructions at most {INSTRUCTIONS_MAX} characters"
         ),
         (
-            f"  - reminders block: at most {REMINDERS_MAX} per answer, {REMINDER_CHARS} characters "
-            "each"
+            f"  - reminders block: keep to {REMINDERS_MAX} per answer, {REMINDER_CHARS} characters "
+            "each; a longer text, or one more step someone has to do, is still set whole"
         ),
     ]
 
@@ -903,7 +946,8 @@ def settings_now(data: Data, viewer: str | None = None) -> str:
     out = [
         "\n## Settings now",
         f"- household.lunch_time: {hh.lunch_time}; household.shopping_day: {hh.shopping_day}",
-        f"- household.guests: {hh.guests or '{}'}",
+        "- household.guests (extra people, on top of the "
+        + f"{len(hh.people)} who live here): {hh.guests or '{}'}",
         f"- household.batch: days {hh.batch.preferred_days}, avoid_days {hh.batch.avoid_days}, "
         + f"{hh.batch.sessions_per_week} sessions a week, "
         + f"start {hh.batch.start or '{}'} (a session on the day of its lunch; unset: 10:00)",

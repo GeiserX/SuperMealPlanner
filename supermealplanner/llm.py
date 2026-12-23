@@ -101,6 +101,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import inspect
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -110,6 +111,8 @@ from pathlib import Path
 import httpx
 
 from .model import Data
+
+log = logging.getLogger("supermealplanner")
 
 
 class LLMError(Exception):
@@ -156,9 +159,13 @@ def extract_options(text: str) -> tuple[str, list[str]]:
     return OPTIONS.sub("", text).strip(), options(labels)
 
 
+# what the AI is told to keep to. Nothing is lost past them: a sixth reminder and a long text are
+# steps someone has to do, so the app sets them whole
 REMINDERS_MAX, REMINDER_CHARS = 5, 300
 REMINDERS = re.compile(r"\n?```reminders[ \t]*\n(.*?)```[ \t]*", re.DOTALL)
 WHEN = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}")
+# where a line of the block starts another reminder or cancel, with its bullet or without it
+STARTS = re.compile(r"[-*]|(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}|cancel)\s*\|", re.IGNORECASE)
 # what a reminder about a dish has someone do, as one word at the end of its dish field: the task
 # list and the checks read it (soak-fridge: soaking in the fridge, which may take longer)
 STEP_KINDS = ("soak-fridge", "soak", "cook", "thaw", "buy", "move")
@@ -172,24 +179,34 @@ DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def reminders(raw) -> list[dict]:
-    """Well-formed reminders: a time written as YYYY-MM-DD HH:MM, a short text, a person id or None,
-    and "set" when the person asked for it; or {"cancel": id} for a reminder set from the chat that
-    is no longer right. At most REMINDERS_MAX of each, anything else is dropped. Whether the time is still to come is the
-    app's to judge when it offers them."""
+    """Well-formed reminders: a time written as YYYY-MM-DD HH:MM, a text, a person id or None, and
+    "set" when the person asked for it; or {"cancel": id} for a reminder set from the chat that is
+    no longer right. One that cannot be read is logged, never its words, and every cancel beside it
+    says so ("refused": True): it may be the one that takes a cancelled one's place, and a step is
+    never cancelled for a reminder nobody gets (bot.settle_reminders). Whether the time is still to
+    come is the app's to judge when it offers them."""
     out: list[dict] = []
     cancels: list[dict] = []
+    refused = False
     for r in raw if isinstance(raw, list) else []:
         if not isinstance(r, dict):
+            log.warning("a reminder of an answer was refused: not a reminder")
+            refused = True
             continue
-        gone = str(r.get("cancel") if r.get("cancel") is not None else "").strip()
-        if gone.isdigit():  # a reminder set from the chat that the answer made wrong
-            if {"cancel": int(gone)} not in cancels:
+        if r.get("cancel") is not None:  # one set from the chat that the answer made wrong
+            gone = str(r["cancel"]).strip()
+            if not gone.isdigit():
+                log.warning("a cancelled reminder of an answer was left as it is: no such id")
+            elif {"cancel": int(gone)} not in cancels:
                 cancels.append({"cancel": int(gone)})
             continue
         when = str(r.get("when") or "").strip()
         text = " ".join(str(r.get("text") or "").split())
         person = r.get("person")
-        if not WHEN.fullmatch(when) or not text or len(text) > REMINDER_CHARS:
+        if not WHEN.fullmatch(when) or not text:
+            why = "it has no words" if WHEN.fullmatch(when) else "its time cannot be read"
+            log.warning("a reminder of an answer was refused: %s", why)
+            refused = True
             continue
         item = {
             "when": when.replace("T", " "),
@@ -204,32 +221,53 @@ def reminders(raw) -> list[dict]:
             kind = str(r.get("kind") or "").strip().lower()
             if kind in STEP_KINDS:
                 item["kind"] = kind
-        if all((o.get("when"), o.get("text")) != (item["when"], item["text"]) for o in out):
+        # the same words for two people, or about two dishes, are two reminders
+        same = ("when", "text", "person", "recipe", "date", "kind")
+        old = next((o for o in out if all(o.get(k) == item.get(k) for k in same)), None)
+        if old is None:
             out.append(item)
-    return out[:REMINDERS_MAX] + cancels[:REMINDERS_MAX]
+        elif item.get("set"):  # listed twice, once as asked for: it was
+            old["set"] = True
+    if refused:
+        cancels = [{**c, "refused": True} for c in cancels]
+    return out + cancels
+
+
+def _reminder_lines(block: str) -> list[str]:
+    """The block's reminders, one line each without its bullet: a text the AI broke over several
+    lines is one reminder, so its end (and the dish field there) is not lost."""
+    out: list[str] = []
+    for line in block.splitlines():
+        line = line.strip()
+        if STARTS.match(line):
+            out.append(line.lstrip("-*").strip())
+        elif line and out:
+            out[-1] += " " + line
+        elif "|" in line:  # a reminder whose time cannot be read: reminders() refuses it
+            out.append(line)
+        elif line:
+            log.warning("a line of a reminders block was left out: it starts no reminder")
+    return out
 
 
 def extract_reminders(text: str) -> tuple[str, list[dict]]:
-    """The answer without its ```reminders block, and the reminders it lists."""
+    """The answer without its ```reminders blocks, and the reminders they list."""
     blocks = list(REMINDERS.finditer(text))
     if not blocks:
         return text, []
     found = []
-    for line in blocks[-1].group(1).splitlines():
-        line = line.strip()
-        if not line.startswith(("-", "*")):
-            continue
-        parts = [x.strip() for x in line[1:].split("|")]
+    for line in [x for b in blocks for x in _reminder_lines(b.group(1))]:
+        parts = [x.strip() for x in line.split("|")]
         dish = next((m for x in parts[2:] if (m := DISH.fullmatch(x))), None)
         if dish:  # the dish field may come after the person or after "set"
             parts = parts[:2] + [x for x in parts[2:] if not DISH.fullmatch(x)]
         if len(parts) >= 2 and parts[0].lower() == "cancel":
             found.append({"cancel": parts[1]})
-        elif len(parts) >= 2:
+        else:  # reminders() refuses, and logs, a line that is none
             found.append(
                 {
                     "when": parts[0],
-                    "text": parts[1],
+                    "text": parts[1] if len(parts) > 1 else "",
                     "person": (parts[2] or None) if len(parts) > 2 else None,
                     "set": len(parts) > 3 and parts[3].lower() == "set",
                     **({"recipe": dish[1].lower(), "date": dish[2]} if dish else {}),

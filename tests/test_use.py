@@ -184,6 +184,30 @@ def test_a_dried_pulse_swapped_in_is_soaked_and_checked_like_one_in_the_recipe(d
     assert key in {p.key for p in doctor.problems(data, base, MONDAY)}
 
 
+def test_a_pulse_cooked_and_frozen_takes_the_dry_ones_soak_and_cook_away(data_dir, tmp_path):
+    """What the AI is told to do with beans already cooked and frozen: their own ingredient, eaten
+    in place of the dry one. It keeps the legume flag, or the week loses its legume."""
+    data = bread(data_dir)
+    raw = yaml.safe_load((data_dir / "ingredients.yaml").read_text())
+    raw["garbanzo"]["soak"] = True
+    raw["cocido"] = {"name": "Garbanzo cocido", "section": "despensa", "unit": "g", "frozen": True}
+    raw["cocido-legume"] = {**raw["cocido"], "flags": ["legume"]}
+    (data_dir / "ingredients.yaml").write_text(yaml.safe_dump(raw, allow_unicode=True))
+    data = load(data_dir)
+    base = db(tmp_path)
+    salad_dinner(data, D(2))
+    change(data, use(D(2), "dinner", ingredient="garbanzo"))
+    key = "no_cook:ensalada-0:2026-10-14"
+    assert key in {p.key for p in doctor.problems(data, base, MONDAY)}
+    change(data, use(D(2), "dinner", ingredient="cocido-legume", instead_of="garbanzo", qty=120))
+    assert key not in {p.key for p in doctor.problems(data, base, MONDAY)}
+    week = {"from": str(D(0)), "to": str(D(6)), "instead_of": "lenteja", "qty": 120}
+    with pytest.raises(menu.MenuError, match="takes the legume out of"):
+        change(data, {"use": {**week, "ingredient": "cocido"}})
+    change(data, {"use": {**week, "ingredient": "cocido-legume"}})
+    assert "lenteja" not in needs(data, base, plan_for(data, MONDAY), MONDAY)
+
+
 # ---------------------------------------------------------------- hard rules
 
 

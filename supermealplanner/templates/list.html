@@ -2,32 +2,33 @@
 {% block main %}
 {% set here = request.url.path ~ ('?' ~ request.url.query if request.url.query else '') %}
 <header class="bar">
-  <a href="/list?d={{ prev }}{% if store %}&store={{ store }}{% endif %}">‹</a>
+  <a href="/list?d={{ prev }}{% if store %}&amp;store={{ store | urlencode }}{% endif %}">‹</a>
   <h1>{{ t('shopping_title', date=t.date(monday, False)) }}</h1>
-  <a href="/list?d={{ next }}{% if store %}&store={{ store }}{% endif %}">›</a>
+  <a href="/list?d={{ next }}{% if store %}&amp;store={{ store | urlencode }}{% endif %}">›</a>
 </header>
 {% if not shop %}<p class="empty">{{ t('no_plan_week') }}</p>{% else %}
 {% if shop.views | length > 1 %}
 <p class="views">{{ t('shopping_store') }}
   <a class="{{ 'on' if not store }}" href="/list?d={{ monday }}">★</a>
-  {% for sid, label in shop.views %}<a class="{{ 'on' if store == sid }}" href="/list?d={{ monday }}&store={{ sid }}">{{ label }}</a>{% endfor %}
+  {% for sid, label in shop.views %}<a class="{{ 'on' if store == sid }}" href="/list?d={{ monday }}&amp;store={{ sid | urlencode }}">{{ label }}</a>{% endfor %}
 </p>
 {% endif %}
 {% for sl in shop.stores %}
-<section class="shop">
+<section class="shop" data-store="{{ sl.id }}">
   <h2>{{ sl.name }}{% if sl.total %} <small>· {{ t('shopping_total', total=t.money(sl.total)) }}</small>{% endif %}</h2>
   {% for section, lines in sl.sections.items() %}
     <details class="fold" open data-fold="{{ monday }}/{{ sl.id }}/{{ section }}">
     <summary><h3>{{ section_label(section) }}</h3></summary>
     <ul class="check">
     {% for line in ticked_last(lines, ticked) %}
-      <li data-pos="{{ lines.index(line) }}"><{{ 'div' if guest else 'label' }} class="check-row{{ ' bought' if guest and line.ingredient.id in ticked }}">
+      <li data-pos="{{ lines.index(line) }}"{% if line.ingredient.id in shop.reopened %} data-reopened{% endif %}><{{ 'div' if guest else 'label' }} class="check-row{{ ' bought' if guest and line.ingredient.id in ticked }}">
         {% if guest %}{% if line.ingredient.id in ticked %}<span aria-label="{{ t('shopping_bought') }}">✓</span>{% endif %}
         {% else %}<input type="checkbox" data-item="{{ line.ingredient.id }}"{{ ' checked' if line.ingredient.id in ticked }}>{% endif %}
-        <span class="name">{% if line.pick %}{% if line.pick.product.url %}<a href="{{ line.pick.product.url }}" target="_blank" rel="noopener">{{ line.pick.text(t) }}</a>{% else %}{{ line.pick.text(t) }}{% endif %}<br><small>{{ line.ingredient.name }} · {{ line.amount }}</small>{% else %}{{ line.ingredient.name }}{% endif %}
+        <span class="name">{% if line.ingredient.id in shop.reopened %}<strong>{{ t('still_needed') }}</strong> {% endif %}{% if line.pick %}{% if line.pick.product.url %}<a href="{{ line.pick.product.url }}" target="_blank" rel="noopener">{{ line.pick.text(t) }}</a>{% else %}{{ line.pick.text(t) }}{% endif %}<br><small>{{ line.ingredient.name }} · {{ line.amount }}</small>{% else %}{{ line.ingredient.name }}{% endif %}
         {% if line.alternative %}<br><small class="alt">{{ t('shopping_alt', store=shop.labels.get(line.alternative.store, line.alternative.store), product=line.alternative.text(t)) }}</small>{% endif %}</span>
         {% if not line.pick %}<span class="qty">{{ line.amount }}</span>{% endif %}</{{ 'div' if guest else 'label' }}>
-        {% if not guest %}<form method="post" action="/list/have" class="have"><input type="hidden" name="item" value="{{ line.ingredient.id }}"><input type="hidden" name="back" value="{{ here }}"><button>{{ t('shopping_have') }}</button></form>{% endif %}</li>
+        {% if not guest %}<small role="alert" hidden>{{ t('tick_failed') }}</small>
+        <form method="post" action="/list/have" class="have"><input type="hidden" name="item" value="{{ line.ingredient.id }}"><input type="hidden" name="back" value="{{ here }}"><button>{{ t('shopping_have') }}</button></form>{% endif %}</li>
     {% endfor %}
     </ul>
     </details>
@@ -74,7 +75,7 @@
   folds.forEach(function (d) {
     var saved = null;
     try { saved = localStorage.getItem('smp-fold:' + d.dataset.fold); } catch (e) {}
-    d.open = saved === null ? !done(d) : saved === '0';
+    d.open = !!d.querySelector('[data-reopened]') || (saved === null ? !done(d) : saved === '0');
     d.addEventListener('toggle', function () { store(d); });
     d.addEventListener('change', function () { if (done(d) && d.open) d.open = false; });
   });
@@ -91,11 +92,18 @@ function place(b) {
   });
   ul.insertBefore(li, next);
 }
-function undo(b) { b.checked = !b.checked; place(b); }
+function undo(b) {
+  b.checked = !b.checked;
+  place(b);
+  b.closest('details').open = true;
+  b.closest('li').querySelector('[role="alert"]').hidden = false;
+}
 document.querySelectorAll('input[data-item]').forEach(function (b) {
   b.addEventListener('change', function () {
+    b.closest('li').querySelector('[role="alert"]').hidden = true;
     place(b);
     var f = new FormData();
+    f.append('store', b.closest('[data-store]').dataset.store);
     f.append('week', '{{ monday }}'); f.append('item', b.dataset.item); f.append('on', b.checked ? '1' : '0');
     fetch('/list/tick', {method: 'POST', body: f}).then(function (r) { if (!r.ok) undo(b); })
       .catch(function () { undo(b); });

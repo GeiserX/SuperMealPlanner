@@ -83,8 +83,10 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -111,7 +113,8 @@ API = "https://api.telegram.org/bot{token}/{method}"
 
 
 class TelegramError(Exception):
-    """A failed Bot API call. Bot.send sets `partly_sent` when a chunk arrived."""
+    """A failed Bot API call. Bot.send sets `partly_sent` when a chunk arrived, and `rest`, the
+    text of the ones that did not."""
 
     def __init__(
         self, method: str, description: str, code: int | None = None, params: dict | None = None
@@ -120,8 +123,13 @@ class TelegramError(Exception):
         self.code = code
         self.params = params or {}
         self.partly_sent = False
+        self.rest = ""
 
 
+# [{chat, text, buttons, asked, day, ts}]: the rest of reminders partly delivered, with the steps
+# the morning message of `day` asks about in it
+REST = "bot.rest"
+REST_TTL = 86400
 ANNOUNCED = "bot.announced_version"  # the last version the bot told its admins about
 
 
@@ -330,6 +338,7 @@ SLOTS = "bot.slots"  # {"id,id,...": the slot's rewrite}: one consistent message
 SLOT_AHEAD_S = 1800
 SLOT_MARGIN_S = 60  # the rewrite ends this long before its slot goes out
 SLOT_MIN_S = 30  # less time than this left: the slot goes out as it was set, nothing is tried
+SLOT_TRIES = 3  # a slot whose state keeps changing is written this many times at most
 SLOT_TIMEOUT_S: float | None = None  # a cap on the rewrite's AI call; unset: one review's time
 SLOT_KEEP_S = 2 * 86400  # a rewrite is kept this long (a slot that changed never uses it)
 SLOT_RAN_OUT_DAYS = 7  # food that came in this many days back and is gone now ran out
@@ -350,6 +359,11 @@ TASK_CHANGE_DAYS = 31  # how far back a change block may say a task was done (a 
 SPOKEN = "_spoken"
 SPOKEN_TTL = 3600
 SPOKEN_MAX = 2000  # the longest thing anyone says in one go, as characters
+# an id of several words, as the AI writes one in a text: «salmon-bake», «(salmon-bake)»
+_RECIPE_ID = re.compile(
+    r"(?P<open>\s*[(\[]`?)?(?<![\w/#-])(?P<id>[a-z0-9]+(?:-[a-z0-9]+)+)(?![\w-])(?P<close>`?[)\]])?"
+)
+SLOT_DISH = re.compile(r"([a-z0-9][a-z0-9-]*)\s+(\d{4}-\d{2}-\d{2})")  # a step's dish, its day
 SLOT_SYSTEM = """Reminders set in a household's chat at different times, by different answers, go
 out together as one message to the person who does them. They can repeat each other, contradict
 each other, or count on something that did not happen. Write them again as one consistent message
@@ -366,10 +380,13 @@ from the state below, as it is now:
   pantry says ran out, a thaw or a defrost of food the chat says nobody froze;
 - a step that counts on another (a soak, a thaw, a cooking session) nobody marked done is said
   with an if: "if you soaked the chickpeas last night, cook them; if not, ...";
+- a reminder that says several things becomes one step for each; every step names the dishes of
+  the menu it is about, and only those (the app links each to its recipe);
 - short and plain, written to the person who does it, in the household's language ({locale}); no
   greeting and no links (the app adds the recipe links).
 Answer with JSON only: {{"steps": [{{"text": "...", "ids": [the ids of the reminders this step
-says]}}], "dropped": [the ids of reminders none of whose step still holds]}}. One step per thing
+says], "dishes": ["<recipe id> <the date it is eaten, YYYY-MM-DD>", from the menu below; none when
+the step is about no dish of it (freezing or storing food on its own)]}}], "dropped": [the ids of reminders none of whose step still holds]}}. One step per thing
 to do, in the order they are done. Every id goes in a step or in dropped, never both."""
 
 # (chat id, list) pairs: each list collects what the bot says in that chat while a spoken turn
@@ -489,6 +506,10 @@ class Bot:
         self.asks: dict[str, dict] = {}  # open asks of the provider, by key
         self.resting: dict[int, float] = {}  # chat -> clock() its answer waits for (busy provider)
         self.again: set[int] = set()  # chats whose next turn rewrites an answer that was not sent
+        # chats whose next turn writes again an answer whose change was not made, with the reason
+        self.unmade: dict[int, str] = {}
+        # and what that answer said was done of a step, which was recorded all the same
+        self.recorded: dict[int, dict[str, str]] = {}
         # bot.answer_scope all: the people's messages of a turn that failed before anything reached
         # the chat; they join the chat's next turn, so its answer covers them (hold)
         self.held: dict[int, list[Item]] = {}
@@ -514,7 +535,8 @@ class Bot:
         self.planned_at: float | None = None  # clock() of the last plan check started
         self.checking = False  # a plan check runs
         self.announce_since: dict[str, float] = {}  # a new plan -> clock() its announcement waits
-        self.slot_tried: set[str] = set()  # slots (_slot_key) a rewrite was tried for, once each
+        # slot (_slot_key) -> the states (slot_from) a rewrite was tried from, once each
+        self.slot_tried: dict[str, list[str]] = {}
         self.preparing = False  # prepare_slots runs
         # per chat: answers sent and not reviewed yet (verify_later), and chats a review runs for
         self.unchecked: dict[int, list[dict]] = {}
@@ -652,6 +674,7 @@ class Bot:
                     ids.append(sent["message_id"])
         except TelegramError as e:
             e.partly_sent = bool(delivered)
+            e.rest = "\n".join(chunks[len(delivered) :])
             raise
         finally:
             if delivered:
@@ -692,16 +715,45 @@ class Bot:
                 log.info("Telegram refused the links, sending plain text")
         return await self.call(client, "sendMessage", text=chunk, **params)
 
-    async def _send_notice(self, client, chat_id: int, text: str, **kwargs) -> bool:
-        """A notice retried by its caller. A partial send settles it and returns False."""
+    async def _send_notice(
+        self, client, chat_id: int, text: str, keep: dict | None = None, **kwargs
+    ) -> bool:
+        """A notice retried by its caller. A partial send settles it and returns False; keep: a
+        reminder, whose undelivered rest waits for the next tick (send_rest) with these fields."""
         try:
             await self.send(client, chat_id, text, **kwargs)
         except TelegramError as e:
             if not e.partly_sent:
                 raise
             log.warning("Telegram only accepted part of a notice: %s", safe(e))
+            if keep is not None:
+                rest = {**keep, "chat": chat_id, "text": e.rest, "buttons": kwargs.get("buttons")}
+                waiting = self.state.db.get_kv(REST) or []
+                self.state.db.set_kv(REST, [*waiting, {**rest, "ts": time.time()}])
             return False
         return True
+
+    async def send_rest(self, client) -> None:
+        """What Telegram did not take of a long reminder, with its buttons: the part that arrived
+        is not said again. The steps a morning message asks about count as asked once it is there.
+        Given up after REST_TTL, or when the chat is gone."""
+        db = self.state.db
+        for x in db.get_kv(REST) or []:
+            again, arrived = [], False
+            try:
+                if time.time() - x["ts"] <= REST_TTL:
+                    await self.send(client, x["chat"], x["text"], buttons=x["buttons"])
+                    arrived = True
+            except TelegramError as e:
+                if e.partly_sent:
+                    again = [{**x, "text": e.rest}]
+                elif e.code not in (400, 403):
+                    raise
+            db.set_kv(REST, [*again, *(y for y in db.get_kv(REST) or [] if y != x)] or None)
+            if arrived and x.get("asked"):
+                day = dt.date.fromisoformat(x["day"])
+                fresh = [y for y in self.unanswered(day) if y.key in x["asked"]]
+                await self.asked(client, x["chat"], fresh, day)
 
     def quiet(self, chat_id: int, text: str) -> None:
         """A line the chat never reads (a reminder set, moved or cancelled): kept in the chat's
@@ -1035,6 +1087,10 @@ class Bot:
                 await self.accept_waiting(client)
             except Exception as e:  # noqa: BLE001
                 log.warning("accepting what waited failed: %s", safe(e))
+            try:
+                await self.send_rest(client)
+            except Exception as e:  # noqa: BLE001
+                log.warning("sending the rest of a reminder failed: %s", safe(e))
             try:
                 await self.tick_reminders(client)
             except Exception as e:  # noqa: BLE001
@@ -1812,6 +1868,8 @@ class Bot:
         reply, deferred, again, failed = None, False, False, False
         rewrite = chat_id in self.again  # this turn rewrites an answer that was not sent
         self.again.discard(chat_id)
+        unmade = self.unmade.pop(chat_id, None)  # why the last answer's change was not made
+        recorded = self.recorded.pop(chat_id, {})
         typer = None
         try:
             # lines without a mention only (bot.answer_scope all): the answer is often nothing, so
@@ -1886,7 +1944,9 @@ class Bot:
                 "conversation": conv.get("id"),
                 "rules": self.rules(),
                 "context": facts,
-                "new": _messages(fresh, unmarked) + ([_unsent(fresh)] if rewrite else []),
+                "new": _messages(fresh, unmarked)
+                + ([_unsent(fresh)] if rewrite else [])
+                + ([_unsent(fresh, UNMADE.format(why=unmade))] if unmade else []),
                 "history": _messages([r for r in rows if r not in fresh], unmarked),
                 "files": await asyncio.to_thread(_files, data.root),
                 "attachments": attachments,
@@ -1947,6 +2007,8 @@ class Bot:
                     self.again.add(chat_id)
                 elif reply is not None and missed:  # the next turn sends them, at the head
                     self.queues[chat_id] = [*missed, *self.queues.get(chat_id, [])]
+            if unmade and (deferred or again):  # that turn still has to hear why
+                self.unmade[chat_id], self.recorded[chat_id] = unmade, recorded
             if failed:
                 self.hold(chat_id, [*items, *turn_state.pulled])
             self.running.pop(chat_id, None)
@@ -1970,11 +2032,37 @@ class Bot:
         # a turn only the bot asked itself (a step not done, the weekly review, the plan check, a
         # follow-up): nobody asked for anything, so it fixes only the days ahead (AUTO_KEYS)
         automatic = all(i.auto or i.review or i.followup for i in covered)
+        silent = all(i.silent for i in covered)  # the fix the chat never hears of (fix_quietly)
+
+        def write_again(why: str) -> list[Item]:
+            """The answer tells of a change that was not made, so nothing of it goes out: the same
+            messages go again at once, told why. Once in a row (unmade)."""
+            conv_ = {"id": reply.conversation, "seen": seen, "done": sorted(done)}
+            db.set_kv(key, conv_ if reply.conversation else None)
+            with self.qlock:
+                self.queues[chat_id] = [*covered, *self.queues.get(chat_id, [])]
+            self.unmade[chat_id] = why
+            log.info("an answer whose change was not made is written again")
+            return AGAIN
+
+        left_out = ""  # what an automatic turn may not change, said when it wrote it twice
         if automatic and isinstance(change, dict):
-            dropped = sorted(k for k in change if k not in AUTO_KEYS)
+            dropped = {k: v for k, v in change.items() if k not in (*AUTO_KEYS, "asked")}
             if dropped:
-                log.info("an automatic turn's change block left out: %s", dropped)
+                log.info("an automatic turn's change block left out: %s", sorted(dropped))
+                if not silent and not unmade:
+                    return write_again(AUTO_WHY.format(keys=", ".join(sorted(dropped))))
+                left_out = changes.unsaved(dropped, data, self.t) or self.t("change_part_unnamed")
             change = {k: v for k, v in change.items() if k in AUTO_KEYS} or None
+        if recorded and isinstance(change, dict) and isinstance(change.get("tasks"), dict):
+            # told again by the second try: a button tapped since then is newer, and stays
+            tapped = {k for k, v in recorded.items() if tasklist.state(db, k) != v}
+            tasks = {k: v for k, v in change["tasks"].items() if k not in tapped}
+            change = {**change, "tasks": tasks}
+            if not tasks:
+                del change["tasks"]
+            if not any(k != "asked" for k in change):
+                change = None
         # a change and a proposal wait for the person whose request they answer
         decider, clear = self.decider(covered, whose)
         text, acts = gestures.extract(text, data.settings.bot.photo_hosts, self.t("file_name"))
@@ -1984,8 +2072,7 @@ class Bot:
         listed = reply.reminders or listed
         acted = acts["react"] or acts["sticker"] or acts["photos"] or acts["documents"]
         followup = all(i.followup for i in covered)
-        # the fix the chat never hears of (fix_quietly): no gesture, nothing that waits for a tap
-        silent = all(i.silent for i in covered)
+        # a quiet fix: no gesture, nothing that waits for a tap
         if silent and (acted or reply.proposals or offered):
             log.info("a quiet fix's gestures, choices and proposals left out")
             acts = {**acts, "react": None, "sticker": None, "photos": [], "documents": []}
@@ -2039,13 +2126,28 @@ class Bot:
         if silent and change is not None and not now:  # a tap would tell the chat: not made
             log.info("a quiet fix's change that waits for a tap left out")
             change = None
+        refusal: dict = {}  # filled when the app did not make the change (refused)
         if isinstance(change, dict) and not now and change.get("tasks"):
             # what the household said happened is a fact, never a decision waiting for a tap: it
             # is recorded now, and only the rest of the change waits
             told = {"asked": True, "tasks": change["tasks"]}
             change = {k: v for k, v in change.items() if k != "tasks"} or None
-            item = {"change": told, "asker": decider.who, "chat": chat_id}
-            tail.append(await self.apply(item, asked=True))
+            item = {"change": told, "asker": decider.who, "chat": chat_id, "refusal": refusal}
+            item["reminders"] = bool(listed)
+            line = await self.apply(item, asked=True)
+            if refusal and text and not (silent or unmade or refusal.get("final")):
+                return write_again(refusal["why"])
+            tail.append(line)
+        if isinstance(change, dict) and not now and not followup:
+            # a change that waits for a yes and can never be made: refused before the answer goes,
+            # like one made at once, never in a message after it
+            unfit = self.unfit(change, decider.who, own)
+            if unfit and text and not unmade and (own or decider.who):
+                if tail:
+                    self.recorded[chat_id] = told["tasks"]
+                self.refused({"change": change, "chat": chat_id}, unfit)
+                return write_again(unfit + (f". Only this was made: {tail[0]}" if tail else ""))
+            now = bool(unfit)
         # reviewed once sent, against the problems there before it changed anything. The answer
         # of a turn only the bot asked itself (a follow-up included) is never reviewed: automatic
         # turns never chain
@@ -2059,13 +2161,15 @@ class Bot:
             # copy first, and a change that would leave the week worse is not made (pre_check)
             held = await self.pre_check(chat_id, change, offering)
             if held:
-                # only the menu waits: the pantry still goes, and so do the cancels of stale
-                # reminders; the new reminders may be written for the menu that is not made, so
+                # only the menu waits: the pantry still goes, and so do the cancels of an answer
+                # with no new reminder; the new reminders may be written for the menu that is not made, so
                 # the follow-up is told to list again the ones still needed. The answer's own
                 # words tell of the change as made: the held line says it instead
                 change = {k: v for k, v in change.items() if k not in ("plan", "asked")}
                 change = {**change, "asked": True} if change else None
-                listed, offering = [r for r in listed if "cancel" in r], []
+                # a cancel may be the old half of a new one that is not set: it waits with it
+                lost = {"refused": True} if offering else {}
+                listed, offering = [{**r, **lost} for r in listed if "cancel" in r], []
                 text = ""
                 # never told: the AI hears it, and a quiet fix tries again, told what held this
                 # one, until one goes through or FIX_TRIES are held in a row
@@ -2085,16 +2189,31 @@ class Bot:
                 offered=offering,
                 quiet=automatic,
                 silent=silent,
+                refusal=refusal,
+                reminders=bool(listed),
             )
+            if refusal and not (silent or unmade or refusal.get("final")) and text:
+                return write_again(refusal["why"])
             if automatic and made and isinstance(change, dict) and change.get("plan"):
                 # its judgment: the plan check of the changed plan, at the next tick
                 db.set_kv(verifier.PLAN_RETRY, True)
+        if (refusal or left_out) and not silent:
+            # written again and still not made: the answer's words tell of it as made, so only the
+            # app's line of what was not saved goes out
+            text, offered, acted = "", None, None
+            lost = self.t("change_part_reminders") if listed and not refusal.get("named") else ""
+            if left_out or lost:
+                what = ", ".join(x for x in (left_out, lost) if x)
+                tail.append(self.t("change_not_saved", what=what))
+        if refusal or (left_out and not silent):  # an answer nobody saw sets and cancels nothing
+            listed, check = [], False
         items: list[dict] = []
         cancels: list = []  # what a change that waits for a yes cancels, once it is made
         if listed:
             if not made or (change is not None and not now):
                 if change is not None and not now:
-                    cancels = [r["cancel"] for r in listed if "cancel" in r]
+                    items = self._offered(offering, covered[-1].who)
+                    cancels = self._sound_cancels(listed, items)
                 listed = [r for r in listed if "cancel" not in r]
             items = await self.settle_reminders(
                 client,
@@ -2108,9 +2227,15 @@ class Bot:
                 automatic=automatic,
             )
         if silent:  # what the app made goes to the AI only; the chat reads only the AI's question
-            # only a line that asks goes out: the rest would tell of the fix
-            asks = [x for x in text.splitlines() if _asks(x)]
-            told = [x for x in text.splitlines() if x.strip() and not _asks(x)]
+            # only a line that asks goes out, or one that says what someone asked for cannot be done
+            # (context.NOT_DONE): the rest would tell of the fix
+            lines = [x.strip() for x in text.splitlines() if x.strip()]
+            asks = [
+                x.removeprefix(context.NOT_DONE).strip()
+                for x in lines
+                if _asks(x) or x.startswith(context.NOT_DONE)
+            ]
+            told = [x for x in lines if not (_asks(x) or x.startswith(context.NOT_DONE))]
             tail = [*(["\n".join(told)] if told else []), *tail]
             text = "\n".join(asks)
             if tail:
@@ -2368,7 +2493,8 @@ class Bot:
         said = (
             "Your last menu change was NOT made: checked on a copy before making it, it adds these "
             "problems to the week. Make a change that fixes what you wanted without them. The new "
-            "reminders of that answer were not set either: list again the ones still needed."
+            "reminders of that answer were not set either: list again the ones still needed. A "
+            "reminder it cancelled beside a new one is still set: cancel it again if it is wrong."
         )
         return [said, *problems]
 
@@ -2800,6 +2926,17 @@ class Bot:
         return incoming
 
     # ------------------------------------------------------------- settings changes
+    def unfit(self, change: dict, asker: str | None, own: bool) -> str | None:
+        """Why the app would refuse a change that waits for a yes, before it is shown; None when
+        it can be shown."""
+        if asker is None and not own:
+            return "members only"
+        try:
+            proposal = changes.parse(change, self.data, asker)
+        except changes.ChangeError as e:
+            return str(e)
+        return UNREADABLE if self.describe(proposal, {"change": change}) is None else None
+
     async def propose(
         self,
         client,
@@ -2814,6 +2951,8 @@ class Bot:
         offered: list[dict] | tuple = (),
         quiet: bool = False,
         silent: bool = False,
+        refusal: dict | None = None,
+        reminders: bool = False,
     ) -> bool:
         """Make a change the person asked for at once; show one the AI came up with on its own and
         wait for a yes from the person it answered. In the bot's own turn (the morning plan check:
@@ -2824,7 +2963,9 @@ class Bot:
         that answer still waiting for the same yes (changes.merge) instead of replacing it.
         offered: the reminders the same answer offers, which the checkup counts as set. quiet: the
         bot's own turn, whose change nobody asked for: one that cannot be made is told only to the
-        AI, never to the chat. True when the change is made now."""
+        AI, never to the chat. refusal: filled with why the app did not make it (refused), `final`
+        when writing it again would not help. reminders: the answer sets or cancels some, which
+        fall with a change that is not made (not_saved). True when the change is made now."""
         t = self.t
         own = asker is None and user_id is None and chat_id < 0
         if merge and isinstance(change, dict):
@@ -2835,6 +2976,8 @@ class Bot:
                 change = changes.merge(waiting[-1]["change"], change)
                 cancels = [*waiting[-1].get("cancels", []), *(cancels or [])]
         pending = {"change": change, "asker": asker, "chat": chat_id}
+        if refusal is not None:
+            pending |= {"refusal": refusal, "reminders": reminders}
 
         async def say(text: str) -> None:
             if tail is None:
@@ -2846,6 +2989,7 @@ class Bot:
             await say(self.refused(pending, change))
             return False
         if asker is None and not own:
+            pending.get("refusal", {}).update(why="members only", final=True)
             await say(t("change_members_only"))
             return False
         try:
@@ -2862,7 +3006,7 @@ class Bot:
             before = await self.problem_keys(offered)
             line = await self.apply(item, asked=True)
             # the bot's own turn making its change at once: a refusal is the AI's to hear only
-            if item.get("applied") or not (quiet and self.direct):
+            if item.get("applied") or item.get("half") or not (quiet and self.direct):
                 await say(line)
             if item.get("applied"):
                 # a change still waiting for a yes on what this one just set is outdated now,
@@ -3413,7 +3557,34 @@ class Bot:
         """Make a change and say what came of it, in one line naming what it touched and the page
         that shows it (changes.summary), never the values. Settings and recipes are one git commit
         in the data repo; menu changes are written under state/. asked: nobody saw the change yet;
-        the field by field lines go into the commit either way."""
+        the field by field lines go into the commit either way. One change at a time, from its
+        first check to its last write: another one in between would make half of it wrong. A stop
+        waits for it too: a commit goes on in its thread, so the rest of the change must follow."""
+        work = asyncio.create_task(self._apply(pending, asked))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.wait([work])
+            if pending.get("chat") is not None and not work.cancelled() and not work.exception():
+                self.quiet(pending["chat"], work.result())  # nobody is left to say it
+            raise
+
+    async def _apply(self, pending: dict, asked: bool) -> str:
+        async with self.writing:
+            return await self._make(pending, asked)
+
+    def _store(self, proposal: changes.Proposal, who: str | None) -> None:
+        """The pantry and what was done of a step, in the database: all of it or none."""
+        db = self.state.db
+        with db.whole():
+            if proposal.pantry:
+                pantry.correct(self.data, db, proposal.pantry)
+            # what someone said in words of a step, as its buttons would store it
+            for key, state in proposal.tasks.items():
+                db.mark_task(key, state, who)
+        self.close_sessions(list(proposal.tasks), who)
+
+    async def _make(self, pending: dict, asked: bool) -> str:
         t = self.t
         try:
             # the data may have moved on since the proposal
@@ -3437,7 +3608,18 @@ class Bot:
             gone = sorted(set(proposal.tasks) - known)
             if gone:
                 return self.refused(pending, f"no task {', '.join(gone)}; use the keys under Tasks")
-        out, sha = [], None
+        out, sha, fresh = [], None, True
+
+        def half(made: changes.Proposal, *left: str) -> str:
+            """Only part of the change was saved before the rest broke: says which part is in and
+            which is not. Never tried again: a second try would make the first part twice."""
+            pending.get("refusal", {}).update(why="only part was saved", final=True)
+            pending["half"] = True
+            rest = {k: v for k, v in pending["change"].items() if k in left}
+            done = changes.summary(made, self.data, t)
+            return "\n".join([done, *out, self.not_saved(pending, rest)])
+
+        author = pending.get("author", "person")
         retired = changes.retired(proposal, self.data)
         if (
             proposal.edits
@@ -3449,6 +3631,8 @@ class Bot:
             token = os.environ.get("SMP_GIT_WRITE_TOKEN", "")
             if not token:
                 by_hand = t("change_manual") + "\n\n" + "\n".join(changes.manual(proposal))
+                # nothing the AI writes again would save it: only the lines to copy go out
+                pending.get("refusal", {}).update(why="no token to save files", final=True)
                 # what is at home of a food the data does not have yet waits for that food: its
                 # lot would belong to no ingredient
                 later = [iid for iid in proposal.pantry if iid in proposal.ingredients]
@@ -3456,6 +3640,10 @@ class Bot:
                     names = ", ".join(proposal.ingredients[i].get("name") or i for i in later)
                     by_hand += "\n\n" + t("change_manual_pantry", foods=names)
                     proposal.pantry = {k: v for k, v in proposal.pantry.items() if k not in later}
+                # what is told as done below is only what the app can save without the token
+                proposal = replace(
+                    proposal, edits=[], recipe=None, recipes={}, notes=[], ingredients={}
+                )
                 if not (proposal.plan or proposal.pantry or proposal.tasks):
                     return by_hand
                 out.append(by_hand)
@@ -3470,24 +3658,40 @@ class Bot:
                     f"chat: {subject[:120]}\n\nAsked by {pending.get('name', '?')} in the chat"
                     f"{how}.\n\n" + "\n".join(saved) + "\n"
                 )
+                rehearsal = None
+                if proposal.plan:  # all or nothing: the menu is written after the commit
+                    rehearsal = partial(
+                        changes.rehearse, self.data, proposal, self.state.today(), author
+                    )
                 try:
-                    async with self.writing:
-                        sha = await asyncio.to_thread(
-                            changes.apply, self.data.root, proposal, message, token
-                        )
+                    sha = await asyncio.to_thread(
+                        changes.apply, self.data.root, proposal, message, token, rehearsal
+                    )
+                    try:
                         await asyncio.to_thread(self.state.reload)
+                    except Exception as e:  # noqa: BLE001  saved all the same: the next sync loads it
+                        log.warning("reload after a saved change failed: %s", safe(e))
+                        fresh = False
                 except changes.ChangeError as e:
                     log.warning("settings change failed: %s", e)
+                    if isinstance(e, changes.GitError):  # no other change would go through either
+                        pending.get("refusal", {})["final"] = True
                     return self.refused(pending, e, saving=True)
                 except Exception as e:  # noqa: BLE001
                     log.warning("settings change failed: %s", safe(e))
+                    pending.get("refusal", {})["final"] = True  # broken, not refused: no second try
                     return self.refused(pending, type(e).__name__, saving=True)
                 log.info("change saved as %s", sha)
         if retired and sha:
             # the recipe left a meal: the days already planned from tomorrow on lose it too
             try:
                 start = self.state.today() + dt.timedelta(days=1)
-                n = await asyncio.to_thread(menu.retire, self.data, retired, start)
+                # on data that could not be read again, the menu would be drawn as before the change
+                n = (
+                    await asyncio.to_thread(menu.retire, self.data, retired, start)
+                    if fresh
+                    else None
+                )
             except Exception as e:  # noqa: BLE001  the recipe is saved; the plan keeps it for now
                 log.warning("replacing a retired recipe failed: %s", safe(e))
                 n = None
@@ -3495,26 +3699,32 @@ class Bot:
                 out.append(t("recipe_replan_failed"))
             elif n:
                 out.append(t("recipe_replanned", n=n))
+        if proposal.plan and not fresh:
+            return half(replace(proposal, plan=[], pantry={}, tasks={}), *AUTO_KEYS)
         if proposal.plan:
             try:
-                async with self.writing:
-                    await asyncio.to_thread(
-                        menu.apply,
-                        self.data,
-                        proposal.plan,
-                        self.state.today(),
-                        pending.get("author", "person"),
-                    )
-            except menu.MenuError as e:
-                return "\n".join([*out, self.refused(pending, e)])
+                await asyncio.to_thread(
+                    menu.apply, self.data, proposal.plan, self.state.today(), author
+                )
             except Exception as e:  # noqa: BLE001
-                log.warning("menu change failed: %s", safe(e))
-                return "\n".join([*out, self.refused(pending, type(e).__name__, saving=True)])
-        if proposal.pantry:  # the database, like the menu: no token needed
-            await asyncio.to_thread(pantry.correct, self.data, self.state.db, proposal.pantry)
-        if proposal.tasks:  # what someone said in words of a step, as its buttons would store it
-            for key, state in proposal.tasks.items():
-                self.state.db.mark_task(key, state, pending.get("asker"))
+                known = isinstance(e, menu.MenuError)
+                if not known:
+                    log.warning("menu change failed: %s", safe(e))
+                    pending.get("refusal", {})["final"] = True
+                line = self.refused(pending, e if known else type(e).__name__, saving=not known)
+                if sha:  # the files are saved all the same: say so, and what was not
+                    return half(replace(proposal, plan=[], pantry={}, tasks={}), *AUTO_KEYS)
+                return "\n".join([*out, line])
+        try:
+            if proposal.pantry or proposal.tasks:  # like the menu: no token needed
+                await asyncio.to_thread(self._store, proposal, pending.get("asker"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("saving the pantry or a step failed: %s", safe(e))
+            pending.get("refusal", {})["final"] = True
+            line = self.refused(pending, type(e).__name__, saving=True)
+            if sha or proposal.plan:
+                return half(replace(proposal, pantry={}, tasks={}), "pantry", "tasks")
+            return "\n".join([*out, line])
         if sha or proposal.plan or proposal.pantry or proposal.tasks:
             done = changes.summary(proposal, self.data, t)
             link = self.change_link(proposal)
@@ -3546,13 +3756,31 @@ class Bot:
 
     def refused(self, pending: dict, error, saving: bool = False) -> str:
         """What the chat reads when a change could not be made: a plain line in the household's
-        language. The reason (often the app's own words, in English) goes only to the AI, through
-        the chat's record, so it can fix the change in the next answer."""
+        language, naming what was not saved. The reason (often the app's own words, in English)
+        goes only to the AI, through the chat's record, so it can fix the change in the next
+        answer."""
         chat = pending.get("chat")
         if chat is not None:
-            self.state.db.add_chat(chat, "assistant", None, f"[the change was refused: {error}]")
+            also = "; nor were its reminders set or cancelled" if pending.get("reminders") else ""
+            note = f"[the change was refused: {error}{also}]"
+            self.state.db.add_chat(chat, "assistant", None, note)
         log.info("change refused: %s", error)
-        return self.t("change_failed" if saving else "change_invalid")
+        if "refusal" in pending:
+            pending["refusal"]["why"] = str(error)
+        line = self.t("change_failed" if saving else "change_invalid")
+        what = self.not_saved(pending, pending.get("change"))
+        return f"{what} {line}" if what else line
+
+    def not_saved(self, pending: dict, raw) -> str:
+        """The line that names what was not saved of a change block; "" when nothing of it can be
+        named. The answer's reminders fall with it: they were written for a change nobody made."""
+        what = changes.unsaved(raw, self.data, self.t)
+        if pending.get("reminders"):
+            what = ", ".join(
+                [what or self.t("change_part_unnamed"), self.t("change_part_reminders")]
+            )
+            pending.get("refusal", {})["named"] = True
+        return self.t("change_not_saved", what=what) if what else ""
 
     # ------------------------------------------------------------- proposals
     async def offer(self, client, chat_id, reply_to, asker, user_id, proposal: dict) -> None:
@@ -3835,6 +4063,8 @@ class Bot:
             with self.qlock:
                 self.queues.pop(chat_id, None)
                 self.queued(chat_id)
+            self.unmade.pop(chat_id, None)
+            self.recorded.pop(chat_id, None)
             self.again.discard(chat_id)
         if conv.get("id"):
             try:
@@ -4100,7 +4330,11 @@ class Bot:
             return r.text.format(names=names, today=t.date(day))
         if r.kind in ("shopping", "defrost"):  # the day's tasks (tasks.py), as the pages list them
             kind = "shop" if r.kind == "shopping" else "defrost"
-            said = [x.text for x in self.kitchen_tasks(day, day) if x.kind == kind]
+            said = [
+                x.text
+                for x in tasklist.still_open(self.state.db, self.kitchen_tasks(day, day))
+                if x.kind == kind
+            ]
             return "\n".join(dict.fromkeys(said)) or None
         if r.kind == "batch":
             return self.batch_message(day)
@@ -4115,8 +4349,10 @@ class Bot:
             if not rid or rid not in data.recipes:
                 return None
             rec = data.recipes[rid]
-            where = ""
+            where, cook = "", ""
             if r.meal == "lunch":
+                cook = tasklist.unconfirmed_cook(db, Plans(data), d)
+            if r.meal == "lunch" and cook != tasklist.NOT_DONE and not rec.has("out"):
                 gap = (day - d.lunch_cook).days
                 where = (
                     t("lunch_fresh")
@@ -4132,8 +4368,9 @@ class Bot:
                 dish=self.recipe_url(rid, day, rec.name),
                 where=where,
             )
-            if r.meal == "lunch" and tasklist.unconfirmed_cook(db, Plans(data), d):
-                text += "\n" + t("reminder_if_cooked", date=t.date(d.lunch_cook))
+            text = text.rstrip()  # no word of where it comes from: a dinner, a lunch not cooked
+            if cook:
+                text += "\n" + tasklist.cook_note(t, cook, d.lunch_cook)
             return text + (f"\n▶ {rec.video}" if rec.video else "")
         if r.kind == "pills_lunch":
             todo = []
@@ -4155,10 +4392,10 @@ class Bot:
         return tasklist.tasks_for(self.data, self.state.db, first, last, bot=self)
 
     def batch_message(self, day: dt.date) -> str | None:
-        """The evening batch reminder, from the day's tasks: today's afternoon session and
+        """The evening batch reminder, from the day's tasks (batch_jobs: nothing already answered,
+        nor a dish the chat's own reminders have someone cook): today's afternoon session and
         tomorrow morning's (a session cooked the morning a lunch is eaten is said the evening
-        before, or nobody hears of it; not when the chat already set its own reminder about it for
-        that evening), the dried pulses to leave in water tonight and what to take out of the
+        before, or nobody hears of it), the dried pulses to leave in water tonight and what to take out of the
         freezer for tomorrow, even when today is paused."""
         t = self.t
         tomorrow = day + dt.timedelta(days=1)
@@ -4166,14 +4403,14 @@ class Bot:
         said = []
         for x in jobs:
             if x.key == f"cook:{day.isoformat()}:pm":
-                url = self.link(t("link_sheet"), f"/batch?d={day.isoformat()}")
+                url = self.link(t("link_sheet"), tasklist.session_path(day, False))
                 said.append(t("reminder_batch", dishes=x.line, url=url))
             if x.key == f"cook:{tomorrow.isoformat()}:am":
-                url = self.link(t("link_sheet"), f"/batch?d={tomorrow.isoformat()}")
+                url = self.link(t("link_sheet"), tasklist.session_path(tomorrow, True))
                 key = "reminder_batch_morning" if x.at == MORNING else "reminder_batch_from"
                 said.append(t(key, time=x.at, dishes=x.line, url=url))
         tonight = [x for x in jobs if x.day == day and x.source == "auto"]
-        soaks = [x.line for x in tonight if x.kind == "soak"]
+        soaks = [x.line for x in jobs if x.kind == "soak"]
         if soaks:
             url = self.link(t("link_sheet"), f"/batch?d={tomorrow.isoformat()}")
             said.append(t("reminder_soak", items="\n".join(soaks), url=url))
@@ -4184,21 +4421,102 @@ class Bot:
         return "\n\n".join(said) or None
 
     def batch_jobs(self, day: dt.date) -> list[tasklist.Task]:
-        """The tasks the evening batch reminder says (batch_message), in its order."""
+        """The tasks the evening batch reminder says (batch_message), in its order, as they stand
+        now: a session done, called off or already said by the chat's reminders is not said again,
+        and nothing is soaked for it (still_open)."""
         tomorrow = day + dt.timedelta(days=1)
-        jobs = self.kitchen_tasks(day, tomorrow)
-        out = [x for x in jobs if x.key == f"cook:{day.isoformat()}:pm"]
-        out += [
-            x
-            for x in jobs
-            if x.key == f"cook:{tomorrow.isoformat()}:am" and not self._session_reminded(x, day)
-        ]
+        jobs = tasklist.still_open(self.state.db, self.kitchen_tasks(day, tomorrow))
+        cooks = [next((x for x in jobs if x.key == k), None) for k in self.evening_sessions(day)]
+        out = [left for x in cooks if x and (left := self.left_to_say(x, day))]
         tonight = [x for x in jobs if x.day == day and x.source == "auto"]
-        return (
-            out
-            + [x for x in tonight if x.kind == "soak"]
-            + [x for x in tonight if x.kind == "thaw"]
+        return out + [x for k in ("soak", "thaw") for x in tonight if x.kind == k]
+
+    @staticmethod
+    def evening_sessions(day: dt.date) -> tuple[str, str]:
+        """The sessions the evening of `day` announces: its own and the next morning's."""
+        return tasklist.session_key(day, False), tasklist.session_key(
+            day + dt.timedelta(days=1), True
         )
+
+    def left_to_say(self, cook: tasklist.Task, day: dt.date) -> tasklist.Task | None:
+        """A session without the dishes the chat's own reminders of that afternoon or evening
+        already have someone cook (tasks.told): moved to another hour in the chat, or started, it
+        is not announced a second time. One marked not done has nobody cook it. Nor the dishes
+        someone answered for already. None when nothing is left."""
+        rows = self.chat_rows_of(day)
+        said = self.state.db.task_states([f"r:{r['id']}" for r in rows])
+        rows = [r for r in rows if said.get(f"r:{r['id']}") != tasklist.NOT_DONE]
+        own = {rid: tasklist.dish_key(cook.key, rid) for rid, _ in cook.dishes}
+        answered = self.state.db.task_states(own.values())
+        gone = {rid for rid, k in own.items() if k in answered}
+        return self.without(cook, gone | set(tasklist.told(cook, rows)))
+
+    def without(self, cook: tasklist.Task, gone: set[str]) -> tasklist.Task | None:
+        """A session without those dishes: its buttons answer only for the ones left, since the
+        message says nothing of the others. None when none is left."""
+        if not gone & {rid for rid, _ in cook.dishes}:
+            return cook
+        for s, sheet in session_sheets(self.data, self.state.db, Plans(self.data), cook.day):
+            if tasklist.session_key(s.date, s.morning) == cook.key:
+                cooks = {rid for rid, _ in cook.dishes} - gone
+                left = [b for b in sheet if b.recipe.id in cooks]
+                keys = dict.fromkeys(tasklist.dish_key(cook.key, b.recipe.id) for b in left)
+                part = tasklist.cook_task(self.data, s, left, self)
+                return replace(part, keys=tuple(keys)) if left else None
+        return cook
+
+    def chat_rows_of(self, day: dt.date) -> list[dict]:
+        """The household chat's reminders of that afternoon and evening, sent or still to come:
+        the ones that can take the place of what the evening message announces."""
+        db, noon = self.state.db, dt.datetime.combine(day, dt.time(12, 0), self._zone())
+        end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(0, 0), self._zone())
+        rows = [*db.reminders(self.chat_id), *db.reminders(self.chat_id, "sent")]
+        return [r for r in rows if noon.timestamp() <= r["at"] < end.timestamp()]
+
+    def close_sessions(self, keys: list[str], who) -> None:
+        """What an answer about a dish (its chat reminder, or its part of a session) says of its
+        session, when the evening message left it out for that reminder (left_to_say: that
+        evening's session, or the next morning's): with every dish cooked the session is done; and
+        one of them not done after all, or its answer taken back, takes that back, for that dish
+        only, so the morning asks."""
+        db, zone, days = self.state.db, self._zone(), set()
+        for k in keys:
+            if k.startswith("r:") and k[2:].isdigit() and (r := db.reminder(int(k[2:]))):
+                days.add(dt.datetime.fromtimestamp(r["at"], zone).date())
+            elif k.startswith("cook:") and k.count(":") == 3:
+                _, day, when, _ = k.split(":")
+                days.add(dt.date.fromisoformat(day) - dt.timedelta(days=when == "am"))
+        try:
+            for day in days:
+                for x in self.kitchen_tasks(day, day + dt.timedelta(days=1)):
+                    if x.key in self.evening_sessions(day):
+                        self._close_session(x, self.chat_rows_of(day), keys, who)
+        except Exception as e:  # noqa: BLE001  a broken plan: the answers themselves are stored
+            log.warning("could not match a reminder to its session: %s", safe(e))
+
+    def _close_session(self, x: tasklist.Task, rows: list[dict], keys: list[str], who) -> None:
+        db = self.state.db
+        told = tasklist.told(x, rows)
+        mine = {rid: {tasklist.dish_key(x.key, rid)} for rid, _ in x.dishes}
+        for rid, rs in told.items():
+            mine[rid] |= {f"r:{r['id']}" for r in rs}
+        touched = {rid for rid, ks in mine.items() if ks & set(keys)}
+        if not touched:
+            return
+        states = tasklist.dish_states(db, x)
+        back = set(keys) - set(db.task_states(keys))  # answers taken back
+        undone = {r for r in touched if states[r] == tasklist.NOT_DONE or mine[r] & back}
+        if undone and tasklist.state(db, x.key) == tasklist.DONE:
+            own = db.task_states([tasklist.dish_key(x.key, rid) for rid in undone])
+            with db.whole():
+                db.mark_task(x.key, tasklist.UNKNOWN, who)  # with the answers for its single dishes
+                for key, known in own.items():  # the answer just given stays
+                    db.mark_task(key, known, who)
+                for rid, known in states.items():  # the others stay as they were
+                    if known == tasklist.DONE and rid not in undone:
+                        db.mark_task(tasklist.dish_key(x.key, rid), known, who)
+        elif not undone and set(states.values()) == {tasklist.DONE}:
+            db.mark_task(x.key, tasklist.DONE, who)
 
     def reminder_tasks(self, r, day: dt.date) -> list[tasklist.Task]:
         """The tasks a reminder of the settings says on that day, each to be marked done. A message
@@ -4224,7 +4542,13 @@ class Bot:
         if not tasklist.unconfirmed_cook(self.state.db, plans, d):
             return []
         keys = set(tasklist.session_keys(plans, d))
-        return [x for x in self.kitchen_tasks(d.lunch_cook, d.lunch_cook) if x.key in keys]
+        found = [x for x in self.kitchen_tasks(d.lunch_cook, d.lunch_cook) if x.key in keys]
+        return [y for x in found if (y := self.without(x, self.known_dishes(x) - {d.lunch}))]
+
+    def known_dishes(self, cook: tasklist.Task) -> set[str]:
+        """The dishes of a session someone answered for: nobody is asked about them again."""
+        states = tasklist.dish_states(self.state.db, cook)
+        return {rid for rid, known in states.items() if known != tasklist.UNKNOWN}
 
     def unanswered(self, day: dt.date) -> list[tasklist.Task]:
         """The tasks of the tasks.ASK_DAYS before `day` nobody marked and nobody was asked about
@@ -4235,7 +4559,20 @@ class Bot:
         found = tasklist.tracked(self.data, db, first, day - dt.timedelta(days=1), bot=self)
         said = db.task_states([x.key for x in found])
         asked = db.get_kv(TASK_ASKED) or {}
-        return [x for x in found if x.key not in said and x.key not in asked]
+        # a chat reminder to cook a dish of that day's session is the session: asked once
+        sessions = [x for x in found if x.kind == "cook" and x.source == "auto"]
+        cooks = {(x.day, *d) for x in sessions for d in x.dishes}
+        left = [
+            x
+            for x in found
+            if x.key not in said
+            and x.key not in asked
+            and not x.over
+            and not (x.source == "chat" and x.kind == "cook" and (x.day, x.recipe, x.eat) in cooks)
+        ]
+        # of a session, only the dishes nobody answered for
+        parts = [self.without(x, self.known_dishes(x)) if x in sessions else x for x in left]
+        return [x for x in parts if x]
 
     def task_what(self, x: tasklist.Task) -> str:
         """A task in one line of plain words, for the list its buttons number. Whole: the app never
@@ -4253,7 +4590,8 @@ class Bot:
         several, so the numbers on the buttons say which is which). Each task is kept under a short
         id (TASK_BUTTONS): callback data holds 64 bytes, a key may not fit. together: a step of a
         rewritten slot (once_steps) that says several reminders' steps at once, by its key: its
-        buttons mark every one of them."""
+        buttons mark every one of them. A session said without some of its dishes marks only the
+        ones it says (Task.keys), under an id of its own."""
         if not found:
             return [], []
         t, db = self.t, self.state.db
@@ -4261,13 +4599,17 @@ class Bot:
         many = len(found) > 1
         lines, rows = [], []
         for n, x in enumerate(found, 1):
-            sid = hashlib.sha256(x.key.encode()).hexdigest()[:12]
+            sid = hashlib.sha256(" ".join([x.key, *x.keys]).encode()).hexdigest()[:12]
             what = self.task_what(x)
             kept.pop(sid, None)  # the newest last, so the oldest go first
             kept[sid] = {"key": x.key, "what": what, "kind": x.kind, "day": x.day.isoformat()}
-            keys = (together or {}).get(x.key) or []
+            keys = (together or {}).get(x.key) or list(x.keys)
             if keys:
                 kept[sid]["keys"] = keys
+            # a reminder said in several steps is done when each of them is
+            parts = {k: [s for s, ks in (together or {}).items() if k in ks] for k in keys}
+            if parts := {k: v for k, v in parts.items() if len(v) > 1}:
+                kept[sid]["parts"] = parts
             pre = f"{n}. " if many else ""
             lines.append(pre + what)
             rows.append(
@@ -4288,21 +4630,6 @@ class Bot:
         self.take(chat, user, who, None, text, True, auto=True)
         self.spawn(self.drive(client, chat))
 
-    def _session_reminded(self, cook: tasklist.Task, day: dt.date) -> bool:
-        """A reminder set in the chat about one of the session's dishes (its recipe and a day it
-        is eaten), due the evening of `day`: the chat already said it."""
-        zone = self._zone()
-        start = dt.datetime.combine(day, dt.time(12, 0), zone).timestamp()
-        end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), zone).timestamp()
-        dishes = {(rid, e.isoformat()) for rid, e in cook.dishes}
-        rows = [
-            *self.state.db.reminders(self.chat_id),
-            *self.state.db.reminders(self.chat_id, "sent"),
-        ]
-        return any(
-            start <= r["at"] < end and (r.get("recipe"), r.get("date")) in dishes for r in rows
-        )
-
     def batch_text(self, data, plan, day: dt.date, session) -> str:
         """The session's dishes, one block each: servings, cooking time, lunches, split by person."""
         ids = {x.recipe for x in session.dishes}
@@ -4312,6 +4639,7 @@ class Bot:
     def sheet_text(self, sheet) -> str:
         """A batch sheet's dishes for the chat, one block each, with each recipe's page."""
         names = {p.id: p.name for p in self.data.household.people}
+        names["guests"] = self.t("guests_name")
         return "\n\n".join(
             batch_dish_text(self.t, b, names) + "\n" + self.sheet_url(b)
             if b.containers
@@ -4319,12 +4647,12 @@ class Bot:
             for b in sheet
         )
 
-    def sheet_url(self, b) -> str:
+    def sheet_url(self, b, label: str | None = None) -> str:
         """A session dish's place on the cooking sheet: the amounts for everything cooked that
         day with the steps under them. Its recipe page is sized for one meal, so from a session
         it showed other amounts than the sheet."""
         day = (b.cook or b.containers[0].eat).isoformat()
-        return self.link(self.t("link_recipe"), f"/batch?d={day}#{b.anchor}")
+        return self.link(label or self.t("link_recipe"), f"/batch?d={day}#{b.anchor}")
 
     def recipe_url(self, recipe: str, eaten, label: str | None = None) -> str:
         """The recipe's page for the day the dish is eaten, as words to tap (the dish's name, or
@@ -4345,19 +4673,13 @@ class Bot:
                 picks.append(rec.name)
                 continue
             line = f"{ICONS[meal]} {t('meal_' + meal)}: {rec.name}"
-            if meal == "lunch":
-                gap = (day - d.lunch_cook).days
-                where = (
-                    t("lunch_fresh")
-                    if gap == 0
-                    else t(
-                        "lunch_fridge" if gap <= rec.fridge_days else "lunch_freezer",
-                        date=t.date(d.lunch_cook),
-                    )
-                )
-                line += f" · {where.lower()}"
-                if tasklist.unconfirmed_cook(self.state.db, Plans(data), d):
-                    line += "\n" + t("reminder_if_cooked", date=t.date(d.lunch_cook))
+            if meal == "lunch" and not rec.has("out"):
+                from .portions import lunch_status
+
+                plans = Plans(data)
+                line += f" · {lunch_status(data, self.state.db, plans, d, t)[1]}"
+                if cook := tasklist.unconfirmed_cook(self.state.db, plans, d):
+                    line += "\n" + tasklist.cook_note(t, cook, d.lunch_cook)
             lines.append(line)
         if picks:
             lines.append(f"{ICONS['nibble']} {t('nibble_title')}: {', '.join(picks)}")
@@ -4409,8 +4731,7 @@ class Bot:
                     said.append(text)
                     own |= {x.key: x for x in self.reminder_tasks(r, day)}
             own = list(own.values())
-            marked = self.state.db.task_states([x.key for x in own])
-            own = [x for x in own if x.key not in marked]
+            own = tasklist.still_open(self.state.db, own)
             # the chat's own reminders due within MERGE_S go in the same message
             h, m = (int(x) for x in at.split(":"))
             start = dt.datetime.combine(day, dt.time(h, m), now.tzinfo).timestamp()
@@ -4420,10 +4741,19 @@ class Bot:
             once = await self.live_once(client, once)
             # the morning's day message asks about what nobody marked in the last days
             fresh = self.unanswered(day) if any(r.kind == "day" for r in rs) else []
-            ask = [x for x in fresh if x.key not in {y.key for y in own}]
+            # each says its day: its words are of then («Tonight, leave to soak»)
+            ask = [
+                replace(x, text=self.t("task_ask_day", date=self.t.date(x.day), what=x.text))
+                for x in fresh
+                if x.key not in {y.key for y in own}
+            ]
             steps, texts, together, dropped = self.once_steps(once, now.timestamp())
             lines, rows = self.task_buttons(own + steps + ask, together)
-            if own and len(lines) > 1:
+            # a lunch carries the buttons of its whole session: its other dishes are said too
+            more = any(r.kind != "batch" for r in rs) and any(
+                x.kind == "cook" and len({rid for rid, _ in x.dishes}) > 1 for x in own
+            )
+            if own and (len(lines) > 1 or more):
                 said.append("\n".join(lines[: len(own)]))
             if once:
                 names = self.once_names(once)
@@ -4443,7 +4773,10 @@ class Bot:
             if said:
                 more = {"buttons": rows} if rows else {}
                 try:
-                    complete = await self._send_notice(client, chat, "\n\n".join(said), **more)
+                    keep = {"asked": [x.key for x in fresh], "day": day.isoformat()}
+                    complete = await self._send_notice(
+                        client, chat, "\n\n".join(said), keep=keep, **more
+                    )
                 except TelegramError as e:
                     if e.code in (400, 403):  # the folded ones fail with it, like on their own
                         for r in once:
@@ -4452,9 +4785,13 @@ class Bot:
             self.settle_slot(once, dropped)  # only after Telegram took it
             for r in rs:
                 self.state.db.mark_sent(r.id, day, at)
-            if fresh and complete:  # the buttons are under the last chunk
-                self.mark_asked(fresh, day)
-                await self.reorganise_unanswered(client, chat, fresh, day)
+            if fresh and complete:  # else once its rest arrives (send_rest)
+                await self.asked(client, chat, fresh, day)
+
+    async def asked(self, client, chat, fresh: list[tasklist.Task], day: dt.date) -> None:
+        """The morning's question is in the chat, buttons and all."""
+        self.mark_asked(fresh, day)
+        await self.reorganise_unanswered(client, chat, fresh, day)
 
     async def reorganise_unanswered(self, client, chat, fresh: list[tasklist.Task], day) -> None:
         """A turn about the steps just asked about, only those a dish still to come counts on
@@ -4553,23 +4890,32 @@ class Bot:
     def _person(self, pid) -> str | None:
         return pid if pid in {p.id for p in self.data.household.people} else None
 
-    def _remind_for(self, pid) -> str | None:
-        """Who a reminder set from the chat is for: bot.reminders_for when set, whoever asked."""
-        return self._person(self.data.settings.bot.reminders_for) or self._person(pid)
+    def _remind_for(self, named, asker=None) -> str | None:
+        """Who a reminder set from the chat is for: the person it names, else bot.reminders_for
+        (the one who cooks) when set, whoever asked, else the one who asked."""
+        cook = self.data.settings.bot.reminders_for
+        return self._person(named) or self._person(cook) or self._person(asker)
 
     def _offered(self, listed: list[dict], who) -> list[dict]:
         """The reminders an answer listed that can be kept: a time still to come, within
-        REMIND_DAYS, for a person of the household (the person answered when it names nobody)."""
+        REMIND_DAYS, for a person of the household (_remind_for; default: it named nobody)."""
         zone, now, out = self._zone(), time.time(), []
         for r in listed:
             try:
                 at = dt.datetime.strptime(r["when"], "%Y-%m-%d %H:%M").replace(tzinfo=zone)
             except (KeyError, TypeError, ValueError):
+                log.warning("a reminder of an answer was not kept: its time cannot be read")
                 continue
             if not now + 60 <= at.timestamp() <= now + REMIND_DAYS * 86400:
+                log.warning(
+                    "a reminder of an answer was not kept: %s is past or too far", r["when"]
+                )
                 continue
-            person = self._remind_for(self._person(r.get("person")) or who)
-            item = {"at": at.timestamp(), "text": r["text"], "person": person, "done": None}
+            person = self._remind_for(r.get("person"), who)
+            text = self._plain_ids(r["text"])
+            item = {"at": at.timestamp(), "text": text, "person": person, "done": None}
+            if not self._person(r.get("person")):
+                item["default"] = True
             if r.get("set"):
                 item["set"] = True
             if r.get("recipe") and self._links(r["recipe"], r.get("date")):
@@ -4578,6 +4924,41 @@ class Bot:
                     item["kind"] = r["kind"]
             out.append(item)
         return out
+
+    def _plain_ids(self, text: str) -> str:
+        """A reminder's words without the recipe ids the AI copied from its data: the household
+        reads the dish's name. One in brackets goes, the words before it say the dish."""
+
+        def name(m: re.Match) -> str:
+            rec = self.data.recipes.get(m["id"])
+            if rec is None:
+                return m[0]
+            return "" if m["open"] and m["close"] else m[0].replace(m["id"], rec.name)
+
+        return _RECIPE_ID.sub(name, text).strip() or text
+
+    def _sound_cancels(self, listed: list[dict], items: list[dict]) -> list[int]:
+        """The ids of the reminders an answer cancels that may go. When one of its new reminders
+        could not be read or kept (`items` are the ones that were), it may be the one that takes a
+        cancelled one's place, and the step would be lost: then only a cancel whose step a kept one
+        clearly says again goes (_again; each takes the place of one), and the rest stay."""
+        cancels = [r for r in listed if "cancel" in r]
+        ids = [int(r["cancel"]) for r in cancels]
+        if len(items) == len(listed) - len(cancels) and not any(r.get("refused") for r in cancels):
+            return ids
+        sound, free = [], list(items)
+        for rid in ids:
+            old = self.state.db.reminder(rid)
+            new = next((r for r in free if old and self._again(old, r, True)), None)
+            if new is not None:
+                free = [r for r in free if r is not new]
+                sound.append(rid)
+        if len(sound) < len(ids):
+            log.warning(
+                "reminders %s stay: a new reminder listed with their cancel was not kept",
+                sorted(set(ids) - set(sound)),
+            )
+        return sound
 
     def _links(self, recipe: str, date) -> bool:
         """A dish link the menu backs: that recipe on that day. A wrong one is dropped, so the
@@ -4686,6 +5067,7 @@ class Bot:
         """Cancel the ones the answer cancels (only this chat's) and set the ones the person asked
         for ("set") at once, saying both in one message, or in `tail` (the answer's message).
         fixes: the bot's follow-up, which cancels any of the chat's reminders its answer made wrong.
+        A cancel stays undone when a new reminder of the answer could not be set (_sound_cancels).
         A cancelled reminder listed again at the same time for the same dish is the same step in
         other words: it keeps its place with the new words (reword), never cancelled and offered
         again. auto: a turn nobody asked for: the new words wait for a tap on the offer, and the
@@ -4700,63 +5082,84 @@ class Bot:
         # a member's tap would: it moves or cancels a step anyone set, never adds a second beside it
         member = fixes or (self.direct and uid is None) or self.person_of(uid or 0) is not None
         items = self._offered(offering, covered[-1].who if covered else None)
-        cancels = [r["cancel"] for r in listed if "cancel" in r]
-        cancels, items, said = self.reword(chat_id, cancels, items, uid, member, auto)
-        done += said
-        done += self.cancel_reminders(chat_id, cancels, uid, member)
-        if self.direct:  # nothing is offered: each one is set now, as a tap on «here» sets it
-            done += self.move_same_steps(chat_id, items, uid, member)
-            for r in items:
-                r["set"] = True
-            # an offer still open in the chat is retired: nothing waits for a tap any more
-            offers = self._offers()
-            open_ = [o for o in offers if o.get("chat") == chat_id]
-            if open_:
-                self.state.db.set_kv(REMIND, [o for o in offers if o not in open_] or None)
-                for o in open_:
-                    await self.retire_offer(client, o)
-        for r in [r for r in items if r.get("set")] if uid or self.direct else []:
-            met = self.near_reminder(chat_id, r["at"], r["text"])
-            if met and met[0] == "same":  # already set: not stored twice
-                done.append(t("remind_same", time=met[1], text=r["text"]))
-                continue
-            db.add_reminder(
-                chat_id,
-                r["person"],
-                r["at"],
-                r["text"],
-                uid,
-                r.get("recipe"),
-                r.get("date"),
-                r.get("kind"),
-            )
-            done.append(t("remind_set_log", when=self._when(r["at"]), text=r["text"]))
-            if met:
-                done[-1] += " " + t("remind_joined", time=met[1])
+        open_: list[dict] = []
+        # together or not at all: a cancelled step is never lost because its new one did not go in
+        with db.whole():
+            cancels = self._sound_cancels(listed, items)
+            cancels, items, said = self.reword(chat_id, cancels, items, uid, member, auto)
+            done += said
+            mine = {r["id"]: r for r in db.reminders(chat_id)}
+            old = [mine[rid] for rid in cancels if rid in mine]
+            done += self.cancel_reminders(chat_id, cancels, uid, member)
+            if self.direct:  # nothing is offered: each one is set now, as a tap on «here» sets it
+                gone = [r for r in old if (db.reminder(r["id"]) or r)["state"] == "cancelled"]
+                done += self.move_same_steps(chat_id, items, uid, member, gone)
+                for r in items:
+                    r["set"] = True
+                # an offer still open in the chat is retired: nothing waits for a tap any more
+                offers = self._offers()
+                open_ = [o for o in offers if o.get("chat") == chat_id]
+                if open_:
+                    self.state.db.set_kv(REMIND, [o for o in offers if o not in open_] or None)
+            for r in [r for r in items if r.get("set")] if uid or self.direct else []:
+                met = self.near_reminder(chat_id, r["at"], r["text"], r["person"], r)
+                if met and met[0] == "same":  # already set: not stored twice
+                    done.append(t("remind_same", time=met[1], text=r["text"]))
+                    continue
+                db.add_reminder(
+                    chat_id,
+                    r["person"],
+                    r["at"],
+                    r["text"],
+                    uid,
+                    r.get("recipe"),
+                    r.get("date"),
+                    r.get("kind"),
+                )
+                done.append(t("remind_set_log", when=self._when(r["at"]), text=r["text"]))
+                if met:
+                    done[-1] += " " + t("remind_joined", time=met[1])
+        for o in open_:
+            await self.retire_offer(client, o)
         if done:  # not said in the chat: only the AI's memory hears it
             self.quiet(chat_id, "\n".join(done))
             await self.checkup(client, chat_id, before, reply_to, tail, offering, not automatic)
         return [r for r in items if not ((uid or self.direct) and r.get("set"))]
 
-    def move_same_steps(self, chat_id: int, items: list[dict], uid, member: bool) -> list[str]:
-        """bot.ask_first off: a listed reminder for a step the chat already has pending (the same
-        dish, day and kind, or the same words: _same_step) moves that one to its time and words
-        instead of a second one beside it. Takes those out of `items`; what it says of each."""
+    def move_same_steps(
+        self, chat_id: int, items: list[dict], uid, member: bool, gone: list[dict] | tuple = ()
+    ) -> list[str]:
+        """bot.ask_first off: a listed reminder that is one the chat already has pending at
+        another time (_moves) moves that one, the nearest in time, instead of a second one beside
+        it; in doubt both stay. gone: the ones the same answer cancelled; a listed reminder that
+        takes the place of one of those moves no other. Takes the moved ones out of `items`; what
+        it says of each."""
         db, said, taken = self.state.db, [], set()
+        cancelled = {o["id"] for o in gone}
         for r in list(items):
-            old = next(
-                (
-                    o
-                    for o in db.reminders(chat_id)
-                    if o["id"] not in taken and (member or uid == o["by"]) and self._same_step(o, r)
-                ),
-                None,
-            )
-            if old is None:
+            found = [
+                o
+                for o in [*db.reminders(chat_id), *gone]
+                if o["id"] not in taken
+                and (member or uid == o["by"])
+                and self._moves(o, r, o["id"] in cancelled)
+            ]
+            if not found:
                 continue
+
+            def rank(o: dict, r: dict = r) -> tuple:
+                away = abs(o["at"] - r["at"])
+                return away >= 60, o["id"] not in cancelled, away
+
+            old = min(found, key=rank)
             taken.add(old["id"])
+            if r.get("default") and self._person(old["person"]):
+                r["person"] = old["person"]  # it says no one else: it stays theirs
+            if old["id"] in cancelled:
+                continue
             items.remove(r)
-            if abs(old["at"] - r["at"]) < 60 and _same_words(old["text"]) == _same_words(r["text"]):
+            same = _same_words(old["text"]) == _same_words(r["text"])
+            if same and abs(old["at"] - r["at"]) < 60 and old["person"] == r["person"]:
                 at = dt.datetime.fromtimestamp(old["at"], self._zone())
                 said.append(self.t("remind_same", time=f"{at:%H:%M}", text=r["text"]))
                 continue
@@ -4796,7 +5199,8 @@ class Bot:
             new.get("recipe"),
             new.get("date"),
         ) == (old.get("recipe"), old.get("date"))
-        return abs(new["at"] - old["at"]) < 60 and new["person"] == old["person"] and same_dish
+        theirs = new.get("default") or new["person"] == old["person"]
+        return abs(new["at"] - old["at"]) < 60 and bool(theirs) and same_dish
 
     def cancel_reminders(self, chat_id: int, ids: list, uid, member: bool) -> list[str]:
         """Cancel these reminders of this chat; what it says of each one cancelled. The /reminders
@@ -4834,7 +5238,7 @@ class Bot:
         older offer's buttons go (its message too when it was a message of its own), so two offers
         never say different things at once; the new answer lists again what still holds.
         correction: the offer of a follow-up, which lists only what it corrects. The older offers
-        keep what nobody tapped yet; only a step it lists again gives way (_same_step), and an
+        keep what nobody tapped yet; only a step it clearly lists again gives way (_again), and an
         older offer left with nothing open goes."""
         people = self.data.settings.bot.people
         persons = list(dict.fromkeys(r["person"] for r in items if r["person"]))
@@ -4852,12 +5256,18 @@ class Bot:
         old = [o for o in live if o.get("chat") == chat_id]
         stay, edited = [], []
         if correction:
-            for o in old:
-                gone = [
+            given = []  # what each corrected step takes the place of: the nearest one, no other
+            for n in items:
+                open_ = [
                     r
+                    for o in old
                     for r in o.get("items") or []
-                    if not r.get("done") and any(self._same_step(r, n) for n in items)
+                    if not r.get("done") and not any(r is x for x in given) and self._again(r, n)
                 ]
+                if open_:
+                    given.append(min(open_, key=lambda r, n=n: abs(r["at"] - n["at"])))
+            for o in old:
+                gone = [r for r in o.get("items") or [] if any(r is x for x in given)]
                 for r in gone:
                     r["done"] = "replaced"
                 if any(not r.get("done") for r in o.get("items") or []):
@@ -4884,6 +5294,31 @@ class Bot:
             return " ".join(str(r.get("text") or "").lower().split())
 
         return words(a) == words(b)
+
+    @staticmethod
+    def _again(old: dict, new: dict, cancelled: bool = False) -> bool:
+        """Clearly one step listed again: the same words, whatever clock time they say, and no other
+        dish, day or kind. One dish has several steps of a kind (boil the potatoes, brown the top),
+        so other words are another step. At the very same minute other amounts are the same one
+        corrected, when the answer cancelled the old one or both are a step of a dish: but never
+        there in mg or ml, which can be another dose of a medicine, whatever it is linked to."""
+        skip = _CLOCK
+        if abs(old["at"] - new["at"]) < 60:
+            food = old.get("kind") and new.get("kind")
+            skip = _AMOUNT if cancelled else _FOOD if food else _CLOCK
+        words = [_same_words(skip.sub(" ", str(r.get("text") or ""))) for r in (old, new)]
+        return words[0] == words[1] and not _other_dish(old, new)
+
+    def _moves(self, old: dict, new: dict, cancelled: bool) -> bool:
+        """A new reminder that is an older one at another time: a pending one only when it is
+        clearly listed again (_again); one the answer cancelled, when it is for the same dish, day
+        and kind (_same_step). On the same day, but for a soak or a thaw, which happens once: a
+        dish's tray is made ready the night before and baked the next day."""
+        zone = self._zone()
+        days = {dt.datetime.fromtimestamp(r["at"], zone).date() for r in (old, new)}
+        once = new.get("recipe") and new.get("kind") in (*doctor.SOAKS, "thaw")
+        same = self._again(old, new) or (cancelled and self._same_step(old, new))
+        return same and bool(once or len(days) == 1)
 
     async def retire_offer(self, client, offer: dict) -> None:
         """A replaced offer leaves the chat: a message of its own is deleted, an answer that
@@ -4962,7 +5397,10 @@ class Bot:
                 await self.rekey(client, chat["id"], offer["msg"], self._remind_rows(key, items))
                 self.state.db.add_chat(chat["id"], "assistant", None, line)  # the AI hears it
                 return
-        met = self.near_reminder(chat["id"], item["at"], item["text"]) if c == "h" else None
+        person = self._remind_for(item["person"], who)
+        met = None
+        if c == "h":
+            met = self.near_reminder(chat["id"], item["at"], item["text"], person, item)
         said = t("remind_set", when=when) if c == "h" else None
         if met and met[0] == "same":
             said = t("remind_same", time=met[1], text=item["text"])
@@ -4973,7 +5411,6 @@ class Bot:
         if met and met[0] == "same":  # already set: not stored twice, and the AI hears it
             self.state.db.add_chat(chat["id"], "assistant", None, said)
         elif c == "h":
-            person = self._remind_for(item["person"] or who)
             line = t("remind_set_log", when=when, text=item["text"])
             if met:
                 line += " " + t("remind_joined", time=met[1])
@@ -5030,7 +5467,7 @@ class Bot:
         if not live and not any(waiting.values()):
             return
         before = await self.problem_keys()
-        refusal = {t("change_invalid"), t("change_failed")}
+        refusal = (t("change_invalid"), t("change_failed"))
         said: dict[int, list[str]] = {}
         # chats where only reminders were set: nothing to say there, still checked
         quiet: set[int] = set()
@@ -5050,7 +5487,7 @@ class Bot:
                     gone = self.cancel_reminders(chat, item["cancels"], None, True)
                     if gone:
                         self.quiet(chat, "\n".join(gone))
-                elif not item.get("applied") and line in refusal:
+                elif not item.get("applied") and line.endswith(refusal):
                     line = t("auto_accept_dropped")
                 label = t("auto_accept_label") if item.get("applied") else None
                 await self.unbutton(client, chat, item.get("msg"), label)
@@ -5094,10 +5531,10 @@ class Bot:
             old = db.reminder(int(r["replaces"]))
             if old and old["chat"] == chat and db.reword_reminder(old["id"], r):
                 return self.t("remind_reworded", when=when, text=r["text"])
-        met = self.near_reminder(chat, r["at"], r["text"])
+        person = self._remind_for(r["person"])
+        met = self.near_reminder(chat, r["at"], r["text"], person, r)
         if met and met[0] == "same":
             return self.t("remind_same", time=met[1], text=r["text"])
-        person = self._remind_for(r["person"])
         db.add_reminder(
             chat, person, r["at"], r["text"], None, r.get("recipe"), r.get("date"), r.get("kind")
         )
@@ -5140,7 +5577,7 @@ class Bot:
                     [f"⏰ {names}".rstrip()] + [f"{n}. {x}" for n, x in enumerate(texts, 1)]
                 )
             try:
-                await self._send_notice(client, first["chat"], text, buttons=rows)
+                await self._send_notice(client, first["chat"], text, keep={}, buttons=rows)
             except TelegramError as e:
                 if e.code in (400, 403):
                     log.warning("a reminder could not be posted: %s", safe(e))
@@ -5178,12 +5615,15 @@ class Bot:
     ) -> tuple[list[tasklist.Task], list[str], dict[str, list[str]], list[dict]]:
         """What a slot of the chat's reminders says: its steps as tasks (for the buttons), each
         step's line, the reminders each step marks (task_buttons' together) and the ones it drops.
-        Without a rewrite for exactly these reminders (SLOTS, prepare_slots), one step each, as
-        they were set."""
+        Without a rewrite made from exactly these reminders and the state as it is now (SLOTS,
+        prepare_slots), one step each, as they were set."""
         kept = (self.state.db.get_kv(SLOTS) or {}).get(_slot_key(rs))
-        if not kept:
+        made_from = self.slot_from(rs) if kept else ""
+        if not made_from or kept.get("from") != made_from:
             return self.once_tasks(rs), [self.once_line(r, now) for r in rs], {}, []
         byid, slot = {r["id"]: r for r in rs}, _slot_key(rs)
+        # a reminder said in several steps: its one dish may be any of theirs, so none takes it
+        times = Counter(i for step in kept["steps"] for i in set(step["ids"]))
         found, texts, together = [], [], {}
         for n, step in enumerate(kept["steps"]):
             mine = [byid[i] for i in step["ids"] if i in byid]
@@ -5199,16 +5639,14 @@ class Bot:
             first = min(r["at"] for r in mine)
             if now - first > LATE_S:
                 text += "\n" + self.t("reminder_late", when=self._when(first))
-            dishes = list(
-                dict.fromkeys(
-                    (r["recipe"], r["date"])
-                    for r in mine
-                    if r.get("recipe") in self.data.recipes and r.get("date")
-                )
-            )
+            tagged = [r for r in mine if r.get("recipe") and r.get("date")]
+            kinds = {(r["recipe"], r["date"]): r.get("kind") for r in tagged}
+            own = [(r["recipe"], r["date"]) for r in tagged if times[r["id"]] == 1]
+            dishes = [tuple(x) for x in step.get("dishes", own)]  # []: about no dish
+            dishes = [x for x in dict.fromkeys(dishes) if x[0] in self.data.recipes]
             for rid, day in dishes:  # by name when the step is about more than one
                 name = self.data.recipes[rid].name if len(dishes) > 1 else None
-                text += "\n" + self.recipe_url(rid, day, name)
+                text += "\n" + self.dish_url(rid, day, mine[0]["at"], kinds.get((rid, day)), name)
             texts.append(text)
         if not found:  # a rewrite that says nothing of them: as they were set
             return self.once_tasks(rs), [self.once_line(r, now) for r in rs], {}, []
@@ -5276,29 +5714,35 @@ class Bot:
         """Each message of the chat's reminders due within SLOT_AHEAD_S (upcoming_slots),
         rewritten as one consistent message from the state as it is now (rewrite_slot), when it
         needs it: more than one reminder (different answers wrote them, so they can repeat and
-        contradict each other), or one the state puts in doubt (slot_doubts). Kept in SLOTS for
-        exactly those reminders, so a slot that changed since goes out as it was set; tried once
-        per slot, with what is left of the time before it goes out."""
+        contradict each other), or one the state puts in doubt (slot_doubts). Kept in SLOTS with
+        what it was made from (slot_from): when a reminder's words, the menu, a task's answer or
+        the pantry change after it, the slot is written again from the new state (SLOT_TRIES at
+        most) with what is left of the time before it goes out, or goes out as it was set."""
         if self.data.settings.llm.provider == "none":
             return
         db = self.state.db
         for at, near in self.upcoming_slots(time.time() + SLOT_AHEAD_S):
             rs = [r for r in near if not self._stale(r)]
-            key = _slot_key(rs)
-            if not rs or key in (db.get_kv(SLOTS) or {}) or key in self.slot_tried:
+            if not rs:
+                continue
+            key, tried = _slot_key(rs), self.slot_tried.setdefault(_slot_key(rs), [])
+            # read before the rewrite: a change while the AI writes makes it one of the old state
+            made_from = await asyncio.to_thread(self.slot_from, rs)
+            kept = (db.get_kv(SLOTS) or {}).get(key) or {}
+            if made_from in (*tried, kept.get("from")) or len(tried) >= SLOT_TRIES:
                 continue
             try:
                 doubts = await asyncio.to_thread(self.slot_doubts, rs)
             except Exception as e:  # noqa: BLE001  this slot goes out as it was set; the rest go on
                 log.warning("could not check a slot of reminders: %s", safe(e))
-                self.slot_tried.add(key)
+                tried.append(made_from)
                 continue
             if len(rs) < 2 and not doubts:
                 continue
             left = at - time.time() - SLOT_MARGIN_S
             if left < SLOT_MIN_S:  # it would not land before the message leaves
                 continue
-            self.slot_tried.add(key)
+            tried.append(made_from)
             made = await self.rewrite_slot(rs, doubts, left)
             if made is None:
                 continue
@@ -5308,7 +5752,7 @@ class Bot:
                 for k, v in (db.get_kv(SLOTS) or {}).items()
                 if now - v.get("ts", 0) <= SLOT_KEEP_S
             }
-            db.set_kv(SLOTS, kept | {key: made | {"ts": now}})
+            db.set_kv(SLOTS, kept | {key: made | {"ts": now, "from": made_from}})
 
     def _stale(self, r: dict) -> bool:
         try:
@@ -5402,15 +5846,16 @@ class Bot:
         if made is None:
             log.warning("a slot's rewrite was not usable; it goes out as it was set")
         else:
+            for step in made["steps"]:  # only dishes the menu has on that day
+                if "dishes" in step:
+                    step["dishes"] = [x for x in step["dishes"] if self._links(*x)]
             log.info("a slot of %d reminders rewritten as %d steps", len(rs), len(made["steps"]))
         return made
 
     def slot_facts(self, rs: list[dict], doubts: list[str]) -> str:
         """The slot and the state the rewrite reads: the reminders, what the app found against
         them, the menu, every task around it with its state, and the pantry."""
-        data, db, zone = self.data, self.state.db, self._zone()
-        today = self.state.today()
-        day = dt.datetime.fromtimestamp(rs[0]["at"], zone).date()
+        zone = self._zone()
         now = dt.datetime.now(zone)
         out = [
             f"Now: {WEEKDAYS[now.weekday()]} {now:%Y-%m-%d %H:%M}.",
@@ -5425,16 +5870,35 @@ class Bot:
             out.append("\n## What the app found against them (certain)")
             out += [f"- {x}" for x in doubts]
         out += self.slot_chat(rs)
-        out += verifier.doctor_menu(data, self.t, today)
-        out += tasklist.tasks_now(
+        out += self.slot_state(rs)
+        return "\n".join(out)
+
+    def slot_state(self, rs: list[dict]) -> list[str]:
+        """The state a slot's rewrite reads: the menu, every task around it with its answer, and
+        the pantry."""
+        data, db, today = self.data, self.state.db, self.state.today()
+        day = dt.datetime.fromtimestamp(rs[0]["at"], self._zone()).date()
+        tasks = tasklist.tasks_now(
             data,
             db,
             day - dt.timedelta(days=doctor.REMINDER_LEAD_DAYS),
             day + dt.timedelta(1),
-            said=False,  # slot_chat above has the chat since the reminders were set
+            said=False,  # slot_chat has the chat since the reminders were set
         )
-        out += context.pantry_now(data, db, today)
-        return "\n".join(out)
+        menu = verifier.doctor_menu(data, self.t, today)
+        return [*menu, *tasks, *context.pantry_now(data, db, today)]
+
+    def slot_from(self, rs: list[dict]) -> str:
+        """What a slot's rewrite is made from, as a short hash: the reminders as they are set and
+        the state (slot_state). "" when it cannot be read, which no rewrite counts as made from."""
+        fields = ("id", "at", "text", "person", "recipe", "date", "kind")
+        try:
+            rows = [[r.get(k) for k in fields] for r in sorted(rs, key=lambda r: r["id"])]
+            said = json.dumps([rows, self.slot_state(rs)], default=str)
+        except Exception as e:  # noqa: BLE001  the slot goes out as it was set
+            log.warning("could not read the state of a slot: %s", safe(e))
+            return ""
+        return hashlib.sha256(said.encode()).hexdigest()[:16]
 
     def slot_chat(self, rs: list[dict]) -> list[str]:
         """What the slot's chat said after its first reminder was set (the last SLOT_CHAT_N): a
@@ -5493,17 +5957,61 @@ class Bot:
         if now - r["at"] > LATE_S:
             text += "\n" + self.t("reminder_late", when=self._when(r["at"]))
         if r.get("recipe") in self.data.recipes and r.get("date"):
-            text += "\n" + self.recipe_url(r["recipe"], r["date"])
+            text += "\n" + self.dish_url(
+                r["recipe"], r["date"], r["at"], r.get("kind"), said=r["text"]
+            )
         return text
 
-    def near_reminder(self, chat_id: int, at: float, text: str) -> tuple[str, str] | None:
+    def dish_url(
+        self, recipe: str, eaten: str, at: float, kind=None, label=None, said: str = ""
+    ) -> str:
+        """Where a chat reminder's dish opens: a soak or a cook of a dish a session cooks, on that
+        session's sheet, which has the amounts for all of it (sheet_url); anything else, a thaw or
+        the meal itself, on its recipe page, sized for that meal. said: the text of a reminder that
+        may tell of the whole session: naming two of its dishes, it opens the session."""
+        page = self.recipe_url(recipe, eaten, label)
+        if kind not in (None, "note", "cook", *doctor.SOAKS):
+            return page
+        try:
+            plans, eat = Plans(self.data), dt.date.fromisoformat(eaten)
+            on, db = dt.datetime.fromtimestamp(at, self._zone()).date(), self.state.db
+            for s, sheet in session_sheets(self.data, db, plans, on) if said else []:
+                if len(tasklist.named(self.data, said, [b.recipe.id for b in sheet])) > 1:
+                    path = tasklist.session_path(s.date, s.morning)
+                    return self.link(self.t("link_sheet"), path)
+            day = plans.day(eat)
+            if day is None or day.lunch != recipe:
+                return page
+            if kind not in doctor.SOAKS and on >= eat and on != day.lunch_cook:
+                return page
+            for _, sheet in session_sheets(self.data, db, plans, day.lunch_cook):
+                for b in sheet:
+                    if b.recipe.id == recipe and eat in [c.eat for c in b.containers]:
+                        return self.sheet_url(b, label)
+        except Exception as e:  # noqa: BLE001  a broken plan must not hold a reminder back
+            log.warning("could not find a reminder's dish on the sheet: %s", safe(e))
+        return page
+
+    def near_reminder(
+        self,
+        chat_id: int,
+        at: float,
+        text: str,
+        person: str | None = None,
+        dish: dict | None = None,
+    ) -> tuple[str, str] | None:
         """What a reminder about to be set at `at` meets: ("same", HH:MM) when the chat already
-        has one that says the same within MERGE_S, ("join", HH:MM) when it goes out with another
+        has one that says the same to the same person within MERGE_S, and not of another dish than
+        `dish` (the new reminder with its link), ("join", HH:MM) when it goes out with another
         (one of the chat's, or the app's own message of that time), None when alone."""
         zone, key = self._zone(), _same_words(text)
-        near = [r for r in self.state.db.reminders(chat_id) if abs(r["at"] - at) <= MERGE_S]
-        for r in near:
-            if _same_words(r["text"]) == key:
+        db = self.state.db
+        near = [r for r in db.reminders(chat_id) if abs(r["at"] - at) <= MERGE_S]
+        # one that went out early, with another, is said already though its time is to come
+        early = [r for r in db.reminders(chat_id, "sent") if r["at"] > time.time()]
+        for r in [*near, *(r for r in early if abs(r["at"] - at) <= MERGE_S)]:
+            theirs = person in (None, self._remind_for(r["person"]))
+            if _same_words(r["text"]) == key and theirs and not _other_dish(r, dish or {}):
                 return "same", f"{dt.datetime.fromtimestamp(r['at'], zone):%H:%M}"
         if near:
             r = min(near, key=lambda r: abs(r["at"] - at))
@@ -5840,9 +6348,20 @@ class Bot:
             await self.toast(client, query, t("task_not_yours"))
             return
         state = tasklist.DONE if choice == "y" else tasklist.NOT_DONE
-        marks = [db.mark_task(k, state, who) for k in keys]  # every reminder the step says
-        before = marks[0]
+        parts = item.get("parts") or {}
+        before = db.mark_task(item["key"], state, who) if parts else None
+        for n, k in enumerate(keys):  # every reminder the step says
+            whole = state
+            if k in parts:  # said in other steps too: what they come to together
+                said = db.task_states(parts[k])
+                whole = tasklist.together(said, parts[k])
+                if whole == tasklist.UNKNOWN and before != tasklist.NOT_DONE:
+                    continue  # nothing to take back
+            old = db.mark_task(k, whole, who)
+            if not parts and n == 0:
+                before = old
         label = t("task_marked_done" if state == tasklist.DONE else "task_marked_not_done")
+        self.close_sessions(keys, who)
         await self.toast(client, query, label)
         rows = []
         for row in (message.get("reply_markup") or {}).get("inline_keyboard") or []:
@@ -5988,9 +6507,20 @@ UNSENT = (
 )
 
 
-def _unsent(fresh: list[dict]) -> dict:
+# the same, for an answer whose change the app did not make
+UNMADE = (
+    "(bot) Your last answer was never sent: its change was not made ({why}). "
+    "Nobody saw it. Answer again now, in one message. Send a change that fits that reason, "
+    "or another way to do what they asked, or none. Nor was any reminder of that answer set or "
+    "cancelled: list again every one that still applies. Say in plain words what could not be saved, and "
+    "never that something is noted, saved or changed unless the change block of this answer does it."
+)
+AUTO_WHY = "nobody asked for this turn, so its change block takes only plan, pantry and tasks, never {keys}"
+
+
+def _unsent(fresh: list[dict], text: str = UNSENT) -> dict:
     """The line that tells a turn it rewrites an answer the chat never saw."""
-    return {"role": "user", "content": UNSENT, "ids": [], "ts": fresh[-1]["ts"] if fresh else None}
+    return {"role": "user", "content": text, "ids": [], "ts": fresh[-1]["ts"] if fresh else None}
 
 
 def _slot_key(rs: list[dict]) -> str:
@@ -6025,7 +6555,11 @@ def _slot_answer(raw: str, ids: set[int]) -> dict | None:
         mine = _slot_ids(x.get("ids"), ids)
         if not mine:
             return None
-        steps.append({"text": str(x["text"]).strip(), "ids": mine})
+        step = {"text": str(x["text"]).strip(), "ids": mine}
+        if isinstance(x.get("dishes"), list):
+            found = (SLOT_DISH.fullmatch(str(d).strip()) for d in x["dishes"])
+            step["dishes"] = [list(m.groups()) for m in found if m]
+        steps.append(step)
         said |= set(mine)
     dropped = _slot_ids(got.get("dropped"), ids)
     if dropped is None:
@@ -6035,11 +6569,17 @@ def _slot_answer(raw: str, ids: set[int]) -> dict | None:
     return {"steps": steps, "dropped": dropped}
 
 
-def _same_words(text: str) -> str:
-    """A reminder's words without case, accents, punctuation or spacing, to tell a repeat."""
-    plain = unicodedata.normalize("NFKD", str(text or "").casefold())
-    plain = "".join(c for c in plain if not unicodedata.combining(c))
-    return " ".join(re.sub(r"[^\w]+", " ", plain).split())
+_same_words = tasklist.plain  # a reminder's words, to tell a repeat
+_CLOCK = re.compile(r"\b\d{1,2}:\d{2}\b")
+_AMOUNT, _FOOD = (
+    re.compile(rf"{_CLOCK.pattern}|\b\d+(?:[.,]\d+)?\s*(?:{units})\b", re.IGNORECASE)
+    for units in ("mg|g|gr|kg|ml|cl|dl|l|oz|lb", "g|gr|kg|cl|dl|l|oz|lb")
+)
+
+
+def _other_dish(a: dict, b: dict) -> bool:
+    """Two reminders linked to another dish, day or kind of step."""
+    return any(a.get(k) and b.get(k) and a[k] != b[k] for k in ("recipe", "date", "kind"))
 
 
 def _asks(line: str) -> bool:

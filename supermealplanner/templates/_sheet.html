@@ -1,6 +1,28 @@
+{% macro task_rows(items) %}
+<ul class="tasks">
+{% for x in items %}
+  {% set link = task_link(x) %}
+  <li><small>{{ x.at }}</small> {% if link and x.source == 'auto' and x.kind != 'thaw' %}{{ link_labels(x.text).removesuffix(link[1]) if x.kind in ('cook', 'shop') else link_labels(x.text) }}
+    {% else %}{{ x.text | links | replace('\n', '<br>') | safe }}{% endif %}
+    <small>· {{ t('status_' + states.get(x.key, 'unknown')) }}</small>
+    {% if link %}<a class="action" href="{{ link[0] }}">{{ link[1] }} ›</a>{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endmacro %}
+
+{% macro storage_note(where='') %}
+  <p class="note">{% if where %}<strong>{{ where | capitalize }}.</strong> {% endif %}{{ t('storage_override') }}</p>
+{% endmacro %}
+
+{% macro swaps(b) %}
+  {% for c in b.containers if c.swap %}<p class="note">{{ t.date(c.eat) }} · {{ c.swap }}</p>{% endfor %}
+{% endmacro %}
+
 {% macro sheet(dishes, day) %}
   {% for b in dishes %}
     <h3 id="{{ b.anchor }}">{{ b.recipe.name }} <small>{{ t('servings_one') if b.servings == 1 else t('servings', n=b.servings) }}</small></h3>
+    {{ swaps(b) }}
     <p class="sub">{{ t('batch_cook', date=t.date(b.cook), when=b.when(t)) }}<br>
     {{ batch_for_text(t, b.containers | map(attribute='eat') | list) }}<br>
     {{ t('batch_per_person', split=batch_split_text(b, names)) }}{% if b.minutes %}<br>
@@ -17,7 +39,7 @@
       {% endfor %}
     </table>
     {% if b.recipe.video %}<p><a class="video" href="{{ b.recipe.video }}" target="_blank" rel="noopener">▶ {{ t('recipe_video') }}</a></p>{% endif %}
-    {% if b.recipe.steps %}<h4>{{ t('recipe_steps') }}</h4><ol class="sheet-steps">{% for s in b.recipe.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
+    {% if b.recipe.steps %}<h4>{{ t('recipe_steps') }}</h4>{{ storage_note() }}{{ swaps(b) }}<ol class="sheet-steps">{% for s in b.recipe.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
   {% endfor %}
 {% endmacro %}
 

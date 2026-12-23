@@ -6,7 +6,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
-from contextlib import contextmanager
+import threading
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 SCHEMA = """
@@ -96,6 +97,7 @@ TASK_KEEP_DAYS = 60  # task answers older than this are forgotten
 class DB:
     def __init__(self, path: Path):
         self.path = path
+        self.open = threading.local()  # .conn: the connection of this thread's whole()
         with self.conn() as c:
             c.executescript(SCHEMA)
             cols = {r["name"] for r in c.execute("PRAGMA table_info(daily)")}
@@ -118,6 +120,9 @@ class DB:
 
     @contextmanager
     def conn(self):
+        if (c := getattr(self.open, "conn", None)) is not None:  # inside whole(): it commits
+            yield c
+            return
         c = sqlite3.connect(self.path)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys = ON")
@@ -126,6 +131,16 @@ class DB:
             c.commit()
         finally:
             c.close()
+
+    @contextmanager
+    def whole(self):
+        """Everything this thread writes inside is stored together, or none of it."""
+        with self.conn() as c:
+            self.open.conn = c
+            try:
+                yield
+            finally:
+                self.open.conn = None
 
     # weight
     def add_weight(self, person: str, day: dt.date, kg: float, source: str = "app") -> None:
@@ -376,7 +391,7 @@ class DB:
                     chat,
                     person,
                     at,
-                    text[:500],
+                    text,
                     by,
                     dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
                     recipe if recipe and date else None,
@@ -424,12 +439,12 @@ class DB:
                 cur = c.execute(
                     "UPDATE reminder SET text=?, recipe=?, date=?, kind=? "
                     "WHERE id=? AND state='pending'",
-                    (new["text"][:500], new["recipe"], new.get("date"), new.get("kind"), rid),
+                    (new["text"], new["recipe"], new.get("date"), new.get("kind"), rid),
                 )
             else:
                 cur = c.execute(
                     "UPDATE reminder SET text=? WHERE id=? AND state='pending'",
-                    (new["text"][:500], rid),
+                    (new["text"], rid),
                 )
             return cur.rowcount == 1
 
@@ -439,14 +454,15 @@ class DB:
         with self.conn() as c:
             cur = c.execute(
                 "UPDATE reminder SET at=?, person=?, text=? WHERE id=? AND state='pending'",
-                (new["at"], new.get("person"), new["text"][:500], rid),
+                (new["at"], new.get("person"), new["text"], rid),
             )
             return cur.rowcount == 1
 
     # tasks: what someone said of one (tasks.py works out the tasks themselves)
     def mark_task(self, key: str, state: str, who: str | None) -> str | None:
         """Store a task's answer, done or not_done, or unknown to take it back; a later answer
-        replaces the earlier one. Returns what it was before (None: nobody had said). Answers
+        replaces the earlier one. An answer for a whole session replaces what was said of single
+        dishes of it (tasks.dish_key). Returns what it was before (None: nobody had said). Answers
         older than TASK_KEEP_DAYS go: no check looks that far back."""
         if state not in ("done", "not_done", "unknown"):
             raise ValueError(f"{state!r} is not a task state")
@@ -461,19 +477,22 @@ class DB:
                     "DO UPDATE SET state=excluded.state, who=excluded.who, at=excluded.at",
                     (key, state, who, now.isoformat(timespec="seconds")),
                 )
+            if key.startswith("cook:"):
+                c.execute("DELETE FROM task_state WHERE key GLOB ? || ':*'", (key,))
             old = (now - dt.timedelta(days=TASK_KEEP_DAYS)).isoformat(timespec="seconds")
             c.execute("DELETE FROM task_state WHERE at < ?", (old,))
             return row["state"] if row else None
 
     def task_states(self, keys=None) -> dict[str, str]:
         """key -> done or not_done, for these keys (every answered task without them)."""
-        return {r["key"]: r["state"] for r in self._task_rows(keys)}
+        return {r["key"]: r["state"] for r in self.task_rows(keys)}
 
     def task_times(self, keys=None) -> dict[str, str]:
         """key -> when its answer was stored (ISO, UTC), for these keys."""
-        return {r["key"]: r["at"] for r in self._task_rows(keys)}
+        return {r["key"]: r["at"] for r in self.task_rows(keys)}
 
-    def _task_rows(self, keys=None) -> list:
+    def task_rows(self, keys=None) -> list:
+        """key, state and at of each answer, read at one time."""
         with self.conn() as c:
             if keys is None:
                 return c.execute("SELECT key, state, at FROM task_state").fetchall()
@@ -526,6 +545,13 @@ class DB:
             marks.pop(ingredient, None)
         self.set_kv(HAVE, dict(sorted(marks.items())))
 
+    @contextmanager
+    def tick_transaction(self):
+        """Serialize the shortage check, purchase and tick metadata across workers."""
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            yield _TickDB(c)
+
     def ticked(self, monday: dt.date) -> set[str]:
         return set(self.tick_order(monday))
 
@@ -568,19 +594,27 @@ class DB:
         week: dt.date | None = None,
         use_by: dt.date | None = None,
         frozen: bool = False,
-    ) -> None:
-        """A tick's entry replaces that week's earlier one for the ingredient. use_by: the last day
+        append: bool = False,
+    ) -> int:
+        """A top-up appends to the earlier tick, preserving each purchase date. use_by: the last day
         it is good, from its label; frozen: it is in the freezer. An entry a later 'set' of its
         ingredient replaced is dropped, and so are entries older than PANTRY_DAYS, so the table
         never grows, except those of an ingredient with one still good: a frozen one within
         FROZEN_DAYS, or one whose use_by has not passed."""
         with self.conn() as c:
-            if week is not None:
+            if append:
+                # Older versions delete all 'tick' rows on undo. Only the newest purchase
+                # may have that source. Earlier lots remain ordinary stock even on rollback.
+                c.execute(
+                    "UPDATE pantry SET source='purchase' WHERE source='tick' AND week=? AND ingredient=?",
+                    (week.isoformat(), ingredient),
+                )
+            elif week is not None:
                 c.execute(
                     "DELETE FROM pantry WHERE source='tick' AND week=? AND ingredient=?",
                     (week.isoformat(), ingredient),
                 )
-            c.execute(
+            inserted = c.execute(
                 "INSERT INTO pantry(ingredient, qty, at, source, week, use_by, frozen) "
                 "VALUES (?,?,?,?,?,?,?)",
                 (
@@ -613,12 +647,21 @@ class DB:
                 ),
             )
 
-    def drop_tick_lot(self, week: dt.date, ingredient: str) -> None:
+            return inserted.lastrowid
+
+    def drop_tick_lot(self, week: dt.date, ingredient: str) -> dt.datetime | None:
+        """Undo the last purchase only, restoring the preceding tick's time if any."""
         with self.conn() as c:
-            c.execute(
-                "DELETE FROM pantry WHERE source='tick' AND week=? AND ingredient=?",
+            rows = c.execute(
+                "SELECT id, at FROM pantry WHERE source IN ('tick','purchase') AND week=? AND ingredient=? ORDER BY id DESC LIMIT 2",
                 (week.isoformat(), ingredient),
-            )
+            ).fetchall()
+            if rows:
+                c.execute("DELETE FROM pantry WHERE id=?", (rows[0]["id"],))
+            if len(rows) > 1:
+                c.execute("UPDATE pantry SET source='tick' WHERE id=?", (rows[1]["id"],))
+                return dt.datetime.fromisoformat(rows[1]["at"])
+            return None
 
     def drop_set_at(self, ingredient: str, at: dt.datetime) -> None:
         """A new statement about an ingredient replaces one made in the same second: the parts of
@@ -829,3 +872,13 @@ class DB:
                 (key, *address, generation, now),
             )
             return row.rowcount == 1
+
+
+class _TickDB(DB):
+    """Reuse one caller-owned connection for a single shopping transaction."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def conn(self):
+        return nullcontext(self.connection)

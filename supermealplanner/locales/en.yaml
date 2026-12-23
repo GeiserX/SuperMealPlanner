@@ -224,6 +224,7 @@ change_no_words: ["no", "n", "nope", "cancel"]
 change_cancelled: Okay, nothing changed.
 change_failed: "I couldn't save the change; nothing was changed."
 change_invalid: "I couldn't make that change; nothing was changed."
+change_not_saved: "Not saved: {what}."
 change_manual: "I can't edit the settings myself here (no write access to the data repo). A person can make this change by hand:"
 change_manual_pantry: "I have not saved what is at home of {foods}: that ingredient is not in the data yet. Tell me again once it is added."
 change_members_only: Only the people of the household can change the settings.
@@ -295,6 +296,7 @@ change_plan_every_meal: every dish with it
 change_done: "✓ Done: {what}."
 change_part_recipe: "recipe «{name}»"
 change_part_recipe_new: "new recipe «{name}»"
+change_part_recipe_unnamed: a new recipe
 change_part_menu: the menu
 change_part_notes: "notes on {names}"
 change_part_ingredient: "«{name}» on the shopping list"
@@ -409,13 +411,13 @@ plan_check_new: "This chat already heard the other problems in «Problems the ap
 plan_check_heard: "This chat already heard every problem in «Problems the app found»: they are background now, so do not raise them again. Answer only what else needs an answer; if nothing does, write nothing."
 verify_who: "answer check"
 verify_turn: "[Check of your last answer, automatic: nobody wrote this] Your last answer is already in the chat. The app checked it against the rest of this week and the next and found:\n{problems}\nWhat the household said in the chat wins over this check: drop a finding it contradicts. Fix the rest now in one short follow-up message, a few lines at most: only the corrections, each in a few words, without repeating what was right or mentioning this check. A reminder that is wrong you cancel and list again with the right words and time, one per step; one that no longer applies (it counted on something that will not happen) you cancel. A menu change goes in a change block without `asked`: the person confirms it with a tap. What you cannot fix, say in one line. If nothing needs fixing after all, write nothing."
-verify_turn_direct: "[Check of your last answer, automatic: nobody wrote this] Your last answer is already in the chat. The app checked it against the rest of this week and the next and found:\n{problems}\nWhat the household said in the chat wins over this check: drop a finding it contradicts. Fix the rest now yourself; the household must not notice this fix. A reminder that is wrong you cancel and list again with the right words and time, one per step; one that no longer applies (it counted on something that will not happen) you cancel. A menu change goes in a change block: the app makes it at once. Write no words for the chat, only [no reply]. Only when a fix needs a fact no one but the household knows (how much of something is left at home) ask just that, in one short line, without mentioning this check."
+verify_turn_direct: "[Check of your last answer, automatic: nobody wrote this] Your last answer is already in the chat. The app checked it against the rest of this week and the next and found:\n{problems}\nWhat the household said in the chat wins over this check: drop a finding it contradicts. Fix the rest now yourself; the household must not notice this fix. A reminder that is wrong you cancel and list again with the right words and time, one per step; one that no longer applies (it counted on something that will not happen) you cancel. A menu change goes in a change block: the app makes it at once. Write no words for the chat, only [no reply]. When something a person asked for in the chat cannot be done after all, tell them in one line that starts with [not done]: what stays as it was and why. Only when a fix needs a fact no one but the household knows (how much of something is left at home) ask just that, in one short line, without mentioning this check."
 
 # the consistency check (doctor.py): what the app found, after a change and in the morning
 doctor_reminder_cancelled: "🗑 Reminder cancelled, the menu no longer has its dish: {when}: {text}"
 doctor_new: "⚠️ This change left something to fix: {items}."
 doctor_left: "The last automatic change left this to fix (the household was not told): {items}."
-fix_turn: "[Quiet fix, automatic: nobody wrote this] The last change to the plan left this to fix:\n{problems}\nFix it now yourself: menu changes in a change block (the app makes them at once), reminders listed as always. What the household said in the chat wins over this check: drop a problem it contradicts. The household must not notice this fix: write no words for the chat, only [no reply]. Only when a fix needs a fact no one but the household knows (how much of something is left at home) ask just that, in one short line, without mentioning this check or any problem."
+fix_turn: "[Quiet fix, automatic: nobody wrote this] The last change to the plan left this to fix:\n{problems}\nFix it now yourself: menu changes in a change block (the app makes them at once), reminders listed as always. What the household said in the chat wins over this check: drop a problem it contradicts. The household must not notice this fix: write no words for the chat, only [no reply]. When something a person asked for in the chat cannot be done after all, tell them in one line that starts with [not done]: what stays as it was and why. Only when a fix needs a fact no one but the household knows (how much of something is left at home) ask just that, in one short line, without mentioning this check or any problem."
 fix_held: "The menu change that would fix this was not made: checked first, it would leave something else wrong. The household was not told."
 fix_gave_up: "{n} quiet fixes in a row were held by the check, so the bot stopped trying for now. The household was not told."
 doctor_morning: "⚠️ The plan has something to fix:\n{items}"
@@ -457,12 +459,15 @@ task_marked_done: "✓ Done"
 task_marked_not_done: "✓ Not done"
 task_not_yours: "Only the household can answer this."
 task_ask_title: "❓ Nobody said whether these were done:"
+task_ask_day: "From {date}: {what}"
+guests_name: "guests"
 task_who: "task check"
 task_not_done_turn: "[Task not done, automatic: nobody wrote this] {name} says this was not done: «{task}» ({step}, {date}). Check what it leaves missing in the rest of this week and the next (the tasks and the problems in your data): what was not cooked, soaked, thawed or moved is not ready, and food already thawed or soaked has to be cooked in time. Propose how to reorganise the rest of the week as menu changes and reminders, without asking again what is already decided: the household confirms them with a tap. Write one short message: what changes and what each of us has to do."
 task_not_done_turn_direct: "[Task not done, automatic: nobody wrote this] {name} says this was not done: «{task}» ({step}, {date}). Check what it leaves missing in the rest of this week and the next (the tasks and the problems in your data): what was not cooked, soaked, thawed or moved is not ready, and food already thawed or soaked has to be cooked in time. Reorganise the rest of the week now with menu changes and reminders, without asking again what is already decided: the app makes them at once. Write one short message: what changed and what each of us has to do."
 task_unanswered_turn: "[Tasks not answered, automatic: nobody wrote this] Nobody said whether these steps were done: {tasks}. Until someone says so they count as not done. Ask in one short message whether they were done, and propose how to reorganise the rest of the week if they were not, as menu changes and reminders the household confirms with a tap, without asking again what is already decided."
 task_unanswered_turn_direct: "[Tasks not answered, automatic: nobody wrote this] Nobody said whether these steps were done: {tasks}. Until someone says so they count as not done. Ask in one short message whether they were done, and reorganise the rest of the week now as if they were not, with menu changes and reminders the app makes at once, without asking again what is already decided."
 reminder_if_cooked: "⚠️ Only if the cooking session of {date} was done: nobody has said so yet."
+reminder_not_cooked: "⚠️ The cooking session of {date} was not done: this dish is not cooked."
 problem_unconfirmed: "nobody has said whether the step of {date} for {dish} was done"
 task_done_after_all_turn: "[Task done after all, automatic: nobody wrote this] {name} now says this was done: «{task}» ({step}, {date}), after it was marked not done. What it makes is ready after all. Check whether what was changed for it still holds in the rest of this week and the next (a dish cooked twice, a session that is no longer needed, a reminder to cancel) and propose putting it back as menu changes and reminders the household confirms with a tap. Write one short message, or nothing to change."
 task_done_after_all_turn_direct: "[Task done after all, automatic: nobody wrote this] {name} now says this was done: «{task}» ({step}, {date}), after it was marked not done. What it makes is ready after all. Check whether what was changed for it still holds in the rest of this week and the next (a dish cooked twice, a session that is no longer needed, a reminder to cancel) and put it back now with menu changes and reminders the app makes at once. Write one short message, or nothing to change."
@@ -477,6 +482,8 @@ change_task_done: "done"
 change_task_not_done: "not done"
 change_task_unknown: "answer taken back"
 change_part_tasks: what was done
+change_part_reminders: the reminders
+change_part_unnamed: the change
 guest_intro: "Enter the password you were given to open the household plan."
 guest_password: Password
 guest_enter: Open the plan
@@ -490,3 +497,17 @@ push_toggle: Notify me
 push_denied: Allow notifications for this site in your browser settings.
 push_error: Could not change notifications. Try again.
 push_ios: On iOS or iPadOS 16.4 or later, add {app} to the Home Screen and open it there to turn on notifications.
+one_plate: "1 plate"
+plate_count: "{n:g} plates"
+whole_batch: "Whole batch"
+recipe_soak: "Soak {name}"
+recipe_ahead: "Before you start"
+recipe_cook: "Cook the batch"
+status_done: "Confirmed"
+status_unknown: "Planned"
+status_not_done: "Not done"
+storage_override: "Use the fridge or freezer shown in the plan for each container. Follow the rest of the steps as written."
+still_needed: "Still needed"
+tick_failed: "Could not save this change. Try again."
+recipe_unplanned: "Not on the menu for {date}. These are reference amounts."
+recipe_served: "See the meal for {date}"

@@ -194,6 +194,20 @@ def test_scheduler_sends_each_due_task_once_per_subscription_across_restarts(
     )
 
 
+def test_a_task_already_done_is_not_pushed(web, subscription, monkeypatch):
+    """The browser's reminder reads the same answers as the chat's message (tasks.still_open)."""
+    db = web.state.smp.db
+    _add(db, subscription, "one")
+    now = _now()
+    db.mark_task("soak:done", "done", "ana")
+    db.mark_task("soak:later", "not_done", "ana")
+    bodies = []
+    monkeypatch.setattr(push, "webpush", lambda **o: bodies.append(json.loads(o["data"])["body"]))
+    jobs = [_job("soak:done", now, "Done"), _job("soak:later", now, "Not yet")]
+    push.send_due(db, push.load_vapid(db), now, "es", lambda *_: jobs)
+    assert bodies == ["Not yet"]
+
+
 def test_scheduled_reminder_uses_the_tasks_page_text_and_time(web, subscription, monkeypatch):
     state = web.state.smp
     now = _now().astimezone(state.now().tzinfo)

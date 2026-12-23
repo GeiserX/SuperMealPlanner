@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_sheet.html" import task_rows with context %}
 {% block main %}
 <header class="bar">
   <a href="/tasks?d={{ prev }}" aria-label="previous week">‹</a>
@@ -13,7 +14,7 @@
 <section class="meal{{ ' today' if day == today }}">
   <h2><a href="/?d={{ day }}">{{ t.date(day) | capitalize }}</a></h2>
   {% if items %}
-  <ul class="tasks">{% for x in items %}<li><small>{{ x.at }}</small> {{ x.text | links | replace('\n', '<br>') | safe }}</li>{% endfor %}</ul>
+  {{ task_rows(items) }}
   {% else %}<p class="sub">{{ t('tasks_none_day') }}</p>{% endif %}
 </section>
 {% endfor %}

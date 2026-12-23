@@ -360,12 +360,11 @@ def test_a_step_listed_again_moves_its_reminder_instead_of_adding_a_second(data_
     db.set_kv(botmod.REMIND, [{**offer, "ts": time.time()}])
     cfg(
         data_dir,
-        text="Mejor antes.\n"
-        + block((early, "Sacar la cena antes", "", "", f"dish {rid} {day} thaw")),
+        text="Mejor antes.\n" + block((early, "Sacar la cena", "", "", f"dish {rid} {day} thaw")),
     )
     say(b, "@chefbot sácala antes", message_id=1)
     (r,) = db.reminders(-100)
-    assert (r["at"], r["text"]) == (early_at, "Sacar la cena antes")
+    assert (r["at"], r["text"]) == (early_at, "Sacar la cena")
     assert not b._offers()  # the open offer is retired
     assert ("deleteMessage", {"chat_id": -100, "message_id": 77}) in b.calls
 

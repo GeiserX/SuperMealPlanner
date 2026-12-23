@@ -137,7 +137,7 @@ def problems(
     out = _off_days(data, plans, today, end)
     said = db.task_states()  # db.mark_task forgets the old ones, so this stays small
     unsure: dict[str, tuple[dt.date, str, list[str]]] = {}  # task key -> (day, kind, dishes)
-    out += _lunches(data, db, plans, today, dates, said, unsure)
+    out += _lunches(data, db, plans, today, dates, unsure)
     out += _prep(data, db, plans, dates, offered)
     # a step of the last days nobody marked done counts as not made; when only that breaks a
     # chain, the problem is that nobody said, not the chain
@@ -297,10 +297,9 @@ def _lunches(
     plans: Plans,
     today: dt.date,
     dates: list[dt.date],
-    said: dict,
     unsure: dict,
 ) -> list[Problem]:
-    """said: the tasks' answers (db.task_states); unsure: where a session nobody marked goes. A
+    """unsure: where a session nobody marked goes. A
     session counts as unsure however long ago it was, while a lunch still to come counts on it:
     the containers' messages say "if" of it and carry its buttons until someone answers."""
     out = []
@@ -309,6 +308,8 @@ def _lunches(
         if day is None or day.lunch not in data.recipes:
             continue
         r, cook = data.recipes[day.lunch], day.lunch_cook
+        if r.has("out"):  # eaten out or brought by guests: nobody cooks it
+            continue
         nxt = plans.day(d + dt.timedelta(days=1)) if d + dt.timedelta(days=1) in dates else None
         if nxt and nxt.lunch == day.lunch and nxt.lunch_cook != cook:
             one = [
@@ -346,8 +347,8 @@ def _lunches(
             )
         elif cook < today:
             key = _session_key(plans, day)
-            state = said.get(key) if key else None
-            if key and state is None and not tasks.untracked(db, cook):  # nobody said
+            state = tasks.cook_state(db, plans, day)
+            if key and state == tasks.UNKNOWN and not tasks.untracked(db, cook):  # nobody said
                 unsure.setdefault(key, (cook, "cook", []))[2].append(
                     f"{r.name} [{r.id}] for {d.isoformat()}"
                 )
@@ -594,6 +595,8 @@ def _chains(
             if cook < start:
                 continue  # cooked already, or it was to be: what is past is not checked again
             soaks = [(when(x), x.kind) for x in mine if x.kind in SOAKS]
+            # the app's own, for a session that then moved (tasks.soaks_before)
+            soaks += [(when(x), x.kind) for x in auto if x.kind == "soak" and (r.id, d) in x.dishes]
 
             if any(
                 (c in by_session and (r.id, c.date().isoformat()) in soaked)  # the app's own soak

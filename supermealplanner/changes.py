@@ -45,6 +45,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,7 +57,7 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString, LiteralScalarStri
 from ruamel.yaml.util import load_yaml_guess_indent
 
 from . import menu
-from .model import Data, DataError, Ingredient, check
+from .model import Data, DataError, Ingredient, check, load
 from .pantry import Part
 
 log = logging.getLogger("supermealplanner")
@@ -111,7 +112,9 @@ INGREDIENT_FIELDS = (
 )
 NOTES_MAX = 50  # chat notes per person
 NOTE_MAX = 300  # characters in one
-INSTRUCTIONS_MAX = 4000  # characters of the assistant's own instructions a chat change may set
+# characters of the assistant's own instructions a chat change may set: every turn reads them whole,
+# so they stay a few pages. A longer text (written by hand) may still be edited, not made longer
+INSTRUCTIONS_MAX = 12_000
 LISTS_BY_ID = {"people", "reminders"}  # lists whose items are addressed by their id
 BLOCK = re.compile(r"```change[ \t]*\n(.*?)```", re.DOTALL)
 RECIPE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -124,6 +127,11 @@ GIT_LOCK = threading.Lock()  # one git command sequence at a time in the data fo
 
 class ChangeError(Exception):
     """A change that is not allowed, does not validate, or could not be saved. Safe to show."""
+
+
+class GitError(ChangeError):
+    """The data folder or its remote cannot take any change now: another one would fail too. Git's
+    own words stay in the log."""
 
 
 @dataclass
@@ -278,12 +286,10 @@ def parse(raw: dict, data: Data, asker: str | None = None) -> Proposal:
                     raise ChangeError(
                         "a new pills reminder can only be set for the person who asks"
                     )
-        if label == "instructions" and not (
-            isinstance(value, str) and len(value) <= INSTRUCTIONS_MAX
-        ):
-            raise ChangeError(
-                f"{path} must be the whole new text, at most {INSTRUCTIONS_MAX} characters"
-            )
+        if label == "instructions":
+            most = max(INSTRUCTIONS_MAX, len(data.settings.llm.instructions or ""))
+            if not (isinstance(value, str) and len(value) <= most):
+                raise ChangeError(f"{path} must be the whole new text, at most {most} characters")
         if label == "reminder" and value is not None and not isinstance(value, dict):
             raise ChangeError(f"{path} must be the reminder's fields, or null to remove it")
         if label == "reminder" and isinstance(value, dict) and "id" in value and value["id"] != arg:
@@ -677,9 +683,7 @@ def summary(p: Proposal, data: Data, t) -> str:
         line = line.removeprefix("• ")
         parts.append(line[:1].lower() + line[1:])
     for e in p.edits:
-        name = data.household.person(e.arg).name if e.label in OWN else e.arg
-        what = t(f"change_{e.label}", name=name)
-        parts.append(what[:1].lower() + what[1:])
+        parts.append(_setting(e.label, e.arg, data, t))
     people = dict.fromkeys(data.household.person(pid).name for _op, pid, _text in p.notes)
     if people:
         parts.append(t("change_part_notes", names=", ".join(people)))
@@ -690,6 +694,68 @@ def summary(p: Proposal, data: Data, t) -> str:
     if p.tasks:
         parts.append(t("change_part_tasks"))
     return t("change_done", what=", ".join(dict.fromkeys(parts)))
+
+
+def _setting(label: str, arg: str, data: Data, t) -> str:
+    """A setting's name inside a sentence: whose it is, and an occasion as a day and a meal."""
+    name = arg
+    if label in OWN:
+        name = next((p.name for p in data.household.people if p.id == arg), arg)
+    elif label == "guests":
+        day, _, meal = arg.rpartition("_")
+        try:
+            when = (
+                _field("days", [day], t) if day in WEEKDAYS else t.date(dt.date.fromisoformat(day))
+            )
+            name = f"{when}, {t(f'meal_{meal}').lower()}" if meal in MEALS else arg
+        except ValueError:  # not a day: the key as it came
+            pass
+    elif label == "batch_start":
+        name = _field("days", [arg], t)
+    what = t(f"change_{label}", name=name)
+    return what[:1].lower() + what[1:]
+
+
+def unsaved(raw, data: Data, t) -> str:
+    """What a refused change would have touched, in the household's words, for the line that says
+    it was not saved. It reads the block as the AI wrote it, since a refused one may not parse:
+    what it cannot name is left out, and "" means nothing could be named."""
+    if not isinstance(raw, dict):
+        return ""
+
+    def part(key: str) -> dict:
+        return raw[key] if isinstance(raw.get(key), dict) else {}
+
+    people = {p.id: p.name for p in data.household.people}
+    parts = []
+    recipe = part("recipe")
+    if recipe:
+        name = recipe.get("name") or recipe.get("id")
+        parts.append(
+            t("change_part_recipe_new", name=name) if name else t("change_part_recipe_unnamed")
+        )
+    for rid in part("recipes"):
+        name = data.recipes[rid].name if rid in data.recipes else rid
+        parts.append(t("change_part_recipe", name=name))
+    if raw.get("plan"):
+        parts.append(t("change_part_menu"))
+    for path in part("set"):
+        label, arg = _match(str(path)) or ("", "")
+        if label:
+            parts.append(_setting(label, arg, data, t))
+    notes = raw["notes"] if isinstance(raw.get("notes"), list) else []
+    told = [a for n in notes if isinstance(n, dict) for a in n.values() if isinstance(a, dict)]
+    names = dict.fromkeys(people[str(a["person"])] for a in told if str(a.get("person")) in people)
+    if names:
+        parts.append(t("change_part_notes", names=", ".join(names)))
+    for iid, fields in part("ingredients").items():
+        name = fields.get("name") if isinstance(fields, dict) else None
+        parts.append(t("change_part_ingredient", name=name or iid))
+    if raw.get("pantry"):
+        parts.append(t("change_part_pantry"))
+    if raw.get("tasks"):
+        parts.append(t("change_part_tasks"))
+    return ", ".join(dict.fromkeys(parts))
 
 
 def _swaps(value, data: Data, t) -> str:
@@ -991,6 +1057,42 @@ def validate(root: Path, texts: dict[str, str]) -> None:
             raise ChangeError(f"the data would not validate: {str(e)[:500]}") from None
 
 
+def stage(root: Path, copy: Path) -> None:
+    """A copy of the data folder to try a change on: the files, and of the state the menu and a
+    link to the database."""
+    shutil.copytree(root, copy, ignore=shutil.ignore_patterns(".git", "state"))
+    for name in ("plans", "menu-undo", "paused.yaml"):
+        src = root / "state" / name
+        if src.is_dir():
+            shutil.copytree(src, copy / "state" / name)
+        elif src.exists():
+            (copy / "state").mkdir(exist_ok=True)
+            shutil.copy2(src, copy / "state" / name)
+    if (db := root / "state" / "supermealplanner.db").exists():
+        # a redraw reads there what was cooked; the menu never writes to it
+        (copy / "state").mkdir(exist_ok=True)
+        (copy / "state" / db.name).symlink_to(db.resolve())
+
+
+def rehearse(data: Data, p: Proposal, today: dt.date, by: str) -> None:
+    """Make a change of files and menu together on a copy first. The files are committed before the
+    menu is written, so a menu the rules refuse would leave half of the change made. Raises
+    ChangeError with the menu's reason."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "data"
+        stage(data.root, copy)
+        for name, text in render(copy, p).items():
+            (copy / name).parent.mkdir(parents=True, exist_ok=True)
+            (copy / name).write_text(text, encoding="utf-8")
+        try:
+            sim = load(copy, health=False)
+            if gone := retired(p, data):
+                menu.retire(sim, gone, today + dt.timedelta(days=1))
+            menu.apply(sim, p.plan, today, by)
+        except (DataError, menu.MenuError) as e:
+            raise ChangeError(str(e)[:500]) from None
+
+
 def git_env(token: str = "") -> dict[str, str] | None:
     """The environment for one git call that sends the token. It goes in the environment, never
     on the command line, where any process could read it, nor in the checkout's config."""
@@ -1018,34 +1120,66 @@ def _git(root: Path, *args: str, token: str = "") -> subprocess.CompletedProcess
     )
 
 
-def apply(root: Path, p: Proposal, message: str, token: str) -> str:
+def apply(
+    root: Path,
+    p: Proposal,
+    message: str,
+    token: str,
+    rehearsal: Callable[[], None] | None = None,
+) -> str:
     """Pull, edit, validate, commit and push one change. Returns the commit's short id. On any
-    failure the data folder is left as it was and ChangeError says why."""
+    failure the files it wrote are left as they were, somebody's own edits are kept, and the error
+    says why: GitError when no other change would go through either. rehearsal: tries the menu of
+    the same change on the files as pulled, before any is written (rehearse)."""
     if not (root / ".git").exists():
-        raise ChangeError("the data folder is not a git checkout")
+        raise GitError("the data folder is not a git checkout")
     with GIT_LOCK:
         if _git(root, "status", "--porcelain", "--untracked-files=no").stdout.strip():
-            raise ChangeError("the data folder has local edits; nothing was changed")
+            raise GitError("the data folder has local edits; nothing was changed")
         r = _git(root, "pull", "--ff-only", "--quiet", token=token)
         if r.returncode != 0:
-            raise ChangeError(f"could not update the data repo: {r.stderr.strip()[:200]}")
+            log.warning("git pull failed: %s", r.stderr.strip()[:300])
+            raise GitError("could not update the data repo")
         before = _git(root, "rev-parse", "HEAD").stdout.strip()
+        if rehearsal:
+            rehearsal()
         texts = render(root, p)
         validate(root, texts)
-        new = [root / name for name in texts if not (root / name).exists()]
-        for name, text in texts.items():
-            (root / name).parent.mkdir(parents=True, exist_ok=True)
-            (root / name).write_text(text, encoding="utf-8")
+        paths = [root / name for name in texts]
+        old = {path: path.read_bytes() if path.exists() else None for path in paths}
+        if all(
+            raw == text.encode() for raw, text in zip(old.values(), texts.values(), strict=True)
+        ):
+            raise ChangeError("the data already says exactly that: there is nothing to save")
         steps = (
             ("add", "--", *texts),
             ("commit", "--quiet", "-m", message),
             ("push", "--quiet"),
         )
-        for step in steps:
-            r = _git(root, *step, token=token if step[0] == "push" else "")
-            if r.returncode != 0:
-                _git(root, "reset", "--hard", "--quiet", before)
-                for path in new:  # a new file git never took
-                    path.unlink(missing_ok=True)
-                raise ChangeError(f"git {step[0]} failed: {r.stderr.strip()[:200]}")
+        try:
+            for name, text in texts.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            for step in steps:
+                r = _git(root, *step, token=token if step[0] == "push" else "")
+                if r.returncode != 0:
+                    log.warning("git %s failed: %s", step[0], r.stderr.strip()[:300])
+                    raise GitError(f"git {step[0]} failed")
+        except BaseException:
+            _put_back(root, old, before)
+            raise
         return _git(root, "rev-parse", "--short", "HEAD").stdout.strip()
+
+
+def _put_back(root: Path, old: dict[Path, bytes | None], before: str) -> None:
+    """Undo a change that failed half way: only the files it wrote (None: it was new), and the
+    commit. Never `reset --hard`, which would also take what somebody was editing by hand."""
+    for path, raw in old.items():
+        try:
+            if raw is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(raw)
+        except OSError as e:  # the others still go back
+            log.warning("could not put %s back: %s", path.name, type(e).__name__)
+    _git(root, "reset", "--quiet", before)

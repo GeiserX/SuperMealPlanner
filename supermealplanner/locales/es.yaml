@@ -223,6 +223,7 @@ change_no_words: ["no", "nop", "cancela", "cancelar"]
 change_cancelled: Vale, no cambio nada.
 change_failed: "No he podido guardar el cambio; no se ha tocado nada."
 change_invalid: "Ese cambio no lo he podido hacer; no se ha tocado nada."
+change_not_saved: "Sin guardar: {what}."
 change_manual: "Aquí no puedo editar los ajustes yo (no tengo permiso de escritura en el repositorio de datos). Una persona puede hacer este cambio a mano:"
 change_manual_pantry: "No he guardado lo que hay en casa de {foods}: ese ingrediente aún no está en los datos. Dímelo otra vez cuando esté añadido."
 change_members_only: Solo las personas de casa pueden cambiar los ajustes.
@@ -294,6 +295,7 @@ change_plan_every_meal: cada plato que lo lleva
 change_done: "✓ Hecho: {what}."
 change_part_recipe: "receta «{name}»"
 change_part_recipe_new: "receta nueva «{name}»"
+change_part_recipe_unnamed: una receta nueva
 change_part_menu: el menú
 change_part_notes: "notas sobre {names}"
 change_part_ingredient: "«{name}» en la lista de la compra"
@@ -408,13 +410,13 @@ plan_check_new: "Este chat ya ha oído los demás problemas de «Problems the ap
 plan_check_heard: "Este chat ya ha oído todos los problemas de «Problems the app found»: ahora son solo contexto, así que no vuelvas a plantearlos. Responde solo a lo que necesite respuesta; si no hay nada, no escribas nada."
 verify_who: "revisión de la respuesta"
 verify_turn: "[Revisión de tu última respuesta, automática: no lo ha escrito nadie] Tu última respuesta ya está en el chat. La app la ha comprobado con el resto de esta semana y la siguiente y ha encontrado:\n{problems}\nLo que la casa ha dicho en el chat manda sobre esta revisión: descarta lo que lo contradiga. Arregla el resto ya en un solo mensaje corto de seguimiento, unas pocas líneas como mucho: solo las correcciones, cada una en pocas palabras, sin repetir lo que estaba bien ni mencionar esta revisión. Un recordatorio que está mal lo cancelas y lo vuelves a poner con las palabras y la hora buenas, uno por paso; uno que ya no aplica (contaba con algo que no va a pasar) lo cancelas. Un cambio del menú va en un bloque change sin `asked`: la persona lo confirma con un toque. Lo que no puedas arreglar, dilo en una línea. Si al final no hay nada que arreglar, no escribas nada."
-verify_turn_direct: "[Revisión de tu última respuesta, automática: no lo ha escrito nadie] Tu última respuesta ya está en el chat. La app la ha comprobado con el resto de esta semana y la siguiente y ha encontrado:\n{problems}\nLo que la casa ha dicho en el chat manda sobre esta revisión: descarta lo que lo contradiga. Arregla el resto ya tú; la casa no debe notar este arreglo. Un recordatorio que está mal lo cancelas y lo vuelves a poner con las palabras y la hora buenas, uno por paso; uno que ya no aplica (contaba con algo que no va a pasar) lo cancelas. Un cambio del menú va en un bloque change: la app lo hace al momento. No escribas nada para el chat, solo [no reply]. Solo si un arreglo necesita un dato que únicamente sabe la casa (cuánto queda de algo en casa), pregunta solo eso, en una línea corta, sin mencionar esta revisión."
+verify_turn_direct: "[Revisión de tu última respuesta, automática: no lo ha escrito nadie] Tu última respuesta ya está en el chat. La app la ha comprobado con el resto de esta semana y la siguiente y ha encontrado:\n{problems}\nLo que la casa ha dicho en el chat manda sobre esta revisión: descarta lo que lo contradiga. Arregla el resto ya tú; la casa no debe notar este arreglo. Un recordatorio que está mal lo cancelas y lo vuelves a poner con las palabras y la hora buenas, uno por paso; uno que ya no aplica (contaba con algo que no va a pasar) lo cancelas. Un cambio del menú va en un bloque change: la app lo hace al momento. No escribas nada para el chat, solo [no reply]. Si algo que una persona pidió en el chat al final no se puede hacer, díselo en una sola línea que empiece por [not done]: qué se queda como estaba y por qué. Solo si un arreglo necesita un dato que únicamente sabe la casa (cuánto queda de algo en casa), pregunta solo eso, en una línea corta, sin mencionar esta revisión."
 
 # the consistency check (doctor.py): what the app found, after a change and in the morning
 doctor_reminder_cancelled: "🗑 Recordatorio cancelado, el menú ya no tiene ese plato: {when}: {text}"
 doctor_new: "⚠️ Este cambio ha dejado algo por arreglar: {items}."
 doctor_left: "El último cambio automático ha dejado esto por arreglar (no se ha dicho en el chat): {items}."
-fix_turn: "[Arreglo discreto, automático: nadie ha escrito esto] El último cambio del plan ha dejado esto por arreglar:\n{problems}\nArréglalo ahora tú: los cambios del menú en un bloque de cambio (la app los hace al momento) y los recordatorios en la lista de siempre. Lo que la casa dijo en el chat manda sobre esta revisión: descarta lo que contradiga. La casa no debe notar este arreglo: no escribas nada para el chat, solo [no reply]. Solo si un arreglo necesita un dato que únicamente sabe la casa (cuánto queda de algo en casa), pregunta solo eso, en una línea corta, sin mencionar esta revisión ni ningún problema."
+fix_turn: "[Arreglo discreto, automático: nadie ha escrito esto] El último cambio del plan ha dejado esto por arreglar:\n{problems}\nArréglalo ahora tú: los cambios del menú en un bloque de cambio (la app los hace al momento) y los recordatorios en la lista de siempre. Lo que la casa dijo en el chat manda sobre esta revisión: descarta lo que contradiga. La casa no debe notar este arreglo: no escribas nada para el chat, solo [no reply]. Si algo que una persona pidió en el chat al final no se puede hacer, díselo en una sola línea que empiece por [not done]: qué se queda como estaba y por qué. Solo si un arreglo necesita un dato que únicamente sabe la casa (cuánto queda de algo en casa), pregunta solo eso, en una línea corta, sin mencionar esta revisión ni ningún problema."
 fix_held: "No se ha hecho el cambio del menú que lo arreglaba: revisado antes, dejaba otra cosa mal. No se ha dicho en el chat."
 fix_gave_up: "{n} arreglos discretos seguidos quedaron frenados por la revisión, así que el bot ha dejado de intentarlo por ahora. No se ha dicho en el chat."
 doctor_morning: "⚠️ El plan tiene algo por arreglar:\n{items}"
@@ -456,12 +458,15 @@ task_marked_done: "✓ Hecho"
 task_marked_not_done: "✓ No lo he hecho"
 task_not_yours: "Solo la casa puede responder a esto."
 task_ask_title: "❓ Nadie ha dicho si esto se hizo:"
+task_ask_day: "Del {date}: {what}"
+guests_name: "invitados"
 task_who: "revisión de tareas"
 task_not_done_turn: "[Tarea no hecha, automático: no lo ha escrito nadie] {name} dice que esto no se hizo: «{task}» ({step}, {date}). Mira qué deja sin hacer en lo que queda de esta semana y la siguiente (las tareas y los problemas de tus datos): lo que no se cocinó, puso en remojo, descongeló o cambió de sitio no está listo, y lo que ya está descongelado o en remojo hay que cocinarlo a tiempo. Propón cómo reorganizar el resto de la semana con cambios del menú y recordatorios, sin volver a preguntar lo ya decidido: la casa los confirma con un toque. Escribe un solo mensaje corto: qué cambia y qué tiene que hacer cada uno."
 task_not_done_turn_direct: "[Tarea no hecha, automático: no lo ha escrito nadie] {name} dice que esto no se hizo: «{task}» ({step}, {date}). Mira qué deja sin hacer en lo que queda de esta semana y la siguiente (las tareas y los problemas de tus datos): lo que no se cocinó, puso en remojo, descongeló o cambió de sitio no está listo, y lo que ya está descongelado o en remojo hay que cocinarlo a tiempo. Reorganiza ya el resto de la semana con cambios del menú y recordatorios, sin volver a preguntar lo ya decidido: la app los hace al momento. Escribe un solo mensaje corto: qué ha cambiado y qué tiene que hacer cada uno."
 task_unanswered_turn: "[Tareas sin respuesta, automático: no lo ha escrito nadie] Nadie ha dicho si se hicieron estos pasos: {tasks}. Mientras nadie lo diga cuentan como no hechos. Pregunta en un solo mensaje corto si se hicieron, y propón cómo reorganizar el resto de la semana si no, con cambios del menú y recordatorios que la casa confirma con un toque, sin volver a preguntar lo ya decidido."
 task_unanswered_turn_direct: "[Tareas sin respuesta, automático: no lo ha escrito nadie] Nadie ha dicho si se hicieron estos pasos: {tasks}. Mientras nadie lo diga cuentan como no hechos. Pregunta en un solo mensaje corto si se hicieron, y reorganiza ya el resto de la semana como si no, con cambios del menú y recordatorios que la app hace al momento, sin volver a preguntar lo ya decidido."
 reminder_if_cooked: "⚠️ Solo si se hizo la sesión de cocina del {date}: nadie lo ha confirmado aún."
+reminder_not_cooked: "⚠️ La sesión de cocina del {date} no se hizo: este plato está sin cocinar."
 problem_unconfirmed: "nadie ha dicho si se hizo el paso del {date} para {dish}"
 task_done_after_all_turn: "[Tarea hecha al final, automático: no lo ha escrito nadie] {name} dice ahora que esto sí se hizo: «{task}» ({step}, {date}), después de marcarlo como no hecho. Lo que hace sí está listo. Mira si lo que se cambió por ello sigue valiendo en lo que queda de esta semana y la siguiente (un plato cocinado dos veces, una sesión que ya no hace falta, un recordatorio que cancelar) y propón volver a dejarlo como estaba con cambios del menú y recordatorios que la casa confirma con un toque. Escribe un solo mensaje corto, o nada si no hay que cambiar nada."
 task_done_after_all_turn_direct: "[Tarea hecha al final, automático: no lo ha escrito nadie] {name} dice ahora que esto sí se hizo: «{task}» ({step}, {date}), después de marcarlo como no hecho. Lo que hace sí está listo. Mira si lo que se cambió por ello sigue valiendo en lo que queda de esta semana y la siguiente (un plato cocinado dos veces, una sesión que ya no hace falta, un recordatorio que cancelar) y vuelve a dejarlo como estaba ya, con cambios del menú y recordatorios que la app hace al momento. Escribe un solo mensaje corto, o nada si no hay que cambiar nada."
@@ -476,6 +481,8 @@ change_task_done: "hecho"
 change_task_not_done: "no hecho"
 change_task_unknown: "respuesta retirada"
 change_part_tasks: lo que se ha hecho
+change_part_reminders: los recordatorios
+change_part_unnamed: el cambio
 guest_intro: "Escribe la contraseña que te han dado para abrir el plan de la casa."
 guest_password: Contraseña
 guest_enter: Abrir el plan
@@ -489,3 +496,17 @@ push_toggle: Avisarme
 push_denied: Permite las notificaciones para este sitio en los ajustes del navegador.
 push_error: No se han podido cambiar las notificaciones. Inténtalo de nuevo.
 push_ios: Con iOS o iPadOS 16.4 o posterior, añade {app} a la pantalla de inicio y ábrela desde allí para activar las notificaciones.
+one_plate: "1 plato"
+plate_count: "{n:g} platos"
+whole_batch: "Olla completa"
+recipe_soak: "Poner en remojo {name}"
+recipe_ahead: "Antes de empezar"
+recipe_cook: "Cocinar la tanda"
+status_done: "Confirmado"
+status_unknown: "Previsto"
+status_not_done: "Sin hacer"
+storage_override: "Guarda cada táper donde indica el plan (nevera o congelador). El resto de los pasos sigue igual."
+still_needed: "Falta comprar"
+tick_failed: "No se ha podido guardar el cambio. Vuelve a intentarlo."
+recipe_unplanned: "No está en el menú del {date}. Las cantidades son orientativas."
+recipe_served: "Ver el plato del {date}"

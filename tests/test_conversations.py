@@ -880,7 +880,8 @@ def test_the_bot_lets_a_person_add_only_to_their_own_avoided_foods(data_dir, tmp
     b = ChatBot(data, db)
     reply(data_dir, text=block({"set": {"household.people.luis.avoid_ingredients": ["salmon"]}}))
     run(b.handle(None, msg("@chefbot Luis ya no evita espinacas", user=8)))  # Ana, for Luis
-    assert ChatBot.texts(b)[-1] == b.t("change_invalid")  # the app's reason is for the AI only
+    # the app's reason is for the AI only
+    assert ChatBot.texts(b)[-1] == f"Not saved: foods Luis avoids. {b.t('change_invalid')}"
     assert "only the person themselves" in refusals(db)[-1]
     assert db.get_kv("bot.waiting.-100") is None
     reply(
