@@ -1,15 +1,26 @@
 """The `ready` tag: portions already cooked at home that are only heated. No session cooks them."""
 
+import datetime as dt
+
 import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from supermealplanner import menu, verifier
+from supermealplanner import doctor, menu, tasks, verifier
 from supermealplanner.context import menu_now
 from supermealplanner.db import DB
 from supermealplanner.i18n import Translator
-from supermealplanner.model import Reminder, load
-from supermealplanner.planner import MEALS, Plans, _eligible, generate, load_plan, plans_dir
+from supermealplanner.model import WEEKDAYS, Reminder, load
+from supermealplanner.planner import (
+    MEALS,
+    Dish,
+    Plans,
+    Session,
+    _eligible,
+    generate,
+    load_plan,
+    plans_dir,
+)
 from supermealplanner.portions import factors, needs, session_sheets
 
 from .conftest import MONDAY, recipe
@@ -31,9 +42,9 @@ def served_at(data_dir):
         data = load(data_dir)
         path = plans_dir(data) / f"{MONDAY}.yaml"
         generate(data, MONDAY, 4).save(path)
-        # a day after the first with no session of its own
+        # a day of the second week with no session of its own
         cooks = {s.date for s in load_plan(path).sessions}
-        d = next(d.date for d in load_plan(path).days[1:] if d.date not in cooks)
+        d = next(d.date for d in load_plan(path).days[8:] if d.date not in cooks)
         op = {"date": str(d), "meal": "lunch", "recipe": "from-freezer", "cook": str(d)}
         menu.apply(data, menu.parse([{"set": op}], data), MONDAY)
         return d, load(data_dir)
@@ -97,3 +108,72 @@ def test_a_ready_dish_is_never_drawn_and_the_ai_knows_what_it_is(served_at):
     assert "- from-freezer: From freezer; lunch; quick, ready" in text
     r.tags.remove("ready")
     assert _eligible(data, r, "lunch", None)
+
+
+def test_a_ready_lunch_with_an_earlier_cook_date_asks_nobody_whether_it_was_cooked(
+    served_at, tmp_path
+):
+    """Set with a cook date before its day, it still has no session to confirm, move or miss."""
+    d, data = served_at("ready")
+    db = DB(tmp_path / "c.db")
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+    plan = load_plan(path)
+    day, one = plan.day(d), dt.timedelta(days=1)
+    day.lunch_cook = d - one
+    for s in plan.sessions:
+        s.dishes = [x for x in s.dishes if x.recipe != "from-freezer"]
+    dish = Dish("from-freezer", d - one, [d])
+    plan.sessions = [s for s in plan.sessions if s.dishes]
+    evening = next((s for s in plan.sessions if (s.date, s.morning) == (d - one, False)), None)
+    if evening is None:
+        evening = Session(d - one)
+        plan.sessions.append(evening)
+    evening.dishes.append(dish)
+    plan.save(path)
+    data.household.batch.avoid_days = [WEEKDAYS[(d - one).weekday()]]
+
+    def found(today):
+        about = [p for p in doctor.problems(data, db, today) if "from-freezer" in p.text]
+        return {p.kind for p in about}
+
+    before, after = d - 2 * one, d
+    assert found(before) | found(after) == set()
+    assert tasks.unconfirmed_cook(db, Plans(data), day) == ""
+    data.recipes["from-freezer"].tags.clear()
+    assert "off_day" in found(before) and "unconfirmed" in found(after)
+    assert tasks.unconfirmed_cook(db, Plans(data), day) == "unknown"
+
+
+def test_a_new_draw_keeps_a_ready_lunch_and_what_it_uses(served_at, tmp_path):
+    d, data = served_at("ready")
+    db = DB(tmp_path / "n.db")
+    path = plans_dir(data) / f"{MONDAY}.yaml"
+
+    monday = d - dt.timedelta(days=d.weekday())
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], MONDAY)
+    assert load_plan(path).day(d).lunch == "from-freezer"
+    bought = needs(data, db, Plans(data), monday)["pollo"]
+    pollo = data.recipes["from-freezer"].ingredients.pop()
+    assert needs(data, db, Plans(data), monday).get("pollo", 0) < bought
+    data.recipes["from-freezer"].ingredients.append(pollo)
+    data.recipes["from-freezer"].tags.clear()
+    data.recipes["from-freezer"].meals.clear()
+    menu.apply(data, [menu.Op("regenerate", {"from": MONDAY})], MONDAY)
+    assert load_plan(path).day(d).lunch != "from-freezer"
+
+
+def test_a_ready_breakfast_or_treat_is_never_drawn(data_dir):
+    for tags in (["ready"], ["ready", "treat"]):
+        rid = "-".join(tags)
+        r = recipe(rid, ["breakfast", "snack"], "fixed", "mixed", tags)
+        (data_dir / "recipes" / f"{rid}.yaml").write_text(yaml.safe_dump(r))
+    data = load(data_dir)
+
+    def drawn():
+        plan = generate(data, MONDAY, 4)
+        return {m for d in plan.days for m in (d.breakfast, d.snack)} & {"ready", "ready-treat"}
+
+    assert drawn() == set()
+    for rid in ("ready", "ready-treat"):
+        data.recipes[rid].tags.remove("ready")
+    assert drawn() == {"ready", "ready-treat"}

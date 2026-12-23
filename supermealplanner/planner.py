@@ -1036,7 +1036,7 @@ def _draft(
             for r in data.recipes.values()
             if meal in r.meals
             and r.kind == "fixed"
-            and not r.has("out")
+            and r.to_cook
             and not (exclude_tag and r.has(exclude_tag))
             and not _avoided_in(data, r)
         ]
@@ -1059,7 +1059,7 @@ def _draft(
     treats = [
         r
         for r in data.recipes.values()
-        if "snack" in r.meals and r.has("treat") and not r.has("out") and not _avoided_in(data, r)
+        if "snack" in r.meals and r.has("treat") and r.to_cook and not _avoided_in(data, r)
     ]
     sides = [
         r
@@ -1444,7 +1444,7 @@ def _repeat_breaks(data: Data, plan: Plan) -> list[RuleBreak]:
     limit = _repeat_limit(data, plan.weeks)
     errors = []
     for rid, k in fresh.items():
-        if (r := data.recipes.get(rid)) is not None and r.has("out"):
+        if (r := data.recipes.get(rid)) is not None and not r.to_cook:
             continue
         if k > limit:
             errors.append(RuleBreak(f"{rid} cooked {k} times (limit {limit})", (rid,), k))

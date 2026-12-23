@@ -537,7 +537,8 @@ def _lunch_batches(
 def _cooked_lunches(
     data: Data, db: DB, plans: dict[Path, Plan], start: dt.date, end: dt.date, today: dt.date
 ) -> list[tuple[Session, list[Day]]]:
-    """The sessions already cooked for days a new draw will replace, with their lunch days."""
+    """The sessions already cooked for days a new draw will replace, with their lunch days. A
+    `ready` dish always counts, whatever its day: somebody set it, and its portions exist."""
     # The task key uses the cook date the household saw, which a saved pause can move.
     paused = paused_days(data)
     plans = {path: without(plan, paused) for path, plan in plans.items()}
@@ -553,10 +554,13 @@ def _cooked_lunches(
                 pots.setdefault((s.date, s.morning, x.recipe), set()).update(x.eat)
     cooked = []
     for session, days in _lunch_batches(plans, meals):
-        if session.date > today:
-            continue
         key, made = tasks.session_key(session.date, session.morning), set()
         for dish in session.dishes:
+            if (r := data.recipes.get(dish.recipe)) is not None and r.has("ready"):
+                made |= set(dish.eat)
+                continue
+            if session.date > today:
+                continue
             pot = pots[(session.date, session.morning, dish.recipe)]
             answer = tasks.dish_state(db, [key], dish.recipe, [*pot])
             old = answer == tasks.UNKNOWN and tasks.untracked(db, session.date)
