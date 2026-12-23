@@ -151,6 +151,15 @@ def test_a_one_off_session_beside_the_usual_one_is_not_flagged(data_dir, tmp_pat
     menu.apply(data, ops, MONDAY)  # cooked on Wednesday, while Monday's session stays
     assert not [k for k in keys(data, db) if k.startswith("off_day")]
 
+    # when the usual day only heats portions somebody cooked before, it is no batch session, and
+    # Wednesday is the day that cooks
+    monday = plan_for(data, D(0))
+    for s in (s for s in monday.sessions if s.date == MONDAY and not s.morning):
+        for x in s.dishes:
+            assert x.recipe != rid
+            data.recipes[x.recipe].tags.append("ready")
+    assert f"off_day:{D(2)}" in keys(data, db)
+
 
 # ---------------------------------------------------------------- lunches
 

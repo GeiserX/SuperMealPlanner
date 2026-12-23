@@ -222,15 +222,20 @@ def _off_days(data: Data, plans: Plans, today: dt.date, end: dt.date) -> list[Pr
     batch = data.household.batch
     out = []
     seen: set[tuple[dt.date, bool]] = set()
+
+    def cooks(s) -> list:
+        """The dishes of a session somebody cooks (Recipe.to_cook)."""
+        return [x for x in s.dishes if (r := data.recipes.get(x.recipe)) is None or r.to_cook]
+
     for plan in {id(p): p for d in _span(today, end) if (p := plans.plan(d, raw=True))}.values():
-        afternoons = {s.date for s in plan.sessions if not s.morning}
+        afternoons = {s.date for s in plan.sessions if not s.morning and cooks(s)}
         for s in plan.sessions:
             if s.morning or not today < s.date <= end or s.date in plans.paused:
                 continue
             if (s.date, s.morning) in seen or plans.plan(s.date, raw=True) is not plan:
                 continue
             seen.add((s.date, s.morning))
-            made = [x for x in s.dishes if (r := data.recipes.get(x.recipe)) is None or r.to_cook]
+            made = cooks(s)
             eaten = [e for x in made for e in x.eat]
             if (
                 (s.dishes and not made)
