@@ -17,7 +17,7 @@ from pathlib import Path
 from . import doctor, tasks
 from .db import DB
 from .i18n import Translator
-from .model import Data
+from .model import OUT, PACKED, Data
 from .planner import Plans, live_swaps, paused_days, plan_for
 from .portions import person_days, shopping_list
 from .targets import current_kcal
@@ -124,7 +124,7 @@ a recipe goes in `recipes`. A rule they give for from now on is saved in that an
 person as a chat note, one about how the house cooks, eats, stores food or is told things in your
 instructions. A change the app refuses is not made at all, and you are asked to answer again.
 
-Settings you may change: lunch time, shopping day, guests, batch days, the days with no batch and
+Settings you may change: lunch time, shopping day, guests, who is away from a meal, batch days, the days with no batch and
 sessions per week, the weekly rules, foods to add to the asker's own avoided foods, the asker's own
 ingredient swaps and training days, the shopping list's stores and section names, reminders (a pills reminder only for the person it names, who may change it or drop it; never
 one for someone else), a new recipe, and your own extra instructions (when someone asks you to answer
@@ -160,9 +160,22 @@ on another dish for that meal. `meals: []` retires a recipe from the plan withou
 
 Guests are extra people: the app adds them to everyone who lives here. "We will be six" in a home of
 two is 4 guests, and a meal for only the household has none. Someone of the household who is away is
-never a guest, and no setting takes their plate out: keep it as a chat note on that person with the
-dates ("Away from 13 to 15 January, back for dinner"), say in words how much to cook for who is
-there, and do not ask again who eats.
+never a guest, and never a negative one: guests stay as they are, and `away` on that person says it.
+Anyone of the household may say it for another. One line per person and meal:
+- out: they do not eat this food (a trip, a dinner with friends). Their plate goes, and with it their
+  share of the list, the pot, the soaks and the thaws. Nobody else's plate changes. When everyone is
+  out and no guest comes, nothing is bought, cooked or thawed for that meal.
+- packed: they eat this same food somewhere else (lunch taken to work). It is cooked and bought as
+  always; the pages and messages only say it is taken along. Never use out for it: they would have
+  no food.
+- home: they are there after all that day, which cancels a value of every week. null removes a line.
+A trip is `out` in every meal they miss, one line for each meal of each day (breakfast, lunch, snack,
+dinner; the salad goes with lunch), and on the first and the last day only the meals they miss: ask
+when it is not clear which. When it is called off or shortened, set those lines to null, or to home
+where a weekly value holds. Use <weekday>_<meal> only for what happens every week. A lunch counts on
+the day it is eaten, not the day it is cooked. Do not keep it as a chat note too, and do not ask
+again who eats.
+A reminder about a meal that names nobody goes by itself to someone who is at home.
 
 Three facts have their own setting, so the plan acts on them; set it instead of a chat note:
 - A swap ("I drink oat drink instead of milk", "pear instead of apple"): that person's plate and the
@@ -226,6 +239,8 @@ set:
   household.shopping_day: monday
   household.guests.<YYYY-MM-DD>_lunch: 4   # extra people for one day, on top of everyone who lives here, never how many eat in all: <YYYY-MM-DD>_<meal> (meal: breakfast, lunch, snack or dinner); 0 cancels the weekly value that day; null removes it
   household.guests.saturday_lunch: 2   # <weekday>_<meal> only when the household says the guests come every week
+  household.people.<person id>.away.<YYYY-MM-DD>_lunch: out   # someone who lives here does not eat this meal (meal: breakfast, lunch, snack or dinner); packed: takes it along; home: there after all; null removes it
+  household.people.<person id>.away.tuesday_lunch: packed   # <weekday>_<meal> only for what happens every week
   household.batch.preferred_days: [monday, thursday]
   household.batch.sessions_per_week: 2
   household.batch.avoid_days: [tuesday]   # never a batch session on these days
@@ -646,7 +661,10 @@ def facts(
                 f"- {pd.name} (x{pd.factor:.2f}, {pd.kcal:.0f} kcal, {pd.protein:.0f} g protein):"
             )
             for meal, pl in pd.plates.items():
-                out.append(f"  - {meal}: {pl.recipe.name}: " + "; ".join(pl.lines))
+                along = " (taken along)" if meal in pd.away else ""
+                out.append(f"  - {meal}{along}: {pl.recipe.name}: " + "; ".join(pl.lines))
+            if gone := [meal for meal, state in pd.away.items() if state == OUT]:
+                out.append(f"  - away, no plate: {', '.join(gone)}")
 
     out += menu_now(data, t, today)
     out += list_now(data, db, today)
@@ -711,6 +729,15 @@ def equipment_now(data: Data) -> list[str]:
     ]
 
 
+def away_now(data: Data, day: dt.date, meal: str) -> str:
+    """Who of the household is not at the table for a meal, for the AI; "" when everyone is."""
+    if data.household.nobody_at(day, meal):
+        return "nobody eats at home: nothing to buy, cook or thaw"
+    said = [(p.id, p.away_at(day, meal)) for p in data.household.people]
+    words = {OUT: "away, no plate", PACKED: "takes it along"}
+    return ", ".join(f"{pid} {words[state]}" for pid, state in said if state)
+
+
 def menu_now(data: Data, t: Translator, today: dt.date, plans: Plans | None = None) -> list[str]:
     """This week and the next, every meal with the recipe id a menu change names, the paused days,
     and the recipes a `set` may use. Each day as the newest plan covering it has it (Plans.day),
@@ -739,6 +766,10 @@ def menu_now(data: Data, t: Translator, today: dt.date, plans: Plans | None = No
         )
         return f" (using {said})"
 
+    def dish_of(d, meal: str) -> str:
+        said = away_now(data, d.date, meal) if meal != "side" else ""  # the salad goes with lunch
+        return f"{dish(getattr(d, meal))}{swapped(d, meal)}" + (f" ({said})" if said else "")
+
     out = []
     for week, title in ((0, "This week"), (1, "Next week")):
         lines = []
@@ -749,12 +780,11 @@ def menu_now(data: Data, t: Translator, today: dt.date, plans: Plans | None = No
             if day in paused:
                 lines.append(f"{head}: paused, the household eats off the plan")
             elif d:
-                side = f" + {dish(d.side)}{swapped(d, 'side')}" if d.side else ""
+                side = f" + {dish_of(d, 'side')}" if d.side else ""
                 lines.append(
-                    f"{head}: breakfast {dish(d.breakfast)}{swapped(d, 'breakfast')}; "
-                    f"lunch {dish(d.lunch)}{swapped(d, 'lunch')}{side}; "
-                    f"snack {dish(d.snack)}{swapped(d, 'snack')}; "
-                    f"dinner {dish(d.dinner)}{swapped(d, 'dinner')}"
+                    f"{head}: breakfast {dish_of(d, 'breakfast')}; "
+                    f"lunch {dish_of(d, 'lunch')}{side}; "
+                    f"snack {dish_of(d, 'snack')}; dinner {dish_of(d, 'dinner')}"
                 )
         if lines:
             out += [f"\n## {title}", *lines]
@@ -956,6 +986,8 @@ def settings_now(data: Data, viewer: str | None = None) -> str:
         f"- settings.sections: {st.sections or '{}'}",
     ]
     for p in hh.people:
+        if p.away:
+            out.append(f"- household.people.{p.id}.away: {p.away}")
         if viewer is None or p.id == viewer:
             out.append(f"- household.people.{p.id}.avoid_ingredients: {p.avoid_ingredients}")
             out.append(f"- household.people.{p.id}.swaps: {p.swaps}")

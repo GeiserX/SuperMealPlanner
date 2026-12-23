@@ -14,7 +14,7 @@
   {% set m = menus[d] %}
   {% set picks = m | selectattr(0, 'equalto', 'nibble') | map(attribute=1) | list %}
   <ul class="menu">
-  {% for meal, r in m if meal != 'nibble' %}<li>{{ icons[meal] }} <small>{{ t('meal_' + meal) }}</small> <a href="/recipe/{{ r.id }}?d={{ d }}">{{ r.name }}</a></li>{% endfor %}
+  {% for meal, r in m if meal != 'nibble' %}<li>{{ icons[meal] }} <small>{{ t('meal_' + meal) }}</small> <a href="/recipe/{{ r.id }}?d={{ d }}">{{ r.name }}</a>{% if away(d, meal) %} <small>· {{ away(d, meal) }}</small>{% endif %}</li>{% endfor %}
   {% if picks %}<li>{{ icons['nibble'] }} <small>{{ t('nibble_title') }}</small> {% for r in picks %}<a href="/recipe/{{ r.id }}?d={{ d }}">{{ r.name }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</li>{% endif %}
   </ul>
   {% else %}<p class="sub">{{ t('paused_short') if d in paused else t('no_plan_short') }}</p>{% endif %}

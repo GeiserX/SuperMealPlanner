@@ -20,6 +20,7 @@
       <summary><h2>{{ t('meal_' + meal) }}{% if meal == 'lunch' %}<small> · {{ hh.lunch_time }}</small>{% endif %}</h2></summary>
       <a class="dish" href="/recipe/{{ rid }}?d={{ day }}">{{ dishes[meal].name }}</a>
       {% if meal in ('lunch', 'dinner') %}{{ vote(rid) }}{% endif %}
+      {% if meal in nobody %}<p class="note">{{ t('nobody_home') }}</p>{% else %}
       {% if meal == 'lunch' %}
         <p class="sub">{{ lunch_status(pday) }}</p>
       {% endif %}
@@ -30,11 +31,16 @@
       <div class="people">
       {% for pd in people %}
         <div class="who">
-          <h3>{{ pd.name }} <small>×{{ '%.2f' | format(pd.plates[meal].factor) }}</small></h3>
+          {% if meal in pd.plates %}
+          <h3>{{ pd.name }} <small>×{{ '%.2f' | format(pd.plates[meal].factor) }}{% if meal in pd.away %} · {{ t('away_packed_short') }}{% endif %}</small></h3>
           <ul>{% for line in pd.plates[meal].lines %}<li>{{ line }}</li>{% endfor %}</ul>
+          {% else %}
+          <h3>{{ pd.name }} <small>{{ t('away_out_short') }}</small></h3>
+          {% endif %}
         </div>
       {% endfor %}
       </div>
+      {% endif %}
     </details>
     {% endif %}
   {% endfor %}

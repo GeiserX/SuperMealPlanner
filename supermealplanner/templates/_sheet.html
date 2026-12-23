@@ -23,6 +23,7 @@
   {% for b in dishes %}
     <h3 id="{{ b.anchor }}">{{ b.recipe.name }} <small>{{ t('servings_one') if b.servings == 1 else t('servings', n=b.servings) }}</small></h3>
     {{ swaps(b) }}
+    {% for line in batch_packed(t, b) %}<p class="note">{{ line }}</p>{% endfor %}
     <p class="sub">{{ t('batch_cook', date=t.date(b.cook), when=b.when(t)) }}<br>
     {{ batch_for_text(t, b.containers | map(attribute='eat') | list) }}<br>
     {{ t('batch_per_person', split=batch_split_text(b, names)) }}{% if b.minutes %}<br>

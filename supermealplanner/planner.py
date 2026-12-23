@@ -297,8 +297,10 @@ class Plans:
         """Every cooking session on `day`, morning first, each with a plan to read its sheet from.
         A session may come before its own plan starts (a Saturday that cooks a lunch of the next
         plan's Tuesday), so the plan covering `day` alone misses it: every plan is read. A dish
-        counts only for the days its plan still covers (a newer plan over them replaces it), and
-        two plans' sessions at the same time are one session."""
+        counts only for the days its plan still covers (a newer plan over them replaces it) and
+        somebody eats it (Household.nobody_at), and two plans' sessions at the same time are one
+        session."""
+        nobody = self.data.household.nobody_at
         found: dict[bool, tuple[Plan, Session]] = {}
         for i in range(len(self.raw)):
             view = self._view(i)
@@ -308,7 +310,7 @@ class Plans:
                 dishes = [
                     replace(x, eat=eat)
                     for x in s.dishes
-                    if (eat := [e for e in x.eat if self._best(e) == i])
+                    if (eat := [e for e in x.eat if self._best(e) == i and not nobody(e, "lunch")])
                 ]
                 if not dishes:
                     continue

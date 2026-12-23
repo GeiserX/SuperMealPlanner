@@ -441,6 +441,8 @@ def week(
     }
     if guests := guests_now(sim, plans, monday):  # as the plan check sees them
         after["guests"] = guests
+    if away := later_away(sim, plans, monday):
+        after["away"] = away
     if swaps := later_swaps(sim, plans, monday):
         after["later"] = swaps
 
@@ -547,6 +549,8 @@ def plan_state(data: Data, db: DB, today: dt.date) -> tuple[str, str, list]:
     }
     if guests := guests_now(data, plans, monday):  # absent with no guests: the key stays the same
         after["guests"] = guests
+    if away := later_away(data, plans, monday):  # absent with nobody away, as the guests
+        after["away"] = away
     if swaps := later_swaps(data, plans, monday):  # absent without them, as the guests
         after["later"] = swaps
 
@@ -592,6 +596,15 @@ def later_lunches(plans: Plans, monday: dt.date) -> list[tuple[dt.date, str]]:
             if e > end
         }
     )
+
+
+def later_away(data: Data, plans: Plans, monday: dt.date) -> list[str]:
+    """Who is away from the lunches of later_lunches, as the menu says it for the two weeks: it
+    sizes the pot of the session that cooks them. A lunch nobody eats is in no session."""
+    from .context import away_now
+
+    days = sorted({d for d, _ in later_lunches(plans, monday)})
+    return [f"{d.isoformat()} lunch: {said}" for d in days if (said := away_now(data, d, "lunch"))]
 
 
 def later_swaps(data: Data, plans: Plans, monday: dt.date) -> list[str]:
@@ -834,6 +847,9 @@ def brief(data: Data, today: dt.date, answer: str, problems: list[str], after: d
     )
     if after.get("guests"):
         out += ["Guests (reference servings on top of the household's):", *after["guests"]]
+    if after.get("away"):
+        out += ["Away from the lunches after the two weeks that a session below cooks:"]
+        out += after["away"]
     if after.get("later"):
         out += ["Swaps at the lunches after the two weeks that a session below cooks:"]
         out += after["later"]

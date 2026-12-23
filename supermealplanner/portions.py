@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass, field, replace
 
 from .db import DB
-from .model import WEEKDAYS, Data, Ingredient, Recipe
+from .model import OUT, PACKED, WEEKDAYS, Data, Ingredient, Recipe
 from .planner import MEALS, Plan, Plans, Session, served, swap_label
 from .targets import current_kcal, day_factor
 
@@ -78,13 +78,26 @@ def factors(
     kcal: dict[str, float] | None = None,
     meal: str | None = None,
 ) -> dict[str, float]:
-    """Each person's servings that day, at `meal` when given (targets.day_factor). kcal: their
-    current targets, when the caller already read them (a walk over many days asks once)."""
+    """Each person's servings that day, at `meal` when given (targets.day_factor), where someone
+    who does not eat it (Person.away `out`) has none. Food taken along (`packed`) counts like any
+    other. kcal: their current targets, when the caller already read them (a walk over many days
+    asks once)."""
     hh = data.household
     return {
         p.id: day_factor(hh, p, kcal[p.id] if kcal else current_kcal(db, p), day, meal)
         for p in hh.people
+        if p.away_at(day, meal) != OUT
     }
+
+
+def away_text(data: Data, t, day: dt.date, meal: str) -> str:
+    """Who is not at the table for a meal, in words, for every page and message that shows it:
+    "Ana is away · Luis takes it along", or that nobody eats at home; "" when everyone is there."""
+    hh = data.household
+    if hh.nobody_at(day, meal):
+        return t("nobody_home")
+    said = [(p.name, p.away_at(day, meal)) for p in hh.people]
+    return " · ".join(t(f"away_{state}", name=name) for name, state in said if state)
 
 
 def plural(name: str, n: float, locale: str = "en", explicit: str | None = None) -> str:
@@ -215,6 +228,8 @@ class PersonDay:
     pills: dict[str, list] = field(default_factory=dict)
     toppers: list[str] = field(default_factory=list)
     days_since_injection: int | None = None
+    # planned meal -> `out` (no plate) or `packed` (a plate, eaten somewhere else)
+    away: dict[str, str] = field(default_factory=dict)
 
     @property
     def kcal(self) -> float:
@@ -244,12 +259,18 @@ def person_days(data: Data, db: DB, plan: Plan, day: dt.date) -> list[PersonDay]
             pills=p.pills_on(day),
             days_since_injection=days_since_injection(p, day),
         )
+        elsewhere = 0.0  # protein of the plates they do not eat: they eat something else then
         for meal in MEALS:
             r = served(data, d, meal)
             if r is not None:
-                mf = day_factor(data.household, p, kcal, day, meal)
-                pd.plates[meal] = plate(data, r, mf, p.swaps)
-        short = p.protein_g.target - pd.protein
+                pl = plate(data, r, day_factor(data.household, p, kcal, day, meal), p.swaps)
+                if state := p.away_at(day, meal):
+                    pd.away[meal] = state
+                if state == OUT:
+                    elsewhere += pl.protein
+                else:
+                    pd.plates[meal] = pl
+        short = p.protein_g.target - pd.protein - elsewhere
         for top in data.settings.toppers:
             if short <= 5:
                 break
@@ -564,6 +585,7 @@ class Container:
     storage: str
     defrost_on: dt.date | None
     swap: str = ""
+    packed: tuple[str, ...] = ()  # names of who takes their portion along (Person.away)
 
 
 @dataclass
@@ -630,6 +652,8 @@ def batch_sheet(data: Data, db: DB, plan: Plan, session_date: dt.date) -> list[B
                 continue
             conts, total, eaters, need = [], 0.0, {}, {}
             for e in x.eat:
+                if data.household.nobody_at(e, "lunch"):  # no container: nothing to cook for it
+                    continue
                 f = factors(data, db, e, meal="lunch")
                 day = plan.day(e)
                 if guests := guests_at(data, day, e, "lunch", r.id):
@@ -646,11 +670,16 @@ def batch_sheet(data: Data, db: DB, plan: Plan, session_date: dt.date) -> list[B
                         storage=storage,
                         swap=swap_label(data, day, "lunch") if day and day.lunch == r.id else "",
                         defrost_on=e - dt.timedelta(days=1) if storage == "freezer" else None,
+                        packed=tuple(
+                            p.name for p in data.household.people if p.away_at(e, "lunch") == PACKED
+                        ),
                     )
                 )
                 total += sum(f.values())
                 for eater, n in f.items():
                     eaters[eater] = eaters.get(eater, 0) + n
+            if x.eat and not conts:
+                continue
             out.append(
                 BatchDish(
                     recipe=r,
@@ -743,11 +772,21 @@ def batch_dish_text(t, b: BatchDish, names: dict[str, str]) -> str:
         [
             f"• {b.recipe.name}: {total}",
             *(f"{t.date(c.eat)} · {c.swap}" for c in b.containers if c.swap),
+            *batch_packed(t, b),
             t("batch_cook", date=t.date(b.cook), when=b.when(t)),
             batch_for_text(t, [c.eat for c in b.containers]),
             t("batch_per_person", split=batch_split_text(b, names)),
         ]
     )
+
+
+def batch_packed(t, b: BatchDish) -> list[str]:
+    """Each lunch of a batch dish somebody takes along, so the cook puts that portion apart."""
+    return [
+        f"{t.date(c.eat)} · " + " · ".join(t("away_packed", name=name) for name in c.packed)
+        for c in b.containers
+        if c.packed
+    ]
 
 
 def batch_split_text(b: BatchDish, names: dict[str, str]) -> str:

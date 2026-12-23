@@ -21,7 +21,7 @@ from . import tasks as tasklist
 from .api import router as api_router
 from .db import DB
 from .i18n import Translator
-from .model import Data, load
+from .model import OUT, Data, load
 from .planner import (
     ICONS,
     Plans,
@@ -37,7 +37,9 @@ from .planner import (
 from .portions import (
     EVENING,
     MEAL_ORDER,
+    away_text,
     batch_for_text,
+    batch_packed,
     batch_split_text,
     duration_text,
     guests_at,
@@ -158,6 +160,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             ),
             "reason_text": lambda raw: reason_text(t, raw),
             "batch_for_text": batch_for_text,
+            "batch_packed": batch_packed,
             "batch_split_text": batch_split_text,
             "duration_text": lambda n: duration_text(t, n),
             "session_minutes": session_minutes,
@@ -279,8 +282,8 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             if meal == "nibble":
                 continue
             guests = guests_at(state.data, pday, day, meal, r.id)
-            if len(people) > 1 or guests:
-                servings = {pd.person_id: pd.plates[meal].factor for pd in people}
+            servings = {pd.person_id: pd.plates[meal].factor for pd in people if meal in pd.plates}
+            if len(servings) > 1 or guests:
                 totals[meal] = together(state.data, r, servings, guests=guests)
         return tpl.TemplateResponse(
             request,
@@ -295,6 +298,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 picks=picks,
                 pick_totals=[together(state.data, r, eaters) for r, _ in picks],
                 totals=totals,
+                nobody={m for m, _ in menu if state.data.household.nobody_at(day, m)},
                 people=people,
                 names={p.id: p.name for p in state.data.household.people},
                 jobs=_words(state).kitchen_tasks(day, day),
@@ -327,6 +331,9 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 monday=m,
                 rows=rows,
                 menus=menus,
+                away=lambda d, meal: away_text(
+                    state.data, Translator(state.data.locale), d, meal if meal != "side" else None
+                ),
                 icons=ICONS,
                 today=state.today(),
                 paused=paused_days(state.data),
@@ -490,8 +497,12 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 (date for date in served_on if date > day), default=max(served_on, default=None)
             )
         guests = guests_at(state.data, pday, day, meal, rid)
+        home = state.data.household
+        nobody = bool(meal) and home.nobody_at(day, meal)
         plates = []
-        for p in state.data.household.people:
+        for p in home.people:
+            if p.away_at(day, meal) == OUT:
+                continue
             f = day_factor(state.data.household, p, current_kcal(state.db, p), day, meal)
             plates.append((p, plate(state.data, r, f, p.swaps)))
         total = together(state.data, r, {p.id: pl.factor for p, pl in plates}, guests=guests)
@@ -502,7 +513,9 @@ def create_app(root: str | Path | None = None) -> FastAPI:
                 request,
                 r=r,
                 meal=meal,
-                ahead=_ahead(state, r, day if meal else None, batch),
+                ahead=[] if nobody else _ahead(state, r, day if meal else None, batch),
+                nobody=nobody,
+                away={p.id: a for p in home.people if (a := p.away_at(day, meal))},
                 stale=stale,
                 replacement=replacement,
                 plate_count=len(plates) + guests,

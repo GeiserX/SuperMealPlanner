@@ -17,16 +17,19 @@
 {{ vote(r.id) }}
 {% if score %}<p class="sub">{{ t('vote_score_up', n=score) if score > 0 else t('vote_score_down', n=-score) }}</p>{% endif %}
 {% if meal %}
-<p class="scope">{{ t('meal_' + meal) }} · {{ t.date(day) }} · {{ t('one_plate') if plate_count == 1 else t('plate_count', n=plate_count) }}
+<p class="scope">{{ t('meal_' + meal) }} · {{ t.date(day) }} · {{ t('nobody_home') if nobody else t('one_plate') if plate_count == 1 else t('plate_count', n=plate_count) }}
 {% if batch %}<a class="action" href="/batch?d={{ batch.cook }}#{{ batch.anchor }}">{{ t('whole_batch') }} · {{ t.date(batch.cook) }} ›</a>{% endif %}</p>
 {% endif %}
 {% if show_total %}{{ together(total) }}{% endif %}
 <div class="people">
 {% for p, pl in plates %}
   <div class="who">
-    <h3>{{ p.name }} <small>×{{ '%.2f' | format(pl.factor) }} · {{ pl.kcal | round | int }} kcal · {{ pl.protein | round | int }} g</small></h3>
+    <h3>{{ p.name }} <small>×{{ '%.2f' | format(pl.factor) }} · {{ pl.kcal | round | int }} kcal · {{ pl.protein | round | int }} g{% if p.id in away %} · {{ t('away_packed_short') }}{% endif %}</small></h3>
     <ul>{% for line in pl.lines %}<li>{{ line }}</li>{% endfor %}</ul>
   </div>
+{% endfor %}
+{% for p in hh.people if away.get(p.id) == 'out' and not nobody %}
+  <div class="who"><h3>{{ p.name }} <small>{{ t('away_out_short') }}</small></h3></div>
 {% endfor %}
 </div>
 {% if r.video %}<p><a class="video" href="{{ r.video }}" target="_blank" rel="noopener">▶ {{ t('recipe_video') }}</a></p>{% endif %}

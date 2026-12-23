@@ -3,7 +3,8 @@
 The plan, the batch days, the cook dates and the chat's reminders are written at different times by
 different hands (the planner, the chat, a person editing the data), so they can drift apart. This
 module only reads them and lists what no longer fits, with what to change. Plain code, no AI: the
-same data on the same day gives the same list.
+same data on the same day gives the same list. A meal nobody eats at home (Household.nobody_at)
+needs nothing, so no check looks at it.
 
 What it looks at, from today to the end of next week (the menu the AI sees):
 - off_day: a batch session still to come on a day in `batch.avoid_days`, or on a day that is not a
@@ -18,8 +19,11 @@ What it looks at, from today to the end of next week (the menu the AI sees):
 - uncooked: a lunch eaten today or later whose cook date is already past and no session of that
   date cooked it for that day (the Cook page never showed it on that date, so nobody cooked it), or
   someone marked that session not done.
+- spare: a lunch still to come, already cooked, with the portion of someone who now does not eat it
+  (people[].away `out`, set after the pot was made): keep it or freeze it.
 - stale_reminder: a chat reminder linked to a dish (its recipe and the day it is eaten) when that
-  day's menu no longer has the dish. The app cancels these itself.
+  day's menu no longer has the dish, or a step for a dish nobody eats that day. The app cancels
+  these itself.
 - prep_late: a dish whose recipe counts on a cooking session before its day (`ahead` steps with
   `session: true`) when no session comes in the AHEAD_KEEPS_DAYS before that day (a session on the
   day itself is after the meal), and no reminder has someone do it at home instead.
@@ -69,7 +73,7 @@ from zoneinfo import ZoneInfo
 
 from . import tasks
 from .db import DB
-from .model import WEEKDAYS, Data
+from .model import OUT, WEEKDAYS, Data
 from .planner import (
     AHEAD_KEEPS_DAYS,
     MEAL_HOURS,
@@ -79,13 +83,14 @@ from .planner import (
     _choose_sessions,
     served,
 )
-from .portions import needs
+from .portions import factors, needs, session_at
 
 KINDS = (
     "off_day",
     "split",
     "too_old",
     "uncooked",
+    "spare",
     "prep_late",
     "prep",
     "no_session",
@@ -104,6 +109,8 @@ SOAK_MAX_H = 24  # a dried pulse soaks at most this long before it is cooked, ou
 SOAK_FRIDGE_MAX_H = 48  # in the fridge (a reminder of kind soak-fridge)
 THAW_MAX_H = 48  # thawed food is cooked within this long of the thaw (fish within 24 to 48 h)
 SOAKS = ("soak", "soak-fridge")
+AWAY_SET = "away.set"  # kv: when each `out` was set from the chat, by "<person>:<occasion>"
+BEFORE_ALL = "0001-01-02T00:00:00+00:00"  # one that only repeats what already held
 
 
 @dataclass(frozen=True)
@@ -138,6 +145,7 @@ def problems(
     said = db.task_states()  # db.mark_task forgets the old ones, so this stays small
     unsure: dict[str, tuple[dt.date, str, list[str]]] = {}  # task key -> (day, kind, dishes)
     out += _lunches(data, db, plans, today, dates, unsure)
+    out += _spare(data, db, plans, today, dates, offered)
     out += _prep(data, db, plans, dates, offered)
     # a step of the last days nobody marked done counts as not made; when only that breaks a
     # chain, the problem is that nobody said, not the chain
@@ -224,6 +232,9 @@ def _off_days(data: Data, plans: Plans, today: dt.date, end: dt.date) -> list[Pr
             if (s.date, s.morning) in seen or plans.plan(s.date, raw=True) is not plan:
                 continue
             seen.add((s.date, s.morning))
+            eaten = [e for x in s.dishes for e in x.eat]
+            if eaten and all(data.household.nobody_at(e, "lunch") for e in eaten):
+                continue  # nothing to cook in it
             name = WEEKDAYS[s.date.weekday()]
             if name in batch.preferred_days and name not in batch.avoid_days:
                 continue
@@ -310,7 +321,12 @@ def _lunches(
         r, cook = data.recipes[day.lunch], day.lunch_cook
         if r.has("out"):  # eaten out or brought by guests: nobody cooks it
             continue
+        nobody = data.household.nobody_at
+        if nobody(d, "lunch"):
+            continue
         nxt = plans.day(d + dt.timedelta(days=1)) if d + dt.timedelta(days=1) in dates else None
+        if nxt and nobody(nxt.date, "lunch"):
+            nxt = None
         if nxt and nxt.lunch == day.lunch and nxt.lunch_cook != cook:
             one = [
                 c
@@ -409,6 +425,8 @@ def _prep(data: Data, db: DB, plans: Plans, dates: list[dt.date], offered) -> li
             r = served(data, day, meal)
             if r is None or not r.ahead or (meal == "lunch" and _cooked(plans, day)):
                 continue  # a dried pulse's soak and cook are the chain checks' (_chains)
+            if data.household.nobody_at(d, meal):
+                continue
             session = [a.step for a in r.ahead if a.session]
             before = plans.sessions_before(d) if session else []
             # a step `days` ahead is due by the end of that day, one on the day before the meal
@@ -533,7 +551,7 @@ def _chains(
             continue
         for meal in MEALS:
             r = served(data, day, meal)  # a swapped-in dried pulse is a chain too
-            if r is None:
+            if r is None or data.household.nobody_at(d, meal):
                 continue
             eat = at(d, _eaten(data, meal))
             what = f"{r.name} [{r.id}], {meal} on {_day(d)}"
@@ -678,6 +696,8 @@ def _thaws(data, plans, today, found, sessions, steps, at, when, hm, hours) -> l
         meal = next((m for m in MEALS if day and getattr(day, m) == x.recipe), None)
         if meal is None:
             continue  # the menu dropped the dish: the stale reminder check says so
+        if data.household.nobody_at(x.eat, meal):
+            continue
         eat = at(x.eat, _eaten(data, meal))
         counts = meal == "lunch" and day.lunch_cook < x.eat
         if x.kind == "defrost" or x.source == "auto":
@@ -772,17 +792,150 @@ def _stale(data: Data, plans: Plans, row: dict) -> Problem | None:
         date = dt.date.fromisoformat(row["date"])
     except ValueError:
         return None
-    if serves(data, row["recipe"], date, plans):
+    unwanted = serves(data, row["recipe"], date, plans)
+    if unwanted and not _for_nobody(data, plans, row, date):
         return None
     name = data.recipes[row["recipe"]].name if row["recipe"] in data.recipes else row["recipe"]
     return Problem(
         "stale_reminder",
         f"reminder:{row['id']}",
-        f"Reminder {row['id']} ({row['text']}) is about {name} on {_day(date)}, which that day's "
-        f"menu no longer has. The app cancels it; give the right one if a step is still needed.",
-        {"text": row["text"]},
+        f"Reminder {row['id']} ({row['text']}) is about {name} on {_day(date)}, which "
+        + ("nobody eats that day" if unwanted else "that day's menu no longer has")
+        + ". The app cancels it; give the right one if a step is still needed.",
+        {"text": row["text"], "nobody": unwanted},
         reminder=row["id"],
     )
+
+
+def _pot(plans: Plans, day: Day):
+    """The session and the dish of it that cook a day's lunch, for the days nobody eats it too
+    (Plans.sessions_on leaves those out); None when no session does."""
+    return next(
+        (
+            (s, x)
+            for s in plans.plan(day.date).sessions
+            if s.date == day.lunch_cook
+            for x in s.dishes
+            if x.recipe == day.lunch and day.date in x.eat
+        ),
+        None,
+    )
+
+
+def _for_nobody(data: Data, plans: Plans, row: dict, date: dt.date) -> bool:
+    """A step (soak, cook, thaw, buy) for a dish nobody eats that day, whose pot feeds nobody on
+    another day either. A note or a move stays: a portion already cooked may still be put away."""
+    nobody, day = data.household.nobody_at, plans.day(date)
+    if row.get("kind") not in (*SOAKS, "cook", "thaw", "buy"):
+        return False
+    if not all(nobody(date, m) for m in MEALS if getattr(day, m) == row["recipe"]):
+        return False
+    pot = _pot(plans, day) if day.lunch == row["recipe"] else None
+    return pot is None or all(nobody(e, "lunch") for e in pot[1].eat)
+
+
+def note_away(db: DB, household, edits, now: dt.datetime) -> None:
+    """Remember when a change from the chat (changes.Edit) took someone's plate out, so _spare can
+    tell a pot made with their portion from one made without it. household: before the change."""
+    kept = {
+        k: at
+        for k, at in (db.get_kv(AWAY_SET) or {}).items()
+        if (day := _dated(k.partition(":")[2])) is None or day >= now.date()
+    }
+    for e in edits:
+        if e.label != "away":
+            continue
+        occasion = e.keys[-1]
+        key, day = f"{e.arg}:{occasion}", _dated(occasion)
+        person, meal = household.person(e.arg), occasion.rpartition("_")[2]
+        was = person.away_at(day, meal) if day else person.away.get(occasion)
+        if e.value != OUT:
+            kept.pop(key, None)
+        elif was == OUT:
+            kept.setdefault(key, BEFORE_ALL)
+        else:
+            kept[key] = now.isoformat()
+    db.set_kv(AWAY_SET, kept)
+
+
+def _dated(occasion: str) -> dt.date | None:
+    try:
+        return dt.date.fromisoformat(occasion.partition("_")[0])
+    except ValueError:  # a weekday
+        return None
+
+
+def _spare(data, db, plans, today, dates, offered) -> list[Problem]:
+    """A lunch already cooked with the portion of someone who now does not eat it. The pot was made
+    before the app knew when the chat set `out` after the session started. An `out` edited by hand
+    has no time: a dated one may have come after the pot, so the text says to make sure; a weekly
+    one is a habit the pot was already sized for. A reminder to move the portion settles it."""
+    zone = ZoneInfo(data.household.timezone)
+    known = db.get_kv(AWAY_SET) or {}
+    moves = [
+        (r["recipe"], r["date"], dt.datetime.fromisoformat(r["created"]))
+        for st in ("pending", "sent")
+        for r in db.reminders(state=st)
+        if r.get("kind") == "move" and r.get("created")
+    ]
+    moves += [
+        (r.get("recipe"), r.get("date"), dt.datetime.max.replace(tzinfo=dt.UTC))
+        for r in offered
+        if r.get("kind") == "move"
+    ]
+    out = []
+    for d in dates:
+        day = plans.day(d)
+        r = data.recipes.get(day.lunch) if day else None
+        if r is None or r.has("out") or day.lunch_cook > today:
+            continue
+        away = [p for p in data.household.people if p.away_at(d, "lunch") == OUT]
+        pot = _pot(plans, day) if away else None
+        if pot is None:
+            continue
+        s, dish = pot
+        key = tasks.session_key(s.date, s.morning)
+        old = s.date < today and tasks.untracked(db, s.date)
+        if not old and tasks.dish_state(db, [key], r.id, dish.eat) != tasks.DONE:
+            continue
+        start = dt.datetime.combine(
+            s.date, dt.time.fromisoformat(session_at(data, s.date, s.morning)), zone
+        )
+        late, sure = [], True
+        for p in away:
+            dated = f"{d.isoformat()}_lunch"
+            occasion = dated if dated in p.away else f"{WEEKDAYS[d.weekday()]}_lunch"
+            at = known.get(f"{p.id}:{occasion}")
+            since = dt.datetime.fromisoformat(at) if at else None
+            if (since < start) if since else occasion != dated:
+                continue
+            if any(m[:2] == (r.id, d.isoformat()) and (not since or m[2] >= since) for m in moves):
+                continue
+            late.append(p)
+            sure = sure and since is not None
+        if not late:
+            continue
+        names = ", ".join(p.name for p in late)
+        there = data.model_copy(deep=True)  # their usual portion, as the pot was made
+        for p in there.household.people:
+            p.away = {}
+        usual = factors(there, db, d, meal="lunch")
+        n = sum(usual[p.id] for p in late)
+        out.append(
+            Problem(
+                "spare",
+                f"spare:{d.isoformat()}:{','.join(p.id for p in late)}",
+                f"Lunch on {_day(d)}, {r.name} [{r.id}], is already cooked "
+                f"({s.date.isoformat()}) and {names} does not eat it: {n:.1f} servings are spare"
+                + ("" if sure else ", unless the pot was already made without them")
+                + f". It keeps {r.fridge_days} days in the fridge from the day it was cooked and "
+                + ("freezes" if r.freezes else "does not freeze")
+                + ". Fix: say so once and have it eaten in time or put away: a reminders line "
+                f"with `dish {r.id} {d.isoformat()} move`. Never throw it away or cook it again.",
+                {"dish": r.name, "date": d, "name": names},
+            )
+        )
+    return out
 
 
 def _going_off(data: Data, db: DB, plans: Plans, today: dt.date, end: dt.date) -> list[Problem]:
