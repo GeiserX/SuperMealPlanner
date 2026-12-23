@@ -4925,7 +4925,11 @@ class Bot:
         on = dt.datetime.fromtimestamp(r["at"], self._zone()).date()
         meal = "dinner"
         if on.isoformat() == r["date"]:
-            day = Plans(self.data).day(on)
+            try:
+                day = Plans(self.data).day(on)
+            except Exception as e:  # noqa: BLE001  a broken plan must not hold a reminder back
+                log.warning("could not look up a reminder's meal: %s", safe(e))
+                return person
             meal = next((m for m in MEALS if day and getattr(day, m) == r["recipe"]), None)
         home = self.data.household
         if meal is None or not home.person(person).away_at(on, meal):
@@ -5199,6 +5203,7 @@ class Bot:
             items.remove(r)
             same = _same_words(old["text"]) == _same_words(r["text"])
             if same and abs(old["at"] - r["at"]) < 60 and old["person"] == r["person"]:
+                db.reword_reminder(old["id"], {"text": old["text"], "default": r.get("default")})
                 at = dt.datetime.fromtimestamp(old["at"], self._zone())
                 said.append(self.t("remind_same", time=f"{at:%H:%M}", text=r["text"]))
                 continue
@@ -6050,7 +6055,8 @@ class Bot:
     ) -> tuple[str, str] | None:
         """What a reminder about to be set at `at` meets: ("same", HH:MM) when the chat already
         has one that says the same to the same person within MERGE_S, and not of another dish than
-        `dish` (the new reminder with its link), ("join", HH:MM) when it goes out with another
+        `dish` (the new reminder with its link); that one becomes theirs when the new one names
+        them and it named nobody (usual). ("join", HH:MM) when it goes out with another
         (one of the chat's, or the app's own message of that time), None when alone."""
         zone, key = self._zone(), _same_words(text)
         db = self.state.db
@@ -6060,6 +6066,8 @@ class Bot:
         for r in [*near, *(r for r in early if abs(r["at"] - at) <= MERGE_S)]:
             theirs = person in (None, self._remind_for(r["person"]))
             if _same_words(r["text"]) == key and theirs and not _other_dish(r, dish or {}):
+                if dish and self._person(dish.get("person")) and not dish.get("default"):
+                    db.reword_reminder(r["id"], {"text": r["text"]})
                 return "same", f"{dt.datetime.fromtimestamp(r['at'], zone):%H:%M}"
         if near:
             r = min(near, key=lambda r: abs(r["at"] - at))
@@ -6141,7 +6149,8 @@ class Bot:
         said: dict[int, list[str]] = {}
         for p in found:
             r = db.reminder(p.reminder) if p.reminder else None
-            if r and db.settle_reminder(r["id"], "cancelled"):
+            # read again: it may have got another dish or day while the check ran
+            if r and doctor.stale(self.data, r) and db.settle_reminder(r["id"], "cancelled"):
                 key = (
                     "doctor_reminder_nobody"
                     if p.args.get("nobody")

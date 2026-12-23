@@ -868,15 +868,25 @@ def _spare(data, db, plans, today, dates, offered) -> list[Problem]:
         dated, weekly = f"{d.isoformat()}_lunch", f"{WEEKDAYS[d.weekday()]}_lunch"
         late, sure = [], True
         for p in away:
-            told = {
-                x["occasion"]: dt.datetime.fromisoformat(x["at"])
+            told = [
+                (dt.datetime.fromisoformat(x["at"]), x["occasion"])
                 for x in log
                 if x["who"] == p.id and x["occasion"] in (dated, weekly)
-            }
+            ]
             changed = then.person(p.id).away_at(d, "lunch") != OUT
-            if not changed and (dated not in p.away or dated in told):
+            if not changed and (dated not in p.away or dated in [o for _, o in told]):
                 continue
-            since = max(told.values(), default=None)
+            # when they last became out: a change that made no difference that day asks nothing new
+            tick = dt.timedelta(microseconds=1)
+            since = max(
+                (
+                    at
+                    for at, _ in told
+                    if away_then(data, db, at - tick).household.person(p.id).away_at(d, "lunch")
+                    != OUT
+                ),
+                default=None,
+            )
             if any(m[:2] == (r.id, d.isoformat()) and (not since or m[2] >= since) for m in moves):
                 continue
             late.append(p)

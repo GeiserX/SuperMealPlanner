@@ -5,6 +5,7 @@ the house cooked one plate more instead of one less."""
 
 import datetime as dt
 import sqlite3
+import threading
 
 import pytest
 import yaml
@@ -556,6 +557,54 @@ def test_the_pot_counts_who_it_was_made_for_whatever_changes_later(data_dir, pla
     assert "unless" not in found.text
 
 
+def test_a_change_that_makes_no_difference_that_day_reopens_nothing(data_dir, plan, db):
+    """A portion already put away stays settled until they are home and out once more."""
+    _s, x, eat, start, today = cooked(data_dir, plan, db)
+    hour, weekday = dt.timedelta(hours=1), eat.strftime("%A").lower()
+    reads(db, away(data_dir), start - hour)
+    out = reads(db, away(data_dir, ana={f"{eat}_lunch": "out"}), start + hour)
+    assert len(spares(out, db, today)) == 1
+    db.add_reminder(-100, "luis", at(today, "20:00"), "Freeze it", 7, x.recipe, str(eat), "move")
+    assert spares(out, db, today) == []
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(days=1)
+    both = {f"{eat}_lunch": "out", f"{weekday}_lunch": "packed"}
+    same = reads(db, away(data_dir, ana=both), later)
+    assert spares(same, db, today) == []
+    reads(db, away(data_dir), later + hour)
+    again = reads(db, away(data_dir, ana={f"{eat}_lunch": "out"}), later + 2 * hour)
+    assert len(spares(again, db, today)) == 1
+
+
+def test_an_old_change_is_kept_for_the_pots_still_replayed(data_dir, plan, db):
+    s, _x, eat, start, _today = cooked(data_dir, plan, db)
+    hour = dt.timedelta(hours=1)
+    full = Walk(reads(db, away(data_dir), start - hour), db, Plans(load(data_dir))).uses(s.date)
+    out = {f"{eat}_lunch": "out"}
+    reads(db, away(data_dir, ana=out), start + hour)
+    more = {**out, "sunday_dinner": "out"}
+    late = reads(db, away(data_dir, ana=more), start + dt.timedelta(days=400))
+    assert Walk(late, db, Plans(late)).uses(s.date) == full
+
+
+def test_two_readings_at_once_log_a_change_once(data_dir, plan, db, monkeypatch):
+    now = dt.datetime.now(dt.UTC)
+    reads(db, away(data_dir), now)
+    gone = away(data_dir, ana={"monday_lunch": "out"})
+    get, second = db.get_kv, threading.Thread(target=reads, args=(db, gone, now))
+
+    def between(k, *rest):
+        v = get(k, *rest)
+        if second.ident is None:  # the other reading comes in right after this one looked
+            second.start()
+            second.join(0.5)
+        return v
+
+    monkeypatch.setattr(db, "get_kv", between)
+    reads(db, gone, now)
+    second.join()
+    assert len(get(AWAY_LOG)) == 1
+
+
 def test_a_change_by_hand_counts_from_when_the_app_reads_it(data_dir, plan, db):
     """Written in the file or taken back in git, it is logged as one from the chat is."""
     s, _, eat, start, today = cooked(data_dir, plan, db)
@@ -728,6 +777,72 @@ def test_naming_a_person_later_makes_it_theirs(data_dir, plan, tmp_path):
     assert b.once_names([db.reminder(rid)]) == "Luis"
     db.move_reminder(rid, same)
     assert b.once_names([db.reminder(rid)]) == "Ana"
+
+
+@pytest.mark.parametrize("default", [False, True])
+def test_the_same_reminder_asked_again_for_a_person_by_name_becomes_theirs(
+    data_dir, plan, tmp_path, default
+):
+    """It is not stored twice, and only a request that names them binds it to them."""
+    d, _ = lunch_later(plan)
+    away(data_dir, ana={f"{d.date}_lunch": "out"})
+    b, db = setup(data_dir, tmp_path, reminders_for="ana", people={"luis": 7, "ana": 8})
+    when = at(d.date, "13:00")
+    link = (d.lunch, str(d.date), "note")
+    dish = dict(zip(("recipe", "date", "kind"), link, strict=True))
+    asked = {"at": when, "text": "Heat it", "person": "ana", "default": default, **dish}
+
+    def stored():
+        for r in db.reminders():
+            db.settle_reminder(r["id"], "cancelled")
+        return db.add_reminder(-100, "ana", when, "Heat it", 7, *link, usual=True)
+
+    who = "Luis" if default else "Ana"
+    rid = stored()
+    assert b.near_reminder(-100, when, "Heat it", "ana", asked)[0] == "same"
+    assert b.once_names([db.reminder(rid)]) == who
+    rid = stored()
+    assert b.move_same_steps(-100, [dict(asked)], 7, True)
+    assert b.once_names([db.reminder(rid)]) == who
+    assert [r["id"] for r in db.reminders()] == [rid]
+
+
+def test_a_plan_that_cannot_be_read_holds_no_reminder_back(data_dir, plan, tmp_path, monkeypatch):
+    d, _ = lunch_later(plan)
+    away(data_dir, ana={f"{d.date}_lunch": "out"})
+    b, db = setup(data_dir, tmp_path, reminders_for="ana", people={"luis": 7, "ana": 8})
+    link = (d.lunch, str(d.date), "note")
+    db.add_reminder(-100, "ana", at(d.date, "13:00"), "Heat it", 7, *link, usual=True)
+    (plans_dir(b.data) / f"{MONDAY}.yaml").write_text("days: [broken")
+    assert said_at(b, monkeypatch, d.date, "13:00").startswith("⏰ Ana: Heat it")
+
+
+def test_the_check_leaves_a_reminder_that_got_another_dish_meanwhile(
+    data_dir, plan, tmp_path, monkeypatch
+):
+    eat = next(x.eat[0] for s in plan.sessions for x in s.dishes if len(x.eat) == 1)
+    d = next(d for d in plan.days if d.date == eat)
+    other = next(o for o in plan.days if o.lunch != d.lunch)
+    away(data_dir, **everyone(d.date, "lunch"))
+    b, db = setup(data_dir, tmp_path, reminders_for="ana", people={"luis": 7, "ana": 8})
+    rid = db.add_reminder(-100, "ana", at(d.date, "09:00"), "Buy", 7, d.lunch, str(d.date), "buy")
+    found = doctor.problems(b.data, db, MONDAY)
+    assert rid in [p.reminder for p in found]
+    checked = b.problems
+
+    async def changed(offered=()):
+        db.reword_reminder(
+            rid, {"text": "Buy", "recipe": other.lunch, "date": str(other.date), "kind": "buy"}
+        )
+        return found
+
+    monkeypatch.setattr(b, "problems", changed)
+    run(b.checkup(None))
+    assert db.reminder(rid)["state"] == "pending"
+    monkeypatch.setattr(b, "problems", checked)
+    db.reword_reminder(rid, {"text": "Buy", "recipe": d.lunch, "date": str(d.date), "kind": "buy"})
+    run(b.checkup(None))
+    assert db.reminder(rid)["state"] == "cancelled"
 
 
 def test_a_database_from_before_gets_the_column_and_its_reminders_stay(tmp_path):
