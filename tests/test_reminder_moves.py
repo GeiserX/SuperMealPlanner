@@ -195,7 +195,7 @@ def test_the_ai_is_told_how_to_move_a_step_to_another_day(data_dir, tmp_path):
 
 
 def test_another_dose_at_the_same_minute_never_takes_the_place_of_the_first(data_dir, tmp_path):
-    """Other amounts of a dish's food are the same step corrected; a medicine is of no dish."""
+    """Whatever it is linked to: only a cancel lets one dose take the place of another."""
     b, db = vsetup(data_dir, tmp_path)
     direct(b)
     when, _ = ahead(2, 14)
@@ -203,9 +203,10 @@ def test_another_dose_at_the_same_minute_never_takes_the_place_of_the_first(data
         ask(b, data_dir, (when, dose, "ana", ""))
     assert len(pending(db)) == 4
     recipe, day = served(b, ahead(2)[0])  # one taken with a dish is linked to it
-    for dose in ("Take 5 mg of Z", "Take 10 mg of Z"):
-        ask(b, data_dir, (when, dose, "ana", "", f"dish {recipe} {day}"))
-    assert len(pending(db)) == 6
+    for n, kind in enumerate(("", " cook"), 1):
+        for dose in ("Take 5 mg of Z", "Take 10 mg of Z"):
+            ask(b, data_dir, (when, f"{dose}{n}", "ana", "", f"dish {recipe} {day}{kind}"))
+    assert len(pending(db)) == 8
 
 
 def test_a_reminder_listed_twice_keeps_that_it_was_asked_for():

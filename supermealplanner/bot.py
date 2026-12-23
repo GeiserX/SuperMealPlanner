@@ -5297,13 +5297,15 @@ class Bot:
 
     @staticmethod
     def _again(old: dict, new: dict, cancelled: bool = False) -> bool:
-        """Clearly one step listed again: the same words, whatever clock time they say (at the very
-        same minute, other amounts of a dish's step too: never another tray, and never another dose
-        of a medicine unless the answer cancelled the old one), and no other dish, day or kind. One
-        dish has several steps of a kind (boil the potatoes, brown the top), so other words are
-        another step."""
-        food = old.get("kind") and new.get("kind")  # a pill taken with a dish is linked, not a step
-        skip = _AMOUNT if (food or cancelled) and abs(old["at"] - new["at"]) < 60 else _CLOCK
+        """Clearly one step listed again: the same words, whatever clock time they say, and no other
+        dish, day or kind. One dish has several steps of a kind (boil the potatoes, brown the top),
+        so other words are another step. At the very same minute other amounts are the same one
+        corrected, when the answer cancelled the old one or both are a step of a dish: but never
+        there in mg or ml, which can be another dose of a medicine, whatever it is linked to."""
+        skip = _CLOCK
+        if abs(old["at"] - new["at"]) < 60:
+            food = old.get("kind") and new.get("kind")
+            skip = _AMOUNT if cancelled else _FOOD if food else _CLOCK
         words = [_same_words(skip.sub(" ", str(r.get("text") or ""))) for r in (old, new)]
         return words[0] == words[1] and not _other_dish(old, new)
 
@@ -6569,8 +6571,9 @@ def _slot_answer(raw: str, ids: set[int]) -> dict | None:
 
 _same_words = tasklist.plain  # a reminder's words, to tell a repeat
 _CLOCK = re.compile(r"\b\d{1,2}:\d{2}\b")
-_AMOUNT = re.compile(
-    rf"{_CLOCK.pattern}|\b\d+(?:[.,]\d+)?\s*(?:mg|g|gr|kg|ml|cl|dl|l|oz|lb)\b", re.IGNORECASE
+_AMOUNT, _FOOD = (
+    re.compile(rf"{_CLOCK.pattern}|\b\d+(?:[.,]\d+)?\s*(?:{units})\b", re.IGNORECASE)
+    for units in ("mg|g|gr|kg|ml|cl|dl|l|oz|lb", "g|gr|kg|cl|dl|l|oz|lb")
 )
 
 
