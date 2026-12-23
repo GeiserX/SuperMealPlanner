@@ -222,16 +222,26 @@ def _off_days(data: Data, plans: Plans, today: dt.date, end: dt.date) -> list[Pr
     batch = data.household.batch
     out = []
     seen: set[tuple[dt.date, bool]] = set()
+
+    def cooks(s) -> list:
+        """The dishes of a session somebody cooks (Recipe.to_cook)."""
+        return [x for x in s.dishes if (r := data.recipes.get(x.recipe)) is None or r.to_cook]
+
     for plan in {id(p): p for d in _span(today, end) if (p := plans.plan(d, raw=True))}.values():
-        afternoons = {s.date for s in plan.sessions if not s.morning}
+        afternoons = {s.date for s in plan.sessions if not s.morning and cooks(s)}
         for s in plan.sessions:
             if s.morning or not today < s.date <= end or s.date in plans.paused:
                 continue
             if (s.date, s.morning) in seen or plans.plan(s.date, raw=True) is not plan:
                 continue
             seen.add((s.date, s.morning))
-            eaten = [e for x in s.dishes for e in x.eat]
-            if eaten and all(data.household.nobody_at(e, "lunch") for e in eaten):
+            made = cooks(s)
+            eaten = [e for x in made for e in x.eat]
+            if (
+                (s.dishes and not made)
+                or eaten
+                and all(data.household.nobody_at(e, "lunch") for e in eaten)
+            ):
                 continue  # nothing to cook in it
             name = WEEKDAYS[s.date.weekday()]
             if name in batch.preferred_days and name not in batch.avoid_days:
@@ -249,7 +259,7 @@ def _off_days(data: Data, plans: Plans, today: dt.date, end: dt.date) -> list[Pr
             )
             if name not in batch.avoid_days and (want is None or want in afternoons):
                 continue  # a one-off beside the usual session, or the batch day was busy
-            dishes = [x.recipe for x in s.dishes]
+            dishes = [x.recipe for x in made]
             fix = (
                 f"Move it: `set` each of its lunches again with `cook:` a batch day before the day "
                 f"it is eaten that keeps it (the planner would cook on {_day(want)})"
@@ -317,7 +327,7 @@ def _lunches(
         if day is None or day.lunch not in data.recipes:
             continue
         r, cook = data.recipes[day.lunch], day.lunch_cook
-        if r.has("out"):  # eaten out or brought by guests: nobody cooks it
+        if not r.to_cook:  # eaten out, brought by guests or cooked long before
             continue
         nobody = data.household.nobody_at
         if nobody(d, "lunch"):
@@ -556,7 +566,8 @@ def _chains(
             link = f"`dish {r.id} {d.isoformat()}"
             mine = steps.get((r.id, d), [])
             by_session = [c for c in sessions.get((r.id, d), []) if c < eat]
-            counts = meal == "lunch" and day.lunch_cook < d  # cooked in a session before its day
+            # cooked in a session before its day
+            counts = meal == "lunch" and day.lunch_cook < d and r.to_cook
             if counts and day.lunch_cook < today:
                 continue  # already past: the uncooked check says when no session cooked it
             if counts and not by_session:

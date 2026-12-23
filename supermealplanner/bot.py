@@ -4359,7 +4359,9 @@ class Bot:
             if r.meal == "lunch" and cook != tasklist.NOT_DONE and not rec.has("out"):
                 gap = (day - d.lunch_cook).days
                 where = (
-                    t("lunch_fresh")
+                    t("lunch_ready")
+                    if rec.has("ready")
+                    else t("lunch_fresh")
                     if gap == 0
                     else t(
                         "lunch_fridge" if gap <= rec.fridge_days else "lunch_freezer",

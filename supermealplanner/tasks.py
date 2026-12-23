@@ -219,9 +219,7 @@ def untracked(db: DB, day: dt.date) -> bool:
 
 def session_keys(plans: Plans, day) -> list[str]:
     """The task keys of the sessions on a lunch's cook date that cook it for that day: none for a
-    lunch eaten out or brought by guests, which nobody cooks."""
-    if _out(plans.data, day.lunch):
-        return []
+    lunch nobody cooks (Recipe.to_cook), which has no session."""
     return [
         session_key(s.date, s.morning)
         for _, s in plans.sessions_on(day.lunch_cook)
@@ -229,9 +227,9 @@ def session_keys(plans: Plans, day) -> list[str]:
     ]
 
 
-def _out(data: Data, recipe: str | None) -> bool:
-    """A meal eaten out or brought by guests (tag `out`): nothing to cook, soak or take out."""
-    return (r := data.recipes.get(recipe or "")) is not None and r.has("out")
+def _to_cook(data: Data, recipe: str | None) -> bool:
+    """Somebody has to cook it (Recipe.to_cook); a deleted recipe counts, nobody knows."""
+    return (r := data.recipes.get(recipe or "")) is None or r.to_cook
 
 
 def unconfirmed_cook(db: DB, plans: Plans, day) -> str:
@@ -239,7 +237,12 @@ def unconfirmed_cook(db: DB, plans: Plans, day) -> str:
     cooked (cook_state): unknown (nobody said) or not_done; "" when there is nothing to say. What is said of its container says so
     (cook_note), and its message carries the session's buttons, so the warning can be cleared
     where it is read."""
-    if day is None or not day.lunch or day.lunch_cook >= day.date or _out(plans.data, day.lunch):
+    if (
+        day is None
+        or not day.lunch
+        or day.lunch_cook >= day.date
+        or not _to_cook(plans.data, day.lunch)
+    ):
         return ""
     if plans.data.household.nobody_at(day.date, "lunch"):
         return ""

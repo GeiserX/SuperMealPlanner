@@ -29,6 +29,7 @@ no_plan_week: No plan for this week.
 calendar_busy: "Calendar: {events}"
 see_sheet: See the sheet
 lunch_fresh: Freshly made
+lunch_ready: Already cooked, just heat it
 lunch_fridge: "From the fridge (cooked {date})"
 lunch_freezer: "From the freezer (cooked {date})"
 kcal_protein: "{kcal} / {kcal_target} kcal · {protein} / {protein_target} g protein"

@@ -352,7 +352,7 @@ minutes: 60
 fridge_days: 2               # days it keeps cooked in the fridge after the cook day
 freezes: true
 protein: legume              # legume | fish | oily-fish | chicken | turkey | beef | pork | egg | dairy | mixed
-tags: [legume, light]        # the planner reads: legume, fish, oily-fish, egg, salad, side, cold-soup, fried, light, hearty, guests, treat, out
+tags: [legume, light]        # the planner reads: legume, fish, oily-fish, egg, salad, side, cold-soup, fried, light, hearty, guests, treat, out, ready
 season: all                  # all, or a list of months 1-12
 video: https://example.org/how-to-make-it   # optional
 ingredients:
@@ -375,7 +375,7 @@ nutrition:                   # per reference serving
 
 `ahead` lists what has to be ready before the day a dish is eaten, besides its own steps that day: cook the chickpeas, roast a pepper, make a dough. A dried pulse to soak needs no entry: its ingredient's `soak` says so, and it soaks the night before the earliest step that cooks it (the session's day, or the day `days` ahead). `session: true` means the recipe counts on the batch session in the 3 days before that day for the step; a session on the day itself counts as after the meal. The consistency check names a dish whose steps no reminder covers in time ([how it works](how-it-works.md#the-consistency-check)).
 
-Tag and protein names can be in your language too: map them in `settings.yaml` under `tags` so the planner knows which of yours mean legume, fish, salad and so on. A recipe tagged `out` is a meal not cooked at home, such as eating out or food that guests bring. The planner never draws it, and guests at that meal add no servings. Each `out` lunch or dinner lowers that week's minimums (legumes, fish, oily fish) by one, never below 0, and does not count toward the repeat limit.
+Tag and protein names can be in your language too: map them in `settings.yaml` under `tags` so the planner knows which of yours mean legume, fish, salad and so on. A recipe tagged `out` is a meal not cooked at home, such as eating out or food that guests bring. The planner never draws it, and guests at that meal add no servings. Each `out` lunch or dinner lowers that week's minimums (legumes, fish, oily fish) by one, never below 0, and does not count toward the repeat limit. A recipe tagged `ready` is portions already cooked at home that only need heating, such as what is left of a batch in the freezer. The planner never draws it, and a new draw keeps the ones already set. A day that has it for lunch gets no cooking session, on the pages or in the messages, and its ingredients still count on the list and in the pantry.
 
 ```yaml
 tags:                        # settings.yaml, optional: your tag -> the planner's meaning

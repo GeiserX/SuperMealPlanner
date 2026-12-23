@@ -293,14 +293,18 @@ class Plans:
             return None
         return self.raw[best] if raw else self._view(best)
 
-    def sessions_on(self, day: dt.date, everyday: bool = False) -> list[tuple[Plan, Session]]:
+    def sessions_on(
+        self, day: dt.date, everyday: bool = False, uncooked: bool = False
+    ) -> list[tuple[Plan, Session]]:
         """Every cooking session on `day`, morning first, each with a plan to read its sheet from.
         A session may come before its own plan starts (a Saturday that cooks a lunch of the next
         plan's Tuesday), so the plan covering `day` alone misses it: every plan is read. A dish
         counts only for the days its plan still covers (a newer plan over them replaces it) and
         somebody eats it (Household.nobody_at; everyday: those nobody eats now too), and two
-        plans' sessions at the same time are one session."""
+        plans' sessions at the same time are one session. A dish nobody cooks (Recipe.to_cook)
+        makes no session; uncooked: it counts too, for what its servings take."""
         nobody = self.data.household.nobody_at
+        recipes = self.data.recipes
         found: dict[bool, tuple[Plan, Session]] = {}
         for i in range(len(self.raw)):
             view = self._view(i)
@@ -310,7 +314,8 @@ class Plans:
                 dishes = [
                     replace(x, eat=eat)
                     for x in s.dishes
-                    if (
+                    if (uncooked or (r := recipes.get(x.recipe)) is None or r.to_cook)
+                    and (
                         eat := [
                             e
                             for e in x.eat
@@ -355,7 +360,9 @@ class Plans:
         so each dish keeps its own plan's swaps. The shopping list and the pantry read this
         (portions.servings_on). Its start and weeks only frame those days. everyday: as in
         sessions_on."""
-        sessions = [s for d in sorted(days) for _, s in self.sessions_on(d, everyday)]
+        sessions = [
+            s for d in sorted(days) for _, s in self.sessions_on(d, everyday, uncooked=True)
+        ]
         dates = sorted(set(days) | {e for s in sessions for x in s.dishes for e in x.eat})
         start = dates[0] if dates else dt.date.min
         return Plan(
@@ -521,7 +528,7 @@ def ahead_session_dates(day: dt.date) -> list[dt.date]:
 
 
 def _eligible(data: Data, r: Recipe, meal: str, month: int | None) -> bool:
-    if meal not in r.meals or r.has("out") or (month is not None and not r.in_season(month)):
+    if meal not in r.meals or not r.to_cook or (month is not None and not r.in_season(month)):
         return False
     avoided = data.household.avoided()
     if any(i.id in avoided for i in r.ingredients):
@@ -1029,7 +1036,7 @@ def _draft(
             for r in data.recipes.values()
             if meal in r.meals
             and r.kind == "fixed"
-            and not r.has("out")
+            and r.to_cook
             and not (exclude_tag and r.has(exclude_tag))
             and not _avoided_in(data, r)
         ]
@@ -1052,7 +1059,7 @@ def _draft(
     treats = [
         r
         for r in data.recipes.values()
-        if "snack" in r.meals and r.has("treat") and not r.has("out") and not _avoided_in(data, r)
+        if "snack" in r.meals and r.has("treat") and r.to_cook and not _avoided_in(data, r)
     ]
     sides = [
         r
@@ -1437,7 +1444,7 @@ def _repeat_breaks(data: Data, plan: Plan) -> list[RuleBreak]:
     limit = _repeat_limit(data, plan.weeks)
     errors = []
     for rid, k in fresh.items():
-        if (r := data.recipes.get(rid)) is not None and r.has("out"):
+        if (r := data.recipes.get(rid)) is not None and not r.to_cook:
             continue
         if k > limit:
             errors.append(RuleBreak(f"{rid} cooked {k} times (limit {limit})", (rid,), k))
