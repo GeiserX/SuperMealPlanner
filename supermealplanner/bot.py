@@ -102,7 +102,6 @@ from .portions import (
     away_text,
     batch_dish_text,
     batch_sheet,
-    note_away,
     person_days,
     session_at,
     session_sheets,
@@ -3611,7 +3610,6 @@ class Bot:
             if gone:
                 return self.refused(pending, f"no task {', '.join(gone)}; use the keys under Tasks")
         out, sha, fresh = [], None, True
-        household = self.data.household  # as it was, for note_away
 
         def half(made: changes.Proposal, *left: str) -> str:
             """Only part of the change was saved before the rest broke: says which part is in and
@@ -3671,9 +3669,6 @@ class Bot:
                         changes.apply, self.data.root, proposal, message, token, rehearsal
                     )
                     try:
-                        note_away(
-                            self.state.db, household, proposal.edits, dt.datetime.now(self._zone())
-                        )
                         await asyncio.to_thread(self.state.reload)
                     except Exception as e:  # noqa: BLE001  saved all the same: the next sync loads it
                         log.warning("reload after a saved change failed: %s", safe(e))
@@ -4685,14 +4680,17 @@ class Bot:
                 continue
             line = f"{ICONS[meal]} {t('meal_' + meal)}: {rec.name}"
             nobody = data.household.nobody_at(day, meal)
+            away = away_text(data, t, day, meal) if meal != "side" else ""  # side: lunch says it
             if meal == "lunch" and not rec.has("out") and not nobody:
                 from .portions import lunch_status
 
                 plans = Plans(data)
                 line += f" · {lunch_status(data, self.state.db, plans, d, t)[1]}"
+                if away:
+                    line, away = f"{line} · {away}", ""
                 if cook := tasklist.unconfirmed_cook(self.state.db, plans, d):
                     line += "\n" + tasklist.cook_note(t, cook, d.lunch_cook)
-            if meal != "side" and (away := away_text(data, t, day, meal)):  # side: lunch says it
+            if away:
                 line += f" · {away}"
             lines.append(line)
         if picks:

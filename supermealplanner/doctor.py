@@ -834,7 +834,7 @@ def _for_nobody(data: Data, plans: Plans, row: dict, date: dt.date) -> bool:
 
 def _spare(data, db, plans, today, dates, offered) -> list[Problem]:
     """A lunch already cooked with the portion of someone who now does not eat it: when the pot was
-    started they were not `out` (away_then). A dated `out` edited by hand has no time, so it may
+    started they were not `out` (away_then). A dated `out` the app has always read has no time, so it may
     have come after the pot and the text says to make sure; a weekly one is a habit the pot was
     already sized for. A reminder to move the portion settles it."""
     log = db.get_kv(AWAY_LOG) or []
@@ -894,7 +894,7 @@ def _spare(data, db, plans, today, dates, offered) -> list[Problem]:
                 "spare",
                 f"spare:{d.isoformat()}:{','.join(p.id for p in late)}",
                 f"Lunch on {_day(d)}, {r.name} [{r.id}], is already cooked "
-                f"({s.date.isoformat()}) and {names} does not eat it: {n:.1f} servings are spare"
+                f"({s.date.isoformat()}) and not eaten by {names}: {n:.1f} servings are spare"
                 + ("" if sure else ", unless the pot was already made without them")
                 + f". It keeps {r.fridge_days} days in the fridge from the day it was cooked and "
                 + ("freezes" if r.freezes else "does not freeze")

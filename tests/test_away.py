@@ -19,6 +19,7 @@ from supermealplanner.pantry import Walk
 from supermealplanner.planner import Plans, generate, load_plan, plans_dir
 from supermealplanner.portions import (
     AWAY_LOG,
+    AWAY_SEEN,
     batch_sheet,
     factors,
     needs,
@@ -28,6 +29,7 @@ from supermealplanner.portions import (
     session_at,
     thaw_for,
 )
+from supermealplanner.web import App
 
 from .conftest import MONDAY
 from .test_app_api import auth, pair
@@ -466,6 +468,17 @@ def cooked(data_dir, plan, db):
     return s, x, eat, start, s.date + dt.timedelta(days=1)
 
 
+def reads(db, data, when):
+    """The app reads the household at that time, as at a start, a sync or a saved change."""
+    note_away(db, data.household, when)
+    return data
+
+
+def forget(db):
+    db.set_kv(AWAY_LOG, None)
+    db.set_kv(AWAY_SEEN, None)
+
+
 def spares(data, db, today, offered=()):
     return [p for p in doctor.problems(data, db, today, offered) if p.kind == "spare"]
 
@@ -475,10 +488,10 @@ def test_a_portion_already_cooked_for_someone_who_then_goes_away_is_spare(data_d
     before = load(data_dir)
     assert spares(before, db, today) == []
     p = parse(before, {key("ana", eat, "lunch"): "out"})
-    note_away(db, before.household, p.edits, start + dt.timedelta(hours=15))
-    after = save(data_dir, p)
+    reads(db, before, start - dt.timedelta(days=1))
+    after = reads(db, save(data_dir, p), start + dt.timedelta(hours=15))
     (found,) = spares(after, db, today)
-    assert x.recipe in found.text and "Ana does not eat it" in found.text
+    assert x.recipe in found.text and "not eaten by Ana" in found.text
     assert "unless" not in found.text
     share = factors(before, db, eat, meal="lunch")["ana"]
     assert f"{share:.1f} servings are spare" in found.text
@@ -494,15 +507,15 @@ def test_a_pot_made_without_that_portion_has_none_spare(data_dir, plan, db):
     _s, _x, eat, start, today = cooked(data_dir, plan, db)
     before = load(data_dir)
     p = parse(before, {key("ana", eat, "lunch"): "out"})
-    note_away(db, before.household, p.edits, start - dt.timedelta(hours=5))
-    after = save(data_dir, p)
+    reads(db, before, start - dt.timedelta(days=1))
+    after = reads(db, save(data_dir, p), start - dt.timedelta(hours=5))
     assert spares(after, db, today) == []
     # a habit set long ago and a portion taken along leave nothing over either
     weekday = eat.strftime("%A").lower()
-    db.set_kv(AWAY_LOG, [])
+    forget(db)
     assert spares(away(data_dir, ana={f"{weekday}_lunch": "out"}), db, today) == []
     assert spares(away(data_dir, ana={f"{eat}_lunch": "packed"}), db, today) == []
-    # written by hand for one day: nobody knows when, so it says to make sure
+    # there when the app first looked: nobody knows since when, so it says to make sure
     (found,) = spares(away(data_dir, ana={f"{eat}_lunch": "out"}), db, today)
     assert "unless the pot was already made without them" in found.text
 
@@ -515,32 +528,74 @@ def test_the_pot_counts_who_it_was_made_for_whatever_changes_later(data_dir, pla
     def tell(day, value, at, who="ana"):
         now = load(data_dir)
         p = parse(now, {key(who, day, "lunch"): value})
-        note_away(db, now.household, p.edits, at)
-        return save(data_dir, p)
+        return reads(db, save(data_dir, p), at)
 
     def used(data):
         return Walk(data, db, Plans(data)).uses(s.date)
 
-    full = used(load(data_dir))
+    full = used(reads(db, load(data_dir), start - 9 * hour))
     after = tell(eat, "out", start + hour)
     assert used(after) == full and len(spares(after, db, today)) == 1
     nobody = tell(eat, "out", start + hour, who="luis")
     assert nobody.household.nobody_at(eat, "lunch") and used(nobody) == full
     # out before the pot, home and out again after it: the pot never had that portion
-    db.set_kv(AWAY_LOG, [])
-    away(data_dir)
+    forget(db)
+    reads(db, away(data_dir), start - 9 * hour)
     small = used(tell(eat, "out", start - hour))
     assert small != full
     tell(eat, "home", start + hour)
     again = tell(eat, "out", start + 2 * hour)
     assert used(again) == small and spares(again, db, today) == []
     # home that day when it was cooked, then back to the weekly out
-    db.set_kv(AWAY_LOG, [])
-    away(data_dir, ana={f"{weekday}_lunch": "out", f"{eat}_lunch": "home"})
+    forget(db)
+    weekly = {f"{weekday}_lunch": "out", f"{eat}_lunch": "home"}
+    reads(db, away(data_dir, ana=weekly), start - 9 * hour)
     back = tell(eat, None, start + hour)
     assert back.household.person("ana").away_at(eat, "lunch") == "out"
     (found,) = spares(back, db, today)
     assert "unless" not in found.text
+
+
+def test_a_change_by_hand_counts_from_when_the_app_reads_it(data_dir, plan, db):
+    """Written in the file or taken back in git, it is logged as one from the chat is."""
+    s, _, eat, start, today = cooked(data_dir, plan, db)
+    hour, out = dt.timedelta(hours=1), {f"{eat}_lunch": "out"}
+
+    def used(data):
+        return Walk(data, db, Plans(data)).uses(s.date)
+
+    full = used(reads(db, away(data_dir), start - 9 * hour))
+    later = reads(db, away(data_dir, ana=out), start + hour)  # out after the pot
+    assert used(later) == full
+    assert "unless" not in spares(later, db, today)[0].text
+    assert used(reads(db, away(data_dir), start + 2 * hour)) == full  # and back
+    forget(db)
+    reads(db, away(data_dir), start - 9 * hour)
+    small = used(reads(db, away(data_dir, ana=out), start - hour))  # out before the pot
+    assert small != full
+    assert used(reads(db, away(data_dir), start + hour)) == small  # taken back after it
+    entries = db.get_kv(AWAY_LOG)
+    reads(db, away(data_dir), start + 3 * hour)  # nothing changed: nothing logged
+    assert db.get_kv(AWAY_LOG) == entries and len(entries) == 2
+
+
+def test_the_app_notes_who_is_away_each_time_it_reads_the_data(data_dir):
+    app = App(data_dir)
+    assert not app.db.get_kv(AWAY_LOG)
+    away(data_dir, ana={"friday_lunch": "out"})
+    app.reload()
+    (x,) = app.db.get_kv(AWAY_LOG)
+    assert (x["who"], x["occasion"], x["was"]) == ("ana", "friday_lunch", None)
+
+
+def test_the_menu_says_who_takes_lunch_along_before_the_cooking_warning(data_dir, plan, tmp_path):
+    b, db = setup(data_dir, tmp_path)
+    d, _ = lunch_later(plan)
+    assert tasks.unconfirmed_cook(db, Plans(b.data), d)
+    away(data_dir, ana={f"{d.date}_lunch": "packed"})
+    b.state.reload()
+    lunch, warning = b.menu_text(plan, d.date).split(EN("meal_lunch"))[1].splitlines()[:2]
+    assert "Ana takes it along" in lunch and "Ana" not in warning
 
 
 def test_in_a_private_chat_a_reminder_stays_with_its_person(data_dir, plan, tmp_path):
@@ -561,7 +616,9 @@ def test_nothing_is_spare_of_a_pot_nobody_cooked(data_dir, plan, db):
 
 
 def test_a_change_made_in_the_chat_notes_when_it_was_set(data_dir, plan, tmp_path, monkeypatch):
-    b, db = setup(data_dir, tmp_path)
+    b, _ = setup(data_dir, tmp_path)
+    b.state = App(data_dir)  # as it runs: every reload notes who is away
+    db = b.state.db
     monkeypatch.setenv("SMP_GIT_WRITE_TOKEN", "x")
 
     def apply(root, proposal, message, token, rehearsal):

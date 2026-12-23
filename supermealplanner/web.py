@@ -44,6 +44,7 @@ from .portions import (
     duration_text,
     guests_at,
     lunch_status,
+    note_away,
     person_days,
     plate,
     session_at,
@@ -74,6 +75,7 @@ class App:
     def reload(self) -> None:
         self.data: Data = load(self.root)
         self.db = DB(self.data.state / "supermealplanner.db")
+        note_away(self.db, self.data.household, self.now())
 
     def today(self) -> dt.date:
         return self.now().date()

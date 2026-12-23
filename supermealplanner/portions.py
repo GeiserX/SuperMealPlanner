@@ -91,30 +91,38 @@ def factors(
     }
 
 
-AWAY_LOG = "away.log"  # kv: each change of someone's `away` from the chat, oldest first
+AWAY_SEEN = "away.seen"  # kv: everyone's `away` as the app last read it, by person id
+AWAY_LOG = "away.log"  # kv: each change of someone's `away` since, oldest first
 AWAY_LOG_DAYS = 180
 
 
-def note_away(db: DB, household, edits, now: dt.datetime) -> None:
-    """Log what a change from the chat (changes.Edit) sets of who is away, with what it said before
-    (household: before the change), so away_then can tell who a pot was made for."""
+def note_away(db: DB, household, now: dt.datetime) -> None:
+    """Log what changed of who is away since the app last read the household, with what it said
+    before, so away_then can tell who a pot was made for. It compares what is read, so a change
+    from the chat, one by hand and one taken back in git all count, from when the app reads it."""
+    seen, there = db.get_kv(AWAY_SEEN), {p.id: dict(p.away) for p in household.people}
+    if seen == there:
+        return
     log = [
         x
         for x in db.get_kv(AWAY_LOG) or []
         if now - dt.datetime.fromisoformat(x["at"]) < dt.timedelta(days=AWAY_LOG_DAYS)
     ]
-    for e in edits:
-        if e.label != "away":
+    for who, away in there.items():
+        was = (seen or {}).get(who)
+        if was is None:  # the first look at this person: nobody knows since when it says so
             continue
-        was = household.person(e.arg).away.get(e.keys[-1])
-        if was != e.value:
-            log.append({"at": now.isoformat(), "who": e.arg, "occasion": e.keys[-1], "was": was})
-    db.set_kv(AWAY_LOG, log)
+        for k in sorted({*was, *away}):
+            if was.get(k) != away.get(k):
+                log.append({"at": now.isoformat(), "who": who, "occasion": k, "was": was.get(k)})
+    with db.whole():
+        db.set_kv(AWAY_LOG, log)
+        db.set_kv(AWAY_SEEN, there)
 
 
 def away_then(data: Data, db: DB, at: dt.datetime) -> Data:
-    """The data with who is away as it was at `at`: the changes from the chat since then taken
-    back. What is edited by hand has no time, so it counts as always there."""
+    """The data with who is away as it was at `at`: the changes since then (note_away)
+    taken back. What it said when the app first read it counts as always there."""
     since = [x for x in db.get_kv(AWAY_LOG) or [] if dt.datetime.fromisoformat(x["at"]) > at]
     if not since:
         return data
